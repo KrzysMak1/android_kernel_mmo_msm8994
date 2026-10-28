@@ -226,6 +226,7 @@ struct binder_node_info_for_ref {
 #define BINDER_SET_CONTEXT_MGR_EXT	_IOW('b', 13, struct flat_binder_object)
 #define BINDER_FREEZE			_IOW('b', 14, struct binder_freeze_info)
 #define BINDER_GET_FROZEN_INFO		_IOWR('b', 15, struct binder_frozen_status_info)
+#define BINDER_ENABLE_ONEWAY_SPAM_DETECTION _IOW('b', 16, __u32)
 
 /*
  * NOTE: Two special error codes you should check for when calling
@@ -407,6 +408,9 @@ enum binder_driver_return_protocol {
 	 * a bcATTEMPT_ACQUIRE) failed (e.g. out of memory).  No parameters.
 	 */
 	BR_FROZEN_REPLY = _IO('r', 18),
+
+	BR_ONEWAY_SPAM_SUSPECT = _IO('r', 19),
+	/* The last oneway transaction exceeded the async buffer threshold. */
 };
 
 enum binder_driver_command_protocol {
