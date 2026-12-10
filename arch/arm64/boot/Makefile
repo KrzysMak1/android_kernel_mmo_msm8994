@@ -26,6 +26,13 @@ DTB_LIST := $(dtb-y)
 endif
 DTB_OBJS := $(addprefix $(obj)/dts/,$(DTB_LIST))
 
+ifeq ($(TALKMAN_COMPAT_DTBS),1)
+TALKMAN_COMPAT_DIR := $(srctree)/arch/arm64/boot/dts/mmo/compat
+DTB_OBJS := $(TALKMAN_COMPAT_DIR)/talkman-camera-duke.dtb $(TALKMAN_COMPAT_DIR)/cityman-preserved.dtb
+quiet_cmd_talkman_compat = CAT     $@
+      cmd_talkman_compat = (cd $(TALKMAN_COMPAT_DIR) && sha256sum -c SHA256SUMS) && cat $(obj)/Image.gz $(DTB_OBJS) > $@
+endif
+
 $(obj)/Image: vmlinux FORCE
 	$(call if_changed,objcopy)
 
@@ -35,8 +42,13 @@ $(obj)/Image-dtb: $(obj)/Image $(DTB_OBJS) FORCE
 $(obj)/Image.gz: $(obj)/Image FORCE
 	$(call if_changed,gzip)
 
+ifeq ($(TALKMAN_COMPAT_DTBS),1)
+$(obj)/Image.gz-dtb: $(obj)/Image.gz $(DTB_OBJS) $(TALKMAN_COMPAT_DIR)/SHA256SUMS FORCE
+	$(call if_changed,talkman_compat)
+else
 $(obj)/Image.gz-dtb: $(obj)/Image.gz $(DTB_OBJS) FORCE
 	$(call if_changed,cat)
+endif
 
 install: $(obj)/Image
 	$(CONFIG_SHELL) $(srctree)/$(src)/install.sh $(KERNELRELEASE) \

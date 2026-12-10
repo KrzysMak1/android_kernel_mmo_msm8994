@@ -17,6 +17,7 @@
 #include "msm8992-chi.dtsi"
 #include "common/talkman-modem.dtsi"
 #include "common/talkman-gpu.dtsi"
+#include "common/talkman-hall.dtsi"
 
 / {
 	model = "Microsoft Lumia 950";
