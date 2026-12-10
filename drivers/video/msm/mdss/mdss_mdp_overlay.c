@@ -1802,6 +1802,16 @@ static void __validate_and_set_roi(struct msm_fb_data_type *mfd,
 	struct mdss_rect l_roi, r_roi;
 	bool skip_partial_update = true;
 
+	/*
+	 * Talkman: after a PCC change the panel's frame memory outside the
+	 * next partial ROI still holds pixels processed with the old PCC.
+	 * Send one full frame so the whole screen uses the new colours.
+	 */
+	if (mdp5_data->talkman_pcc_full_frame) {
+		mdp5_data->talkman_pcc_full_frame = false;
+		goto set_roi;
+	}
+
 	if (commit) {
 		rect_copy_mdp_to_mdss(&commit->l_roi, &l_roi);
 		rect_copy_mdp_to_mdss(&commit->r_roi, &r_roi);
@@ -2943,6 +2953,210 @@ static ssize_t mdss_mdp_cmd_autorefresh_store(struct device *dev,
 }
 
 
+/*
+ * Talkman colour calibration through the DSPP PCC block.
+ *
+ *  rgb         "r g b", 255..32768 per channel (32768 = 1.0). LiveDisplay
+ *              DisplayColorCalibration (hardware/lineage/livedisplay/sysfs).
+ *  pcc_matrix  nine integers, row-major 3x3 matrix out = M * in, scaled by
+ *              32768 (1.0), range -131072..131072. Applied to encoded values.
+ *  pcc_format  "twos" (default): two's complement Q15 in the low 18 bits,
+ *              the format of this MDP. Evidence: the factory PCC block that the
+ *              Windows Qualcomm driver programs on this unit
+ *              (Drivers/ColorData.bin 0x1c617) stores negative terms as
+ *              sign-extended values, e.g. 0x0ffffc5e = -0.0284; read as
+ *              sign-magnitude they would be about -7.97. "sm" (sign-magnitude,
+ *              bit 18 = sign) is kept for experiments only. Positive
+ *              coefficients are identical in both.
+ *
+ * Final PCC row i = rgb[i] / 32768 * M[i]. Identity disables PCC.
+ */
+#define TALKMAN_PCC_ONE		32768
+#define TALKMAN_PCC_MAX		(4 * TALKMAN_PCC_ONE)
+#define TALKMAN_PCC_MAG_MASK	0x3ffff
+#define TALKMAN_PCC_SIGN	BIT(18)
+/* Q15 in 18-bit two's complement: -4.0 .. 4.0 - 2^-15. */
+#define TALKMAN_PCC_TWOS_MAX	0x1ffff
+#define TALKMAN_PCC_TWOS_MIN	(-0x20000)
+
+static DEFINE_MUTEX(talkman_pcc_lock);
+static u32 talkman_pcc_rgb[3] = {TALKMAN_PCC_ONE, TALKMAN_PCC_ONE,
+				 TALKMAN_PCC_ONE};
+static s32 talkman_pcc_m[9] = {TALKMAN_PCC_ONE, 0, 0,
+			       0, TALKMAN_PCC_ONE, 0,
+			       0, 0, TALKMAN_PCC_ONE};
+static bool talkman_pcc_twos = true;
+
+static u32 talkman_pcc_encode(s64 v)
+{
+	u32 mag;
+
+	if (talkman_pcc_twos) {
+		if (v > TALKMAN_PCC_TWOS_MAX)
+			v = TALKMAN_PCC_TWOS_MAX;
+		if (v < TALKMAN_PCC_TWOS_MIN)
+			v = TALKMAN_PCC_TWOS_MIN;
+		return (u32)(s32)v;
+	}
+	if (v > TALKMAN_PCC_MAG_MASK)
+		v = TALKMAN_PCC_MAG_MASK;
+	if (v < -TALKMAN_PCC_MAG_MASK)
+		v = -TALKMAN_PCC_MAG_MASK;
+	mag = (u32)(v < 0 ? -v : v);
+	return v < 0 ? (TALKMAN_PCC_SIGN | mag) : mag;
+}
+
+/* Called with talkman_pcc_lock held. */
+static int talkman_pcc_apply(struct msm_fb_data_type *mfd)
+{
+	struct mdss_overlay_private *mdp5_data = mfd_to_mdp5_data(mfd);
+	struct mdp_pcc_cfg_data cfg;
+	struct mdp_pcc_coeff *rows[3];
+	bool identity = true;
+	u32 copyback = 0;
+	int i, j, ret;
+
+	memset(&cfg, 0, sizeof(cfg));
+	rows[0] = &cfg.r;
+	rows[1] = &cfg.g;
+	rows[2] = &cfg.b;
+	cfg.block = MDP_LOGICAL_BLOCK_DISP_0 + mfd->index;
+
+	for (i = 0; i < 3; i++) {
+		s64 c[3];
+
+		for (j = 0; j < 3; j++) {
+			c[j] = div_s64((s64)talkman_pcc_m[i * 3 + j] *
+				       talkman_pcc_rgb[i], TALKMAN_PCC_ONE);
+			if (c[j] != (i == j ? TALKMAN_PCC_ONE : 0))
+				identity = false;
+		}
+		rows[i]->r = talkman_pcc_encode(c[0]);
+		rows[i]->g = talkman_pcc_encode(c[1]);
+		rows[i]->b = talkman_pcc_encode(c[2]);
+	}
+
+	cfg.ops = MDP_PP_OPS_WRITE |
+		(identity ? MDP_PP_OPS_DISABLE : MDP_PP_OPS_ENABLE);
+	if (mdp5_data)
+		mdp5_data->talkman_pcc_full_frame = true;
+	ret = mdss_mdp_pcc_config(&cfg, &copyback);
+	if (ret)
+		pr_err("talkman pcc: config failed %d\n", ret);
+	return ret;
+}
+
+static ssize_t talkman_rgb_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	ssize_t n;
+
+	mutex_lock(&talkman_pcc_lock);
+	n = scnprintf(buf, PAGE_SIZE, "%u %u %u\n", talkman_pcc_rgb[0],
+		      talkman_pcc_rgb[1], talkman_pcc_rgb[2]);
+	mutex_unlock(&talkman_pcc_lock);
+	return n;
+}
+
+static ssize_t talkman_rgb_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct fb_info *fbi = dev_get_drvdata(dev);
+	struct msm_fb_data_type *mfd = fbi->par;
+	u32 r, g, b, old[3];
+	int ret;
+
+	if (sscanf(buf, "%u %u %u", &r, &g, &b) != 3)
+		return -EINVAL;
+	if (r > TALKMAN_PCC_ONE || g > TALKMAN_PCC_ONE || b > TALKMAN_PCC_ONE)
+		return -EINVAL;
+
+	mutex_lock(&talkman_pcc_lock);
+	memcpy(old, talkman_pcc_rgb, sizeof(old));
+	talkman_pcc_rgb[0] = r;
+	talkman_pcc_rgb[1] = g;
+	talkman_pcc_rgb[2] = b;
+	ret = talkman_pcc_apply(mfd);
+	if (ret)
+		memcpy(talkman_pcc_rgb, old, sizeof(old));
+	mutex_unlock(&talkman_pcc_lock);
+	return ret ? ret : count;
+}
+
+static ssize_t talkman_pcc_matrix_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	ssize_t n;
+	s32 *m = talkman_pcc_m;
+
+	mutex_lock(&talkman_pcc_lock);
+	n = scnprintf(buf, PAGE_SIZE, "%d %d %d %d %d %d %d %d %d\n",
+		      m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]);
+	mutex_unlock(&talkman_pcc_lock);
+	return n;
+}
+
+static ssize_t talkman_pcc_matrix_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct fb_info *fbi = dev_get_drvdata(dev);
+	struct msm_fb_data_type *mfd = fbi->par;
+	s32 m[9], old[9];
+	int i, ret;
+
+	if (sscanf(buf, "%d %d %d %d %d %d %d %d %d", &m[0], &m[1], &m[2],
+		   &m[3], &m[4], &m[5], &m[6], &m[7], &m[8]) != 9)
+		return -EINVAL;
+	for (i = 0; i < 9; i++)
+		if (m[i] > TALKMAN_PCC_MAX || m[i] < -TALKMAN_PCC_MAX)
+			return -EINVAL;
+
+	mutex_lock(&talkman_pcc_lock);
+	memcpy(old, talkman_pcc_m, sizeof(old));
+	memcpy(talkman_pcc_m, m, sizeof(m));
+	ret = talkman_pcc_apply(mfd);
+	if (ret)
+		memcpy(talkman_pcc_m, old, sizeof(old));
+	mutex_unlock(&talkman_pcc_lock);
+	return ret ? ret : count;
+}
+
+static ssize_t talkman_pcc_format_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%s\n", talkman_pcc_twos ? "twos" : "sm");
+}
+
+static ssize_t talkman_pcc_format_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct fb_info *fbi = dev_get_drvdata(dev);
+	struct msm_fb_data_type *mfd = fbi->par;
+	bool twos;
+	int ret;
+
+	if (sysfs_streq(buf, "twos"))
+		twos = true;
+	else if (sysfs_streq(buf, "sm"))
+		twos = false;
+	else
+		return -EINVAL;
+
+	mutex_lock(&talkman_pcc_lock);
+	talkman_pcc_twos = twos;
+	ret = talkman_pcc_apply(mfd);
+	mutex_unlock(&talkman_pcc_lock);
+	return ret ? ret : count;
+}
+
+static DEVICE_ATTR(rgb, S_IRUGO | S_IWUSR | S_IWGRP, talkman_rgb_show,
+	talkman_rgb_store);
+static DEVICE_ATTR(pcc_matrix, S_IRUGO | S_IWUSR | S_IWGRP,
+	talkman_pcc_matrix_show, talkman_pcc_matrix_store);
+static DEVICE_ATTR(pcc_format, S_IRUGO | S_IWUSR | S_IWGRP,
+	talkman_pcc_format_show, talkman_pcc_format_store);
+
+
 static DEVICE_ATTR(msm_cmd_autorefresh_en, S_IRUGO | S_IWUSR,
 	mdss_mdp_cmd_autorefresh_show, mdss_mdp_cmd_autorefresh_store);
 static DEVICE_ATTR(vsync_event, S_IRUGO, mdss_mdp_vsync_show_event, NULL);
@@ -2955,6 +3169,9 @@ static struct attribute *mdp_overlay_sysfs_attrs[] = {
 	&dev_attr_vsync_event.attr,
 	&dev_attr_ad.attr,
 	&dev_attr_dyn_pu.attr,
+	&dev_attr_rgb.attr,
+	&dev_attr_pcc_matrix.attr,
+	&dev_attr_pcc_format.attr,
 	&dev_attr_msm_cmd_autorefresh_en.attr,
 	NULL,
 };
