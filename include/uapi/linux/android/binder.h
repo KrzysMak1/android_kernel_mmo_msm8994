@@ -186,6 +186,19 @@ struct binder_version {
 	__s32       protocol_version;
 };
 
+struct binder_freeze_info {
+	__u32 pid;
+	__u32 enable;
+	__u32 timeout_ms;
+};
+
+struct binder_frozen_status_info {
+	__u32 pid;
+	/* Bit 0: rejected sync transaction. Bit 1: transactions pending. */
+	__u32 sync_recv;
+	__u32 async_recv;
+};
+
 /* This is the current protocol version. */
 #ifdef BINDER_IPC_32BIT
 #define BINDER_CURRENT_PROTOCOL_VERSION 7
@@ -201,6 +214,8 @@ struct binder_version {
 #define	BINDER_THREAD_EXIT		_IOW('b', 8, __s32)
 #define BINDER_VERSION			_IOWR('b', 9, struct binder_version)
 #define BINDER_SET_CONTEXT_MGR_EXT	_IOW('b', 13, struct flat_binder_object)
+#define BINDER_FREEZE			_IOW('b', 14, struct binder_freeze_info)
+#define BINDER_GET_FROZEN_INFO		_IOWR('b', 15, struct binder_frozen_status_info)
 
 /*
  * NOTE: Two special error codes you should check for when calling
@@ -381,6 +396,7 @@ enum binder_driver_return_protocol {
 	 * The the last transaction (either a bcTRANSACTION or
 	 * a bcATTEMPT_ACQUIRE) failed (e.g. out of memory).  No parameters.
 	 */
+	BR_FROZEN_REPLY = _IO('r', 18),
 };
 
 enum binder_driver_command_protocol {

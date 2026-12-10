@@ -455,6 +455,15 @@ static u64 freezer_parent_freezing_read(struct cgroup *cgroup, struct cftype *cf
 	return (bool)(freezer->state & CGROUP_FREEZING_PARENT);
 }
 
+/*
+ * Talkman: tells userspace (Android CachedAppOptimizer) that a task frozen by
+ * this cgroup v1 freezer can still be killed with SIGKILL without thawing.
+ */
+static u64 freezer_killable_read(struct cgroup *cgroup, struct cftype *cft)
+{
+	return 1;
+}
+
 static struct cftype files[] = {
 	{
 		.name = "state",
@@ -471,6 +480,11 @@ static struct cftype files[] = {
 		.name = "parent_freezing",
 		.flags = CFTYPE_NOT_ON_ROOT,
 		.read_u64 = freezer_parent_freezing_read,
+	},
+	{
+		.name = "killable",
+		.flags = CFTYPE_ONLY_ON_ROOT,
+		.read_u64 = freezer_killable_read,
 	},
 	{ }	/* terminate */
 };
