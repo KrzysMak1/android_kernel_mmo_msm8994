@@ -12,6 +12,7 @@
 
 #include <linux/module.h>
 #include <linux/init.h>
+#include <linux/string.h>
 #include <linux/debugfs.h>
 #include <linux/kernel.h>
 #include <linux/errno.h>
@@ -232,6 +233,23 @@ static const char * const qpnp_poff_reason[] = {
  */
 static int warm_boot;
 module_param(warm_boot, int, 0);
+
+/*
+ * Talkman (Lumia 950) off-mode charging, 24.11.2026.
+ * A cold power-on caused by plugging in a charger while the phone is off is
+ * reported as PON1 (triggered by the secondary PMIC) on PM8994 (SID0) together
+ * with "USB charger insertion" on PMI8994 (SID2). Cold power-key boots report
+ * PON1 on SID0 with Hard Reset on SID2, so the USB bit on SID2 is what tells them
+ * apart (work/offmode-charge-20261102 and rom-current-20261124 notes). For that
+ * combination only, ask Android to start its charger mode. The firmware
+ * (UEFI/BCD/LK) is not involved. Disable with qpnp-power-on.offmode_charger=0.
+ */
+static int offmode_charger = 1;
+module_param(offmode_charger, int, 0444);
+#define TALKMAN_PON_SIDS 16
+static u8 talkman_pon_sts[TALKMAN_PON_SIDS];
+static bool talkman_pon_seen[TALKMAN_PON_SIDS];
+static bool talkman_pon_cold[TALKMAN_PON_SIDS];
 
 static int
 qpnp_pon_masked_write(struct qpnp_pon *pon, u16 addr, u8 mask, u8 val)
@@ -1800,6 +1818,11 @@ static int qpnp_pon_probe(struct spmi_device *spmi)
 
 	index = ffs(pon_sts) - 1;
 	cold_boot = !qpnp_pon_is_warm_reset();
+	if (pon->spmi->sid < TALKMAN_PON_SIDS) {
+		talkman_pon_sts[pon->spmi->sid] = pon_sts;
+		talkman_pon_cold[pon->spmi->sid] = cold_boot;
+		talkman_pon_seen[pon->spmi->sid] = true;
+	}
 	if (index >= ARRAY_SIZE(qpnp_pon_reason) || index < 0) {
 		dev_info(&pon->spmi->dev,
 			"PMIC@SID%d Power-on reason: Unknown and '%s' boot\n",
@@ -1997,6 +2020,43 @@ static struct spmi_driver qpnp_pon_driver = {
 	.probe		= qpnp_pon_probe,
 	.remove		= qpnp_pon_remove,
 };
+
+#define TALKMAN_PON_BIT_HARD_RESET	(1 << 0)
+#define TALKMAN_PON_BIT_USB	(1 << 4)
+#define TALKMAN_PON_BIT_PON1	(1 << 5)
+#define TALKMAN_PON_BIT_KPD	(1 << 7)
+
+static int __init talkman_offmode_charger_init(void)
+{
+	u8 sid0 = talkman_pon_sts[0], sid2 = talkman_pon_sts[2];
+	char *cmdline;
+
+	if (!offmode_charger || !talkman_pon_seen[0] || !talkman_pon_seen[2])
+		return 0;
+	if (!talkman_pon_cold[0] || !talkman_pon_cold[2])
+		return 0;
+	if (!(sid0 & TALKMAN_PON_BIT_PON1) || !(sid2 & TALKMAN_PON_BIT_USB))
+		return 0;
+	if ((sid0 | sid2) & TALKMAN_PON_BIT_KPD)
+		return 0;
+	/*
+	 * A reboot with the cable attached (adb/fastboot reboot, power-key reset) is a PMIC
+	 * hard reset: SID0 0x21, SID2 0x31 (26.11.2026). A real cable insertion while off is
+	 * SID0 0x20, SID2 0x10 (charger.md). Only the latter may start the charger UI.
+	 */
+	if ((sid0 | sid2) & TALKMAN_PON_BIT_HARD_RESET)
+		return 0;
+	if (strstr(saved_command_line, "androidboot.mode="))
+		return 0;
+	cmdline = kasprintf(GFP_KERNEL, "%s androidboot.mode=charger", saved_command_line);
+	if (!cmdline)
+		return 0;
+	saved_command_line = cmdline;
+	pr_info("qpnp-power-on: charger power-on (SID0 0x%02x, SID2 0x%02x): androidboot.mode=charger\n",
+		sid0, sid2);
+	return 0;
+}
+late_initcall_sync(talkman_offmode_charger_init);
 
 static int __init qpnp_pon_init(void)
 {

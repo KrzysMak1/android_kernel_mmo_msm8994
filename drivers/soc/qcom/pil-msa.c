@@ -11,6 +11,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/slab.h>
 #include <linux/device.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
@@ -91,6 +92,10 @@ module_param(modem_auth_timeout_ms, int, S_IRUGO | S_IWUSR);
 static uint modem_trigger_panic;
 module_param(modem_trigger_panic, uint, S_IRUGO | S_IWUSR);
 
+/* Bounded diagnostic pause so early MPSS failures can be streamed over ADB. */
+static uint metadata_delay_ms;
+module_param(metadata_delay_ms, uint, S_IRUGO | S_IWUSR);
+
 /*
  * talkman lab knobs (/sys/module/pil_msa/parameters/). The Lumia 950 boot
  * chain (Windows UEFI + its TZ) answers every MBA staging address tried so
@@ -149,8 +154,9 @@ module_param(lab_unlock, uint, S_IRUGO | S_IWUSR);
  */
 static uint lab_code_span;
 module_param(lab_code_span, uint, S_IRUGO | S_IWUSR);
-/* PAS_INIT_IMAGE(cmd 1) with packed metadata (SCM_RW). 0 disables. */
-static uint lab_init_image = 1;
+/* Optional historical PAS experiment. The MSA path authenticates through
+ * MBA/RMB; this extra call hangs the retail Windows TZ and must stay off. */
+static uint lab_init_image;
 module_param(lab_init_image, uint, S_IRUGO | S_IWUSR);
 /* lab: if nonzero, this value is written to RMB_MBA_IMAGE instead of the staging address (0xffffffff writes 0) */
 static uint lab_rmb_image;
@@ -1160,11 +1166,36 @@ void *pil_mss_mba_alloc(struct modem_data *md, size_t size, bool mdata,
 	pr_err("talkman lab: ioremap %#llx+%zx failed%s\n",
 	       (u64)base, size, mdata ? " (no dma)" : ", dma fallback");
 dma:
-	if (mdata) {
-		pr_err("talkman lab: metadata dma fallback refused\n");
+	/* The ordinary CAF path owns both buffers through mba_mem_dev.
+	 * Refusing metadata here even with no fixed/lab mappings prevents
+	 * authentication before MBA can inspect the unmodified MDT.
+	 * Keep failed explicit metadata mappings fail-closed: their matching
+	 * free path is an iounmap, not a dma_free_attrs. */
+	if (mdata && (md->mba_region_size || lab_mba_stage || lab_mdata_stage)) {
+		pr_err("talkman lab: explicit metadata mapping failed; no dma fallback\n");
 		return NULL;
 	}
-	return dma_alloc_attrs(&md->mba_mem_dev, size, phys, GFP_KERNEL, attrs);
+	if (mdata && metadata_delay_ms) {
+		pr_emerg("MBA metadata diagnostic: entering DMA allocator, size %zx\n", size);
+		msleep(2000);
+	}
+	virt = dma_alloc_attrs(&md->mba_mem_dev, size, phys, GFP_KERNEL, attrs);
+	/* RMB_PMI_META_DATA is a 32-bit address register. */
+	if (mdata && virt && ((u64)*phys + size > (1ULL << 32))) {
+		pr_err("MBA metadata DMA address exceeds RMB range: %pad+%zx\n",
+		       phys, size);
+		dma_free_attrs(&md->mba_mem_dev, size, virt, *phys, attrs);
+		return NULL;
+	}
+	if (mdata) {
+		if (virt)
+			pr_info("MBA metadata DMA buffer %pad+%zx\n", phys, size);
+		else
+			pr_err("MBA metadata DMA allocation failed (size %zx)\n", size);
+		if (metadata_delay_ms)
+			msleep(2000);
+	}
+	return virt;
 }
 
 void pil_mss_mba_free(struct modem_data *md, size_t size, void *virt,
@@ -1610,6 +1641,12 @@ static int pil_msa_auth_modem_mdt(struct pil_desc *pil, const u8 *metadata,
 	drv->lab_auth_start = 0;
 	drv->lab_auth_span_len = 0;
 	drv->lab_auth_filesz_len = 0;
+	if (metadata_delay_ms) {
+		unsigned int delay = min(metadata_delay_ms, 30000U);
+
+		dev_warn(pil->dev, "MBA metadata diagnostic pause %u ms\n", delay);
+		msleep(delay);
+	}
 	drv->mba_mem_dev.coherent_dma_mask =
 		DMA_BIT_MASK(sizeof(dma_addr_t) * 8);
 	dma_set_attr(DMA_ATTR_STRONGLY_ORDERED, &attrs);
@@ -1621,6 +1658,7 @@ static int pil_msa_auth_modem_mdt(struct pil_desc *pil, const u8 *metadata,
 	 */
 	{
 		size_t alloc_sz = ALIGN(size, SZ_16K);
+		u8 *staging;
 
 		if (alloc_sz < SZ_16K)
 			alloc_sz = SZ_16K;
@@ -1633,8 +1671,22 @@ static int pil_msa_auth_modem_mdt(struct pil_desc *pil, const u8 *metadata,
 			ret = -ENOMEM;
 			goto fail;
 		}
-		memset(mdata_virt, 0, alloc_sz);
-		packed = lab_pack_pmi_metadata(mdata_virt, alloc_sz,
+		/* STRONGLY_ORDERED DMA is Device memory on this arm64 tree.
+		 * memset may issue DC ZVA and memcpy may use unaligned stores;
+		 * neither is valid for that mapping. Pack in ordinary RAM, then
+		 * transfer the complete zero-padded buffer with I/O-safe stores. */
+		staging = kzalloc(alloc_sz, GFP_KERNEL);
+		if (!staging) {
+			pil_mss_mba_free(drv, alloc_sz, mdata_virt,
+					 mdata_phys, &attrs);
+			ret = -ENOMEM;
+			goto fail;
+		}
+		if (metadata_delay_ms) {
+			pr_emerg("MBA metadata diagnostic: normal-RAM zero-fill complete\n");
+			msleep(2000);
+		}
+		packed = lab_pack_pmi_metadata(staging, alloc_sz,
 					       metadata, size, mdata_phys);
 		if (!packed) {
 			dev_err(pil->dev,
@@ -1642,11 +1694,14 @@ static int pil_msa_auth_modem_mdt(struct pil_desc *pil, const u8 *metadata,
 				size);
 			pil_mss_mba_free(drv, alloc_sz, mdata_virt,
 					 mdata_phys, &attrs);
+			kfree(staging);
 			ret = -EINVAL;
 			goto fail;
 		}
 		if (lab_reloc_headers && !lab_identity)
-			pil_reloc_elf_paddrs_in_mdt(pil, mdata_virt, packed);
+			pil_reloc_elf_paddrs_in_mdt(pil, staging, packed);
+		memcpy_toio((void __iomem *)mdata_virt, staging, alloc_sz);
+		kfree(staging);
 		hash_pa = lab_hash_paddr(mdata_virt, packed);
 		talkman_mba_emerg("talkman-mba MBA metadata: mdt %zu packed %zu mapped %zu at %pad (hash paddr %08x align_ok=%d win_hash=%u)\n",
 		       size, packed, alloc_sz, &mdata_phys, hash_pa,
@@ -1655,6 +1710,10 @@ static int pil_msa_auth_modem_mdt(struct pil_desc *pil, const u8 *metadata,
 				  packed, mdata_phys);
 		/* Keep alloc_sz so the matching free uses the same length. */
 		size = alloc_sz;
+	}
+	if (metadata_delay_ms) {
+		pr_emerg("MBA metadata diagnostic: metadata pack complete\n");
+		msleep(2000);
 	}
 	/* wmb() drains write-combine; mapping is PROT_NORMAL_NC. */
 	wmb();
@@ -1711,6 +1770,10 @@ static int pil_msa_auth_modem_mdt(struct pil_desc *pil, const u8 *metadata,
 
 	/* After any preload so a successful SHARE cannot lock AP out. */
 	lab_share_memory(pil->dev);
+	if (metadata_delay_ms) {
+		pr_emerg("MBA metadata diagnostic: share complete; init-image next=%u\n", lab_init_image);
+		msleep(2000);
+	}
 	if (lab_init_image && lab_tz_pas_id)
 		lab_scm_pas_init_image(pil->dev, lab_tz_pas_id, mdata_phys);
 
