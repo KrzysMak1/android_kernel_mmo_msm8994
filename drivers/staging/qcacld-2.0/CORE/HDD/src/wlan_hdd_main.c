@@ -15376,14 +15376,25 @@ int hdd_wlan_startup(struct device *dev, v_VOID_t *hif_sc)
                                   NET_NAME_UNKNOWN,
                                   rtnl_lock_enable);
    } else {
-      pAdapter = hdd_open_adapter(pHddCtx, WLAN_HDD_INFRA_STATION, "wlan%d",
+      tANI_U8 initial_mode = WLAN_HDD_INFRA_STATION;
+#ifndef MODULE
+      /* Android selects the built-in driver's firmware role through fwpath.
+       * Create the AP before the HAL opens wlan0. Starting as STA makes
+       * hostapd lower the last interface to change its type, which unloads
+       * this static driver before NL80211_CMD_SET_INTERFACE can finish.
+       */
+      if (!strncmp(fwpath_mode_local, "ap", 2) &&
+          (!fwpath_mode_local[2] || fwpath_mode_local[2] == '\n'))
+         initial_mode = WLAN_HDD_SOFTAP;
+#endif
+      pAdapter = hdd_open_adapter(pHddCtx, initial_mode, "wlan%d",
                                   wlan_hdd_get_intf_addr(pHddCtx),
                                   NET_NAME_UNKNOWN,
                                   rtnl_lock_enable);
 
 #ifdef WLAN_OPEN_P2P_INTERFACE
       /* Open P2P device interface */
-      if (pAdapter != NULL) {
+      if (pAdapter != NULL && initial_mode != WLAN_HDD_SOFTAP) {
          if (pHddCtx->cfg_ini->isP2pDeviceAddrAdministrated &&
              !(pHddCtx->cfg_ini->intfMacAddr[0].bytes[0] & 0x02)) {
             vos_mem_copy(pHddCtx->p2pDeviceAddress.bytes,

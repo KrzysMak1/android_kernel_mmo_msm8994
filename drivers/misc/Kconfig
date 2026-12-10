@@ -637,4 +637,12 @@ source "drivers/misc/altera-stapl/Kconfig"
 source "drivers/misc/mei/Kconfig"
 source "drivers/misc/vmw_vmci/Kconfig"
 source "drivers/misc/qcom/Kconfig"
+config TALKMAN_KLOG
+	bool "Talkman boot black box (kernel log to the raw metadata partition)"
+	default n
+	help
+	  Inert unless the kernel command line has talkman_klog=1. Then the kernel
+	  log is copied every 2 s for 15 minutes to the 2 MiB GPT partition named
+	  "metadata" on mmcblk0, for diagnosing boots that hang before USB/adb.
+
 endmenu
