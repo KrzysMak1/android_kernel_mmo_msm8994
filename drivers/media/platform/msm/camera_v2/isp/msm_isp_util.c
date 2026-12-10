@@ -13,6 +13,9 @@
 #include <linux/io.h>
 #include <media/v4l2-subdev.h>
 #include <linux/ratelimit.h>
+#include <linux/moduleparam.h>
+#include <linux/of.h>
+#include <linux/hrtimer.h>
 
 #include "msm.h"
 #include "msm_isp_util.h"
@@ -26,6 +29,16 @@ static DEFINE_MUTEX(bandwidth_mgr_mutex);
 static struct msm_isp_bandwidth_mgr isp_bandwidth_mgr;
 
 static uint64_t msm_isp_cpp_clk_rate;
+
+/* Temporary opt-in trace of existing VFE44 commands and PIX update events. */
+static bool talkman_srgb_trace;
+module_param_named(talkman_srgb_trace, talkman_srgb_trace, bool, 0644);
+
+static bool msm_isp_srgb_trace_enabled(struct vfe_device *vfe_dev)
+{
+	return unlikely(READ_ONCE(talkman_srgb_trace)) && vfe_dev &&
+		of_device_is_compatible(vfe_dev->pdev->dev.of_node, "qcom,vfe44");
+}
 
 #define VFE40_8974V2_VERSION 0x1001001A
 static struct msm_bus_vectors msm_isp_init_vectors[] = {
@@ -1274,6 +1287,68 @@ static int msm_isp_send_hw_cmd(struct vfe_device *vfe_dev,
 	return 0;
 }
 
+static void msm_isp_srgb_trace_cmd(struct vfe_device *vfe_dev,
+	const struct msm_vfe_reg_cfg_cmd *cmd, const uint32_t *data,
+	uint32_t data_len, unsigned int index, int rc)
+{
+	static const struct {
+		uint32_t start;
+		uint32_t end;
+	} ranges[] = { {0x18, 0x1c}, {0x588, 0x59c}, {0x5d0, 0x604} };
+	static DEFINE_RATELIMIT_STATE(limit, HZ, 240);
+	const struct msm_vfe_reg_rw_info *rw = &cmd->u.rw_info;
+	uint32_t offset, len, frame;
+	unsigned int i;
+
+	switch (cmd->cmd_type) {
+	case VFE_WRITE:
+	case VFE_WRITE_MB:
+		offset = rw->reg_offset;
+		len = rw->len;
+		if (!len || ((offset | len | rw->cmd_data_offset) & 3) ||
+		    len > UINT_MAX - offset || rw->cmd_data_offset > data_len ||
+		    len > data_len - rw->cmd_data_offset || !data)
+			return;
+		break;
+	case VFE_CFG_MASK:
+		offset = cmd->u.mask_info.reg_offset;
+		len = sizeof(uint32_t);
+		if ((offset & 3) || offset > UINT_MAX - len)
+			return;
+		break;
+	default:
+		return;
+	}
+
+	frame = READ_ONCE(vfe_dev->axi_data.src_info[VFE_PIX_0].frame_id);
+	for (i = 0; i < ARRAY_SIZE(ranges); i++) {
+		uint32_t first = max(offset, ranges[i].start);
+		uint32_t end = min(offset + len, ranges[i].end);
+		unsigned long long now;
+
+		if (first >= end || !__ratelimit(&limit))
+			continue;
+		now = ktime_to_us(ktime_get());
+		if (cmd->cmd_type == VFE_CFG_MASK) {
+			pr_info("TALKMAN_SRGB_VFE vfe=%d tid=%d monoUs=%llu "
+				"pixFrame=%u index=%u type=%u rc=%d offset=%03x "
+				"mask=%08x val=%08x\n",
+				vfe_dev->pdev->id, task_pid_nr(current), now, frame,
+				index, cmd->cmd_type, rc, first,
+				cmd->u.mask_info.mask, cmd->u.mask_info.val);
+		} else {
+			const uint8_t *bytes = (const uint8_t *)data;
+
+			pr_info("TALKMAN_SRGB_VFE vfe=%d tid=%d monoUs=%llu "
+				"pixFrame=%u index=%u type=%u rc=%d offset=%03x "
+				"bytesLE=%*phN\n",
+				vfe_dev->pdev->id, task_pid_nr(current), now, frame,
+				index, cmd->cmd_type, rc, first, (int)(end - first),
+				bytes + rw->cmd_data_offset + (first - offset));
+		}
+	}
+}
+
 int msm_isp_proc_cmd(struct vfe_device *vfe_dev, void *arg)
 {
 	int rc = 0, i;
@@ -1317,9 +1392,13 @@ int msm_isp_proc_cmd(struct vfe_device *vfe_dev, void *arg)
 		}
 	}
 
-	for (i = 0; i < proc_cmd->num_cfg; i++)
+	for (i = 0; i < proc_cmd->num_cfg; i++) {
 		rc = msm_isp_send_hw_cmd(vfe_dev, &reg_cfg_cmd[i],
 			cfg_data, proc_cmd->cmd_len);
+		if (msm_isp_srgb_trace_enabled(vfe_dev))
+			msm_isp_srgb_trace_cmd(vfe_dev, &reg_cfg_cmd[i],
+				cfg_data, proc_cmd->cmd_len, i, rc);
+	}
 
 	if (copy_to_user(proc_cmd->cfg_data,
 			cfg_data, proc_cmd->cmd_len)) {
@@ -1339,7 +1418,17 @@ int msm_isp_send_event(struct vfe_device *vfe_dev,
 	uint32_t event_type,
 	struct msm_isp_event_data *event_data)
 {
+	static DEFINE_RATELIMIT_STATE(srgb_irq_limit, HZ, 120);
 	struct v4l2_event isp_event;
+
+	if (event_type == (ISP_EVENT_REG_UPDATE | VFE_PIX_0) &&
+	    msm_isp_srgb_trace_enabled(vfe_dev) && __ratelimit(&srgb_irq_limit))
+		pr_info("TALKMAN_SRGB_PIX_IRQ vfe=%d frame=%u "
+			"irqMonoUs=%llu observedMonoUs=%llu\n",
+			vfe_dev->pdev->id, event_data->frame_id,
+			(unsigned long long)event_data->mono_timestamp.tv_sec *
+				1000000ULL + event_data->mono_timestamp.tv_usec,
+			(unsigned long long)ktime_to_us(ktime_get()));
 	memset(&isp_event, 0, sizeof(struct v4l2_event));
 	isp_event.id = 0;
 	isp_event.type = event_type;

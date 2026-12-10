@@ -19,6 +19,18 @@
 #include "msm_camera_dt_util.h"
 #include "msm_cci.h"
 
+/* talkman (Lumia 950 RM-1104): the camera flash LEDs are switched by TORCH_EN
+ * GPIO 12 (gpio-leds "led:flash_torch", DT default trigger
+ * talkman_flash_trigger). Measured: the PMI8994 flash/torch outputs of
+ * qcom,camera-flash do not light the scene. Every torch (low) or flash (high)
+ * request also lights the GPIO LED; off/release turn it off. */
+static struct led_trigger *talkman_flash_trigger;
+static void talkman_flash_led(int on)
+{
+	if (talkman_flash_trigger)
+		led_trigger_event(talkman_flash_trigger, on ? LED_FULL : 0);
+}
+
 #undef CDBG
 #define CDBG(fmt, args...) pr_debug(fmt, ##args)
 
@@ -386,6 +398,7 @@ static int32_t msm_flash_off(struct msm_flash_ctrl_t *flash_ctrl,
 
 	CDBG("Enter\n");
 
+	talkman_flash_led(0);
 	for (i = 0; i < flash_ctrl->flash_num_sources; i++)
 		if (flash_ctrl->flash_trigger[i])
 			led_trigger_event(flash_ctrl->flash_trigger[i], 0);
@@ -468,6 +481,16 @@ static int32_t msm_flash_init(
 			flash_data->flash_duration[i] =
 				flash_ctrl->flash_max_duration[i];
 		}
+	} else if (flash_ctrl->flash_driver_type == FLASH_DRIVER_PMIC &&
+		talkman_flash_trigger) {
+		/* talkman: the Clark sensor stack describes its sky81296 I2C
+		 * chip; keep the DT trigger driver and its current limits. */
+		pr_info_once("%s: userspace flash type %d, using DT LED triggers\n",
+			__func__, flash_data->cfg.flash_init_info->flash_driver_type);
+		flash_driver_type = flash_ctrl->flash_driver_type;
+		for (i = 0; i < MAX_LED_TRIGGERS; i++)
+			flash_data->flash_duration[i] =
+				flash_ctrl->flash_max_duration[i];
 	}
 
 	if (flash_driver_type == FLASH_DRIVER_DEFAULT) {
@@ -573,6 +596,8 @@ static int32_t msm_flash_low(
 		if (flash_ctrl->flash_trigger[i])
 			led_trigger_event(flash_ctrl->flash_trigger[i], 0);
 
+	talkman_flash_led(1);
+
 	/* Turn on flash triggers */
 	for (i = 0; i < flash_ctrl->torch_num_sources; i++) {
 		if (flash_ctrl->torch_trigger[i]) {
@@ -609,6 +634,7 @@ static int32_t msm_flash_high(
 		if (flash_ctrl->torch_trigger[i])
 			led_trigger_event(flash_ctrl->torch_trigger[i], 0);
 
+	talkman_flash_led(1);
 	/* Turn on flash triggers */
 	for (i = 0; i < flash_ctrl->flash_num_sources; i++) {
 		if (flash_ctrl->flash_trigger[i]) {
@@ -1110,6 +1136,9 @@ static int32_t msm_flash_platform_probe(struct platform_device *pdev)
 	struct msm_camera_cci_client *cci_client = NULL;
 
 	CDBG("Enter");
+	if (!talkman_flash_trigger)
+		led_trigger_register_simple("talkman_flash_trigger",
+			&talkman_flash_trigger);
 	if (!pdev->dev.of_node) {
 		pr_err("of_node NULL\n");
 		return -EINVAL;

@@ -54,6 +54,14 @@ static struct msm_cam_clk_info csid_clk_src_info[CSID_NUM_CLK_MAX];
 #define MAX_CSID_DEV 4
 static struct csid_device *csid_devs[MAX_CSID_DEV];
 
+static bool talkman_pdaf_csid_trace;
+module_param(talkman_pdaf_csid_trace, bool, 0644);
+MODULE_PARM_DESC(talkman_pdaf_csid_trace, "Read-only CSID0 PDAF telemetry");
+
+static bool talkman_pdaf_csid_cfg22;
+module_param(talkman_pdaf_csid_cfg22, bool, 0644);
+MODULE_PARM_DESC(talkman_pdaf_csid_cfg22, "Test cfg 0x22 for CSID0 CID1 DT36 on next configuration");
+
 static struct camera_vreg_t csid_vreg_info[] = {
 	{"qcom,mipi-csi-vdd", 0, 0, 12000},
 };
@@ -112,9 +120,23 @@ static int msm_csid_cid_lut(
 			(csid_lut_params->vc_cfg[i]->cid >> 2) * 4);
 
 		val = (csid_lut_params->vc_cfg[i]->decode_format << 4) | 0x3;
-		msm_camera_io_w(val, csid_dev->base +
-			csid_dev->ctrl_reg->csid_reg.csid_cid_n_cfg_addr +
-			(csid_lut_params->vc_cfg[i]->cid * 4));
+		if (csid_dev->pdev->id == 0 &&
+		    csid_lut_params->vc_cfg[i]->cid == 1 &&
+		    csid_lut_params->vc_cfg[i]->dt == 0x36 && val == 0x23) {
+			void __iomem *cfg = csid_dev->base +
+				csid_dev->ctrl_reg->csid_reg.csid_cid_n_cfg_addr + 4;
+
+			if (ACCESS_ONCE(talkman_pdaf_csid_cfg22))
+				val = 0x22;
+			msm_camera_io_w(val, cfg);
+			if (ACCESS_ONCE(talkman_pdaf_csid_trace))
+				pr_info("PDAFALL_CSID csid=0 cid=1 dt=0x36 wanted=0x%x cfg=0x%x\n",
+					val, msm_camera_io_r(cfg));
+		} else {
+			msm_camera_io_w(val, csid_dev->base +
+				csid_dev->ctrl_reg->csid_reg.csid_cid_n_cfg_addr +
+				(csid_lut_params->vc_cfg[i]->cid * 4));
+		}
 	}
 	return rc;
 }
@@ -203,6 +225,8 @@ static int msm_csid_config(struct csid_device *csid_dev,
 		return -EINVAL;
 	}
 
+	if (ACCESS_ONCE(talkman_pdaf_csid_trace) && csid_dev->pdev->id == 0)
+		msm_csid_dump_stats(csid_dev, "PDAFALL before CFG", 0);
 	msm_csid_reset(csid_dev);
 
 	csid_clk_ptr = csid_dev->csid_clk;
@@ -482,6 +506,8 @@ static int msm_csid_release(struct csid_device *csid_dev)
 
 	irq = msm_camera_io_r(csid_dev->base +
 		csid_dev->ctrl_reg->csid_reg.csid_irq_status_addr);
+	if (ACCESS_ONCE(talkman_pdaf_csid_trace) && csid_dev->pdev->id == 0)
+		msm_csid_dump_stats(csid_dev, "PDAFALL before RELEASE", irq);
 	msm_camera_io_w(irq, csid_dev->base +
 		csid_dev->ctrl_reg->csid_reg.csid_irq_clear_cmd_addr);
 	msm_camera_io_w(0, csid_dev->base +

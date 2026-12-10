@@ -10,6 +10,7 @@
  * GNU General Public License for more details.
  */
 #include <linux/io.h>
+#include <linux/module.h>
 #include <media/v4l2-subdev.h>
 #include <asm/div64.h>
 #include "msm_isp_util.h"
@@ -17,6 +18,10 @@
 
 void msm_csid_dump_all(const char *why);
 void msm_csiphy_dump_all(const char *why);
+
+static bool talkman_pdaf_rdi_trace;
+module_param(talkman_pdaf_rdi_trace, bool, 0644);
+MODULE_PARM_DESC(talkman_pdaf_rdi_trace, "Rate limited VFE metadata RDI completion telemetry");
 
 #define SRC_TO_INTF(src) \
 	((src < RDI_INTF_0 || src == VFE_AXI_SRC_MAX) ? VFE_PIX_0 : \
@@ -1503,6 +1508,21 @@ static void msm_isp_process_done_buf(struct vfe_device *vfe_dev,
 				"%s: vfe_id %d send buf_divert buf-id %d bufq %x\n",
 				__func__, vfe_dev->pdev->id, buf->buf_idx,
 				buf->bufq_handle);
+
+			if (ACCESS_ONCE(talkman_pdaf_rdi_trace) &&
+			    stream_info->stream_src >= RDI_INTF_0 &&
+			    stream_info->stream_src <= RDI_INTF_2)
+				pr_info_ratelimited("PDAFALL_RDI vfe=%d rdi=%d cid=%u src=%u session=%u stream=%u frame=%u idx=%d fmt=0x%x w=%u h=%u stride=%u\n",
+					vfe_dev->pdev->id,
+					stream_info->stream_src - RDI_INTF_0,
+					stream_info->plane_cfg[0].rdi_cid,
+					stream_info->plane_cfg[0].csid_src,
+					stream_info->session_id, stream_info->stream_id,
+					frame_id, buf->buf_idx,
+					stream_info->runtime_output_format,
+					stream_info->plane_cfg[0].output_width,
+					stream_info->plane_cfg[0].output_height,
+					stream_info->plane_cfg[0].output_stride);
 
 			msm_isp_send_event(vfe_dev, ISP_EVENT_BUF_DIVERT +
 				stream_idx, &buf_event);
