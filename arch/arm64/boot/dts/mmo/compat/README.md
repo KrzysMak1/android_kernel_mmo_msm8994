@@ -43,3 +43,12 @@ phandles, reservations and the secondary DTB are unchanged. Reproduction and
 boot readback evidence: `work/audio-fix-20261104/repack-jack-polarity.py` and
 `boot-manifest.json` in the parent workspace. This snapshot is now the input
 for subsequent `TALKMAN_COMPAT_DTBS=1` builds, so the jack fix is retained.
+
+2026-12-12 actuator VAF: `qcom,actuator@0` again carries `cam_vaf-supply`
+(pm8994_l23, 2.85 V, op-mode 100000, as on the disabled `qcom,actuator@1`).
+The 2026-10-27 assumption that the rear sensor owns the L23 vote was wrong:
+the userspace sensor power sequence enables only L25/L29, so the VCM had no
+drive power. I2C, busy polling and position readback still passed while the
+lens never moved. With the supply, PDAF phase/DAC slope went from ~0 to
+0.84–0.91 and the lens moves visibly. The DTB was changed with fdtput only;
+`common/talkman-camera.dtsi` does not carry the supply yet.
