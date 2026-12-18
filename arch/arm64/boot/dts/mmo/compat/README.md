@@ -50,5 +50,5 @@ The 2026-10-27 assumption that the rear sensor owns the L23 vote was wrong:
 the userspace sensor power sequence enables only L25/L29, so the VCM had no
 drive power. I2C, busy polling and position readback still passed while the
 lens never moved. With the supply, PDAF phase/DAC slope went from ~0 to
-0.84–0.91 and the lens moves visibly. The DTB was changed with fdtput only;
-`common/talkman-camera.dtsi` does not carry the supply yet.
+0.84–0.91 and the lens moves visibly. The fdtput-only change and phone tests are in
+`work/camera-re16-20261211/boot-vaf` and `phone/RAPORT-TESTOW.md`.

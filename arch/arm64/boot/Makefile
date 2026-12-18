@@ -29,6 +29,13 @@ DTB_OBJS := $(addprefix $(obj)/dts/,$(DTB_LIST))
 ifeq ($(TALKMAN_COMPAT_DTBS),1)
 TALKMAN_COMPAT_DIR := $(srctree)/arch/arm64/boot/dts/mmo/compat
 DTB_OBJS := $(TALKMAN_COMPAT_DIR)/talkman-camera-duke.dtb $(TALKMAN_COMPAT_DIR)/cityman-preserved.dtb
+# Talkman E6 variant: Hill flash DTB derived from the pinned one (off by default).
+ifeq ($(TALKMAN_HILL_FLASH),1)
+TALKMAN_HILL_DTB := $(obj)/talkman-camera-hill.dtb
+$(TALKMAN_HILL_DTB): $(TALKMAN_COMPAT_DIR)/talkman-camera-duke.dtb $(TALKMAN_COMPAT_DIR)/make-talkman-hill-dtb.sh $(TALKMAN_COMPAT_DIR)/make-talkman-hill-dtb.py FORCE
+	DTC=$(objtree)/scripts/dtc/dtc sh $(TALKMAN_COMPAT_DIR)/make-talkman-hill-dtb.sh $< $@
+DTB_OBJS := $(TALKMAN_HILL_DTB) $(TALKMAN_COMPAT_DIR)/cityman-preserved.dtb
+endif
 quiet_cmd_talkman_compat = CAT     $@
       cmd_talkman_compat = (cd $(TALKMAN_COMPAT_DIR) && sha256sum -c SHA256SUMS) && cat $(obj)/Image.gz $(DTB_OBJS) > $@
 endif

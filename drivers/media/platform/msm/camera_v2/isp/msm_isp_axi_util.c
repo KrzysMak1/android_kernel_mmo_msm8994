@@ -643,7 +643,7 @@ void msm_isp_notify(struct vfe_device *vfe_dev, uint32_t event_type,
 
 			vfe_dev->axi_data.src_info[frame_src].frame_id +=
 				vfe_dev->axi_data.src_info[frame_src].
-				sof_counter_step;
+				sof_counter_step; TALKMAN_FLASH_SOF(src_info->frame_id);
 			if (!src_info->frame_id &&
 				!src_info->reg_update_frame_id &&
 				((src_info->frame_id -
@@ -2301,7 +2301,7 @@ static int msm_isp_request_frame(struct vfe_device *vfe_dev,
 
 	if (!stream_info->controllable_output)
 		return 0;
-
+	TALKMAN_FLASH_REQ(frame_id);
 
 	if (stream_info->stream_src >= VFE_AXI_SRC_MAX) {
 		pr_err("%s:%d invalid stream src %d\n", __func__, __LINE__,

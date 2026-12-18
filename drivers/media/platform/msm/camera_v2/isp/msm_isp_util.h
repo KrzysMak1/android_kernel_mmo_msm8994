@@ -79,4 +79,18 @@ void msm_camera_io_dump_2(void __iomem *addr, int size);
 void msm_isp_print_fourcc_error(const char *origin, uint32_t fourcc_format);
 void msm_isp_flush_tasklet(struct vfe_device *vfe_dev);
 
+
+/* Talkman E7: hooks of the Hill frame-synchronised flash.  Empty unless the kernel is built
+ * with TALKMAN_HILL_FLASH=1 (isp/Makefile defines TALKMAN_HILL_FLASH_HOOKS), so the default
+ * build is bit-identical.  The call sites in msm_isp_axi_util.c are on existing lines
+ * (no line shift: __LINE__ in the printk calls stays the same). */
+#ifdef TALKMAN_HILL_FLASH_HOOKS
+#include "msm_flash_sync.h"
+#define TALKMAN_FLASH_SOF(f) msm_flash_sof_notify(f)
+#define TALKMAN_FLASH_REQ(f) msm_flash_capture_request(f)
+#else
+#define TALKMAN_FLASH_SOF(f) do { } while (0)
+#define TALKMAN_FLASH_REQ(f) do { } while (0)
+#endif
+
 #endif /* __MSM_ISP_UTIL_H__ */
