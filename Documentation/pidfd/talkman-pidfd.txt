@@ -1,0 +1,74 @@
+Experimental Talkman process descriptors
+========================================
+
+TALKMAN_PIDFD defaults to n on the existing Linux 3.10.108 mmo_defconfig.
+On ARM64 and AArch32 compat, syscall 434 is pidfd_open and syscall 424
+is pidfd_send_signal. With the opt-in off both resolve to ENOSYS; other
+previously unimplemented syscall slots in the table remain ENOSYS.
+This does not change SELinux, seccomp policies, firmware or device
+configuration.
+
+Supported subset
+----------------
+* pidfd_open(positive_tgid, 0) opens a CLOEXEC anonymous descriptor for a
+  visible thread-group leader. A nonleader TID or unknown flags are
+  rejected. A valid descriptor holds a real struct pid reference, not a
+  numeric ID to look up later. It does not keep a terminated task alive
+  or confer signal permissions.
+* poll/epoll report POLLIN/POLLRDNORM on process exit. The fd remains quiet
+  when a group leader has exited but another thread is alive. An ordinary
+  last close releases the reference; duplicated FDs share the object.
+* pidfd_send_signal(fd, sig, NULL, 0) uses the existing kill_pid_info()
+  path and its ordinary credential, capability, audit and
+  security_task_kill() checks. The target must still be visible from the
+  caller's PID namespace even if the FD was inherited or passed. Signals
+  are never sent through a recycled numeric PID. A stale process handle
+  fails with ESRCH after the original is gone.
+* Nonzero flags and custom siginfo are not implemented. This stage does
+  not support CLONE_PIDFD, waitid(P_PIDFD), pidfd_getfd, PIDFD_THREAD,
+  process_mrelease or pidfd-based setns; it does not add policy exemptions.
+
+The polling check takes the old tasklist read lock around the PIDTYPE_PID
+leader mapping and group-empty state. On this 3.10 tree exit_notify()
+publishes exit_state after calling do_notify_parent(), unlike the newer
+donor path. The backport takes a wake reference after publishing stable
+state, and only wakes pollers after dropping tasklist_lock. release_task
+likewise notifies a zombie leader after final sibling removal, with the
+pre-unhash leader reference and the late-leader case mutually exclusive.
+
+Testing
+-------
+tools/testing/selftests/pidfd/talkman-pidfd.c is an initramfs-only
+AArch64 test. It checks signals only to private children, cross-UID
+ordinary permission denial, namespace visibility for an inherited
+handle, dup/CLOEXEC, EINVAL/EBADF, quiet poll while alive, EPOLLIN after
+exit, continued silence for an exited leader with a living sibling,
+and same-process identity through nonleader exec.
+
+Forced numeric PID reuse takes place only inside an additional private
+PID/mount namespace in the disposable VM. Its config can select EXPERT
+and CHECKPOINT_RESTORE to use that namespace's PID allocator control;
+neither option is added to the product. The optional tiny AArch32
+helper checks real fork, pidfd_open/send_signal, quiet and ready poll,
+reaping, and preserved ENOSYS holes through the compat table. It also
+targets only its own child. SELinux can be enforcing in the VM without
+loading Android sepolicy; this is not Android domain policy validation
+or phone hardware verification.
+
+Provenance and Android consumer
+-------------------------------
+Linux v5.4 219d54332a09e8d8741c1e1982f5eae56099de85 (GPLv2):
+https://github.com/torvalds/linux/blob/219d54332a09e8d8741c1e1982f5eae56099de85/kernel/pid.c
+https://github.com/torvalds/linux/blob/219d54332a09e8d8741c1e1982f5eae56099de85/kernel/fork.c
+https://github.com/torvalds/linux/blob/219d54332a09e8d8741c1e1982f5eae56099de85/kernel/signal.c
+Original pidfd_open and pidfd_send_signal work by Christian Brauner:
+https://github.com/torvalds/linux/commit/32fcb426ec001cb6d5a4a195091a8486ea77e2df
+https://github.com/torvalds/linux/commit/3eb39f47934f9d5a3027fe00d906a45fe3a15fad
+
+Android 17 r2 lmkd needs pidfd_open(pid, 0) for registering processes,
+EPOLLIN to observe completion, and pidfd_send_signal(fd, SIGKILL, NULL, 0)
+when its cgroup fallback cannot send the signal. These are isolated
+kernel primitives, not proof that lmkd or Android 17 works as a system.
+https://android.googlesource.com/platform/system/memory/lmkd/+/refs/tags/android-17.0.0_r2/lmkd.cpp#1125
+https://android.googlesource.com/platform/system/memory/lmkd/+/refs/tags/android-17.0.0_r2/lmkd.cpp#2331
+https://android.googlesource.com/platform/system/memory/lmkd/+/refs/tags/android-17.0.0_r2/reaper.cpp#151

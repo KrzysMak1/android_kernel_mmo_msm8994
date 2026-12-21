@@ -410,6 +410,18 @@ config TALKMAN_PSI_MEMORY_TRIGGER
 	  priority notification to the global memory pressure file.
 	  The metrics option works independently. If unsure, say N.
 
+config TALKMAN_PIDFD
+	bool "Experimental pidfd process handles"
+	depends on ARM64
+	select ANON_INODES
+	default n
+	help
+	  Provide the standard Linux pidfd_open() ABI for thread-group
+	  leaders and process exit notification through poll or epoll.
+	  pidfd_send_signal() accepts only ordinary NULL siginfo and flags=0
+	  and uses the existing signal permission and namespace checks.
+	  If unsure, say N.
+
 config TASK_DELAY_ACCT
 	bool "Enable per-task delay accounting"
 	depends on TASKSTATS

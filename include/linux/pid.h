@@ -2,6 +2,9 @@
 #define _LINUX_PID_H
 
 #include <linux/rcupdate.h>
+#ifdef CONFIG_TALKMAN_PIDFD
+#include <linux/wait.h>
+#endif
 
 enum pid_type
 {
@@ -63,6 +66,9 @@ struct pid
 	/* lists of tasks that use this pid */
 	struct hlist_head tasks[PIDTYPE_MAX];
 	struct rcu_head rcu;
+#ifdef CONFIG_TALKMAN_PIDFD
+	wait_queue_head_t wait_pidfd;
+#endif
 	struct upid numbers[1];
 };
 
