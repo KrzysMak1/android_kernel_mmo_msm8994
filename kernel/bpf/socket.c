@@ -23,6 +23,8 @@
 /* Restricted socket verifier operations adapted for Talkman. */
 #include <linux/bpf.h>
 #include <linux/skbuff.h>
+#include <net/af_unix.h>
+#include <net/sock.h>
 #include "ebpf.h"
 
 /* The existing verifier only permits a whole, initialized BPF stack slice
@@ -58,6 +60,38 @@ static const struct bpf_func_proto bpf_skb_load_bytes_proto = {
 	.arg4_type = ARG_CONST_STACK_SIZE,
 };
 
+/* The vendor skb accounts for send ownership via sock_wfree; edemux
+ * holds its own reference. AF_UNIX can wrap the same send accounting.
+ */
+static u64 bpf_get_socket_uid(u64 r1, u64 r2, u64 r3, u64 r4, u64 r5)
+{
+	const struct sk_buff *skb = (const struct sk_buff *)(unsigned long)r1;
+	struct sock *sk = skb->sk;
+	uid_t uid = overflowuid;
+
+	if (!sk || (skb->destructor != sock_wfree &&
+		    skb->destructor != sock_edemux &&
+		    !unix_skb_has_sender(skb)) || !sk_fullsock(sk))
+		return uid;
+
+	/* Match inode lifetime protection in sock_i_uid(), but never
+	 * substitute GLOBAL_ROOT_UID for an orphaned socket.
+	 */
+	read_lock_bh(&sk->sk_callback_lock);
+	if (sk->sk_socket)
+		uid = from_kuid_munged(sock_net(sk)->user_ns,
+				       SOCK_INODE(sk->sk_socket)->i_uid);
+	read_unlock_bh(&sk->sk_callback_lock);
+	return uid;
+}
+
+static const struct bpf_func_proto bpf_get_socket_uid_proto = {
+	.func = bpf_get_socket_uid,
+	.gpl_only = false,
+	.ret_type = RET_INTEGER,
+	.arg1_type = ARG_PTR_TO_CTX,
+};
+
 static const struct bpf_func_proto *
 sk_filter_func_proto(enum bpf_func_id func_id)
 {
@@ -72,6 +106,8 @@ sk_filter_func_proto(enum bpf_func_id func_id)
 		return &bpf_ktime_get_boot_ns_proto;
 	case BPF_FUNC_skb_load_bytes:
 		return &bpf_skb_load_bytes_proto;
+	case BPF_FUNC_get_socket_uid:
+		return &bpf_get_socket_uid_proto;
 	default:
 		return NULL;
 	}

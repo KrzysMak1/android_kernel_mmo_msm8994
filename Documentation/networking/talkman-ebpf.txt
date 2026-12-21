@@ -488,3 +488,35 @@ userspace ABIs. It uses private loopback datagrams and checks the copied
 bytes, a short-packet failure, UDP corking with loopback scatter/gather
 if reported, rejection of unsupported stack arguments, and the same
 capability restriction. It exercises no raw interfaces or physical NICs.
+
+Socket owner UID (optional next stage)
+-------------------------------------
+Verified socket programs can call BPF_FUNC_get_socket_uid (helper 47)
+on their skb context. This reports the UID of an associated socket
+whose lifetime the vendor skb explicitly holds via send accounting,
+its built-in AF_UNIX accounting wrapper, or early demultiplexing.
+Modular AF_UNIX does not add a dependency from the interpreter. The existing callback lock protects the inode
+association. The UID is mapped in the owning network namespace's user
+namespace, not taken from the executing task or the filter's socket.
+
+An absent, non-full, orphaned or unaudited socket association reports
+the configured overflow UID. This backport does not guess a root
+owner, add a credential cache to struct sock, or look up a socket by
+address or inode. Other attachment contexts, verifier and capability
+requirements, and product settings remain unchanged.
+
+Android 17 R2 Connectivity calls the helper in traffic accounting and
+policy paths. This backport does not supply their program types, maps,
+attachments or loader compatibility.
+
+Upstream helper by Chenbo Feng:
+https://github.com/torvalds/linux/commit/6acc5c2910689fc6ee181bf63085c5efff6a42bd
+Exact Android consumer:
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/progs/netd.c
+
+Build tools/testing/selftests/bpf/talkman-sock-uid.c as above for both
+userspace ABIs. The test uses private UNIX and loopback UDP sockets
+and reads the existing overflow UID from procfs. It checks sender
+socket ownership against process credentials, the unassociated UDP
+effect, and unchanged privileged loading. It does not configure user
+namespace mappings or test Android policy or physical networking.

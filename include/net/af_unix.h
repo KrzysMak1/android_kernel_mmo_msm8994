@@ -14,6 +14,15 @@ extern spinlock_t unix_gc_lock;
 extern struct sock *unix_get_socket(struct file *filp);
 extern struct sock *unix_peer_get(struct sock *);
 
+#if IS_BUILTIN(CONFIG_BPF_SYSCALL) && IS_BUILTIN(CONFIG_UNIX)
+bool unix_skb_has_sender(const struct sk_buff *skb);
+#else
+static inline bool unix_skb_has_sender(const struct sk_buff *skb)
+{
+	return false;
+}
+#endif
+
 #define UNIX_HASH_SIZE	256
 #define UNIX_HASH_BITS	8
 
