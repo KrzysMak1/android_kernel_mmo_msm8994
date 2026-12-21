@@ -128,6 +128,14 @@ VTS or CTS conformance.
   v1 cpuset_v2_mode. Actual CPU offline/online tests passed for both opt-in
   and legacy behavior; this is not unified cgroup2.
 
+- [PR #12](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/12):
+  bounded longest-prefix BPF maps with type-specific creation flags; native
+  and compat QEMU tests passed. No network enforcement inferred from the map.
+- [PR #13](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/13):
+  standalone opt-in kernfs with diagnostic lifetime tests. It does not
+  convert sysfs or register cgroup2; per-CPU reference lifecycles and the
+  actual unified hierarchy are separate prerequisites.
+
 Pinned Android 17 R2 also exposes independent gaps:
 
 - [lmkd monitor initialization](https://android.googlesource.com/platform/system/memory/lmkd/+/refs/tags/android-17.0.0_r2/lmkd.cpp#3554)
