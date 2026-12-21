@@ -223,7 +223,17 @@ The resulting QEMU image (SHA-256
 passed all five separate two-vCPU boots: LRU_HASH (native and compat),
 Binder v8 mixed ABI, v1 cpuset, kernfs, and LPM (native and compat).
 The per-CPU reference selftest passed during each boot. This is
-integrated VM evidence, not a build or boot report for the handset.
+integrated VM evidence, not a boot report for the handset.
+
+The [exact combined source commit](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/commit/507b7a350ef4f3f04bf2f31ec7d71ea02259b3e9)
+also built the full opt-in mmo kernel and 17 modules with
+`TALKMAN_COMPAT_DTBS=1 TALKMAN_HILL_FLASH=1`. The two diagnostics stayed
+off. `Image.gz-dtb` was 9,010,946 bytes, SHA-256
+`a121709211cebb6068d75fc12eb621266e8c02868bb259d81bd575bb3469b9eb`.
+Both appended DTB blobs were individually parsed and matched the
+prior Hill/Cityman variant byte for byte. The product image was not
+booted or released. Matching DTBs does not validate drivers on the
+physical handset.
 
 ### Camera userspace boundary
 
