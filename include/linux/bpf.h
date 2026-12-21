@@ -161,6 +161,7 @@ static inline void bpf_prog_put(struct bpf_prog *prog)
 extern const struct bpf_func_proto bpf_map_lookup_elem_proto;
 extern const struct bpf_func_proto bpf_map_update_elem_proto;
 extern const struct bpf_func_proto bpf_map_delete_elem_proto;
+extern const struct bpf_func_proto bpf_ktime_get_boot_ns_proto;
 
 
 #endif /* _LINUX_BPF_H */
