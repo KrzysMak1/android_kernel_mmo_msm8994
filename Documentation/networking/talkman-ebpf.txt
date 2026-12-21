@@ -195,3 +195,51 @@ https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7
 https://github.com/torvalds/linux/commit/520c8b16505236fc82daa352e6c5e73cd9870cff
 https://github.com/torvalds/linux/commit/e0e0be8a835520e2f7c89f214dfda570922a1b90
 https://github.com/mukul2259/kernel_oneplus_msm8994/commit/df8c62f5bdc4a287e5cb54ef1ae400cfe0c084a6
+
+Experimental access modes for bpffs object reopening
+----------------------------------------------------
+
+Android 17 r2 Connectivity's BpfSyscallWrappers.h defines mapRetrieveRO,
+mapRetrieveWO and retrieveProgram using BPF_OBJ_GET with file_flags (including
+BPF_F_RDONLY for programs). BpfMapRO and BpfHandler are examples of consumers.
+This stage implements those access modes only, not the companion Android
+file-locking, map-info or program-type requirements.
+
+Behavior for an existing pin:
+* Zero flags, including old 12-byte BPF_OBJ_GET callers, still return O_RDWR.
+* Maps accept BPF_F_RDONLY (O_RDONLY) and BPF_F_WRONLY (O_WRONLY). Lookup and
+  next-key need readable descriptors; update and delete need writable ones.
+  A disallowed map data operation returns EPERM.
+* Read-only program descriptors may attach an existing verified socket
+  filter with the same CAP_SYS_ADMIN and socket checks as before. They
+  do not authorize replacing its immutable code or repinning it. Programs
+  do not accept write-only reopening.
+* Access checks on the bpffs inode and its mount use the requested mode.
+  A read-only reopen can succeed on a read-only mount. A writable reopen
+  cannot. Returned descriptors retain FD_CLOEXEC.
+* Unknown flags, simultaneous RDONLY/WRONLY and nonzero flags on BPF_OBJ_PIN
+  are rejected with EINVAL. BPF_OBJ_PIN of a restricted descriptor fails
+  with EPERM rather than creating a second pin with broader rights.
+* The old verifier/interpreter retains map pointers rather than per-FD
+  access modes after relocation, so BPF_PROG_LOAD requires a read/write
+  map FD for every map relocation. Restricted descriptors cannot pass via
+  helpers; this deliberate restriction is narrower than modern Linux.
+* All BPF syscalls remain privileged. BPF_MAP_CREATE and BPF_PROG_LOAD
+  still produce O_RDWR descriptors; their ABIs do not change.
+
+The exported ABI uses the upstream bits/layout from Chenbo Feng's
+"bpf: Add file mode configuration into bpf maps" at
+https://github.com/torvalds/linux/commit/6e71b04a82248ccf13a94b85cbc674a9fefe53f5
+and adapts its VFS and per-operation mode checks to 3.10.108. This tree
+keeps privilege gates and intentionally does not import map creation flags,
+map IDs, mmap, locks or unprivileged behavior. The exact Android 17 r2 source:
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/syscall_wrappers/include/BpfSyscallWrappers.h
+
+Compile tools/testing/selftests/bpf/talkman-file-modes.c with a target
+userspace compiler as above. Run from a trusted test context allowed to
+mount bpffs and use BPF, with writable /tmp and ordinary local sockets.
+The test uses private mounts and objects, checks both kinds of access
+restrictions and a read-only bind mount, and drops specific capabilities
+only within test children. It does not change policy. Native and compat
+QEMU use a generic virt platform, not the Talkman hardware. This does not
+change any Android kernel-version check or establish Android boot support.

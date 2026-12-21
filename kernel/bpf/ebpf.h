@@ -30,12 +30,12 @@ struct bpf_map;
 struct bpf_prog;
 struct bpf_map *bpf_map_inc(struct bpf_map *map);
 struct bpf_prog *bpf_prog_inc(struct bpf_prog *prog);
-int bpf_map_new_fd(struct bpf_map *map);
-int bpf_prog_new_fd(struct bpf_prog *prog);
+int bpf_map_new_fd(struct bpf_map *map, int flags);
+int bpf_prog_new_fd(struct bpf_prog *prog, int flags);
 #ifdef CONFIG_BPF_FS
-void *bpf_fd_probe_obj(u32 ufd, enum bpf_type *type);
+void *bpf_fd_get_pin(u32 ufd, enum bpf_type *type);
 int bpf_obj_pin_user(u32 ufd, const char __user *pathname);
-int bpf_obj_get_user(const char __user *pathname);
+int bpf_obj_get_user(const char __user *pathname, u32 flags);
 #endif
 
 struct bpf_prog_aux;

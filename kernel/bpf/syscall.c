@@ -92,9 +92,9 @@ struct bpf_prog *bpf_prog_inc(struct bpf_prog *prog)
 	       prog : ERR_PTR(-EBUSY);
 }
 
-int bpf_map_new_fd(struct bpf_map *map)
+int bpf_map_new_fd(struct bpf_map *map, int flags)
 {
-	return anon_inode_getfd("bpf-map", &bpf_map_fops, map, O_RDWR | O_CLOEXEC);
+	return anon_inode_getfd("bpf-map", &bpf_map_fops, map, flags | O_CLOEXEC);
 }
 
 /* helper macro to check that unused fields 'union bpf_attr' are zero */
@@ -131,7 +131,7 @@ static int map_create(union bpf_attr *attr)
 
 	atomic_set(&map->refcnt, 1);
 
-	err = bpf_map_new_fd(map);
+	err = bpf_map_new_fd(map, O_RDWR);
 
 	if (err < 0)
 		/* failed to allocate fd */
@@ -147,7 +147,7 @@ free_map:
 /* if error is returned, fd is released.
  * On success caller should complete fd access with matching fdput()
  */
-struct bpf_map *bpf_map_get(struct fd f)
+struct bpf_map *bpf_map_get(struct fd f, fmode_t mode)
 {
 	struct bpf_map *map;
 
@@ -157,6 +157,11 @@ struct bpf_map *bpf_map_get(struct fd f)
 	if (f.file->f_op != &bpf_map_fops) {
 		fdput(f);
 		return ERR_PTR(-EINVAL);
+	}
+
+	if ((f.file->f_mode & mode) != mode) {
+		fdput(f);
+		return ERR_PTR(-EPERM);
 	}
 
 	map = f.file->private_data;
@@ -178,7 +183,7 @@ static int map_lookup_elem(union bpf_attr *attr)
 	void __user *ukey = u64_to_ptr(attr->key);
 	void __user *uvalue = u64_to_ptr(attr->value);
 	int ufd = attr->map_fd;
-	struct fd f = fdget(ufd);
+	struct fd f;
 	struct bpf_map *map;
 	void *key, *value, *ptr;
 	int err;
@@ -186,7 +191,8 @@ static int map_lookup_elem(union bpf_attr *attr)
 	if (CHECK_ATTR(BPF_MAP_LOOKUP_ELEM))
 		return -EINVAL;
 
-	map = bpf_map_get(f);
+	f = fdget(ufd);
+	map = bpf_map_get(f, FMODE_READ);
 	if (IS_ERR(map))
 		return PTR_ERR(map);
 
@@ -236,7 +242,7 @@ static int map_update_elem(union bpf_attr *attr)
 	void __user *ukey = u64_to_ptr(attr->key);
 	void __user *uvalue = u64_to_ptr(attr->value);
 	int ufd = attr->map_fd;
-	struct fd f = fdget(ufd);
+	struct fd f;
 	struct bpf_map *map;
 	void *key, *value;
 	int err;
@@ -244,7 +250,8 @@ static int map_update_elem(union bpf_attr *attr)
 	if (CHECK_ATTR(BPF_MAP_UPDATE_ELEM))
 		return -EINVAL;
 
-	map = bpf_map_get(f);
+	f = fdget(ufd);
+	map = bpf_map_get(f, FMODE_WRITE);
 	if (IS_ERR(map))
 		return PTR_ERR(map);
 
@@ -288,7 +295,7 @@ static int map_delete_elem(union bpf_attr *attr)
 {
 	void __user *ukey = u64_to_ptr(attr->key);
 	int ufd = attr->map_fd;
-	struct fd f = fdget(ufd);
+	struct fd f;
 	struct bpf_map *map;
 	void *key;
 	int err;
@@ -296,7 +303,8 @@ static int map_delete_elem(union bpf_attr *attr)
 	if (CHECK_ATTR(BPF_MAP_DELETE_ELEM))
 		return -EINVAL;
 
-	map = bpf_map_get(f);
+	f = fdget(ufd);
+	map = bpf_map_get(f, FMODE_WRITE);
 	if (IS_ERR(map))
 		return PTR_ERR(map);
 
@@ -328,7 +336,7 @@ static int map_get_next_key(union bpf_attr *attr)
 	void __user *ukey = u64_to_ptr(attr->key);
 	void __user *unext_key = u64_to_ptr(attr->next_key);
 	int ufd = attr->map_fd;
-	struct fd f = fdget(ufd);
+	struct fd f;
 	struct bpf_map *map;
 	void *key, *next_key;
 	int err;
@@ -336,7 +344,8 @@ static int map_get_next_key(union bpf_attr *attr)
 	if (CHECK_ATTR(BPF_MAP_GET_NEXT_KEY))
 		return -EINVAL;
 
-	map = bpf_map_get(f);
+	f = fdget(ufd);
+	map = bpf_map_get(f, FMODE_READ);
 	if (IS_ERR(map))
 		return PTR_ERR(map);
 
@@ -467,20 +476,28 @@ static const struct file_operations bpf_prog_fops = {
         .release = bpf_prog_release,
 };
 
-int bpf_prog_new_fd(struct bpf_prog *prog)
+int bpf_prog_new_fd(struct bpf_prog *prog, int flags)
 {
-	return anon_inode_getfd("bpf-prog", &bpf_prog_fops, prog, O_RDWR | O_CLOEXEC);
+	return anon_inode_getfd("bpf-prog", &bpf_prog_fops, prog, flags | O_CLOEXEC);
 }
 
 #ifdef CONFIG_BPF_FS
 /* Inspect a single open file, even if another thread replaces ufd. */
-void *bpf_fd_probe_obj(u32 ufd, enum bpf_type *type)
+void *bpf_fd_get_pin(u32 ufd, enum bpf_type *type)
 {
 	struct fd f = fdget(ufd);
 	void *obj = ERR_PTR(-EINVAL);
 
 	if (!f.file)
 		return ERR_PTR(-EBADF);
+	if (f.file->f_op != &bpf_map_fops && f.file->f_op != &bpf_prog_fops)
+		goto out;
+	/* A fresh pin must not turn a restricted descriptor into an RW one. */
+	if ((f.file->f_mode & (FMODE_READ | FMODE_WRITE)) !=
+	    (FMODE_READ | FMODE_WRITE)) {
+		obj = ERR_PTR(-EPERM);
+		goto out;
+	}
 	if (f.file->f_op == &bpf_map_fops) {
 		*type = BPF_TYPE_MAP;
 		obj = bpf_map_inc(f.file->private_data);
@@ -488,6 +505,7 @@ void *bpf_fd_probe_obj(u32 ufd, enum bpf_type *type)
 		*type = BPF_TYPE_PROG;
 		obj = bpf_prog_inc(f.file->private_data);
 	}
+out:
 	fdput(f);
 	return obj;
 }
@@ -503,6 +521,11 @@ static struct bpf_prog *get_prog(struct fd f)
 	if (f.file->f_op != &bpf_prog_fops) {
 		fdput(f);
 		return ERR_PTR(-EINVAL);
+	}
+
+	if (!(f.file->f_mode & FMODE_READ)) {
+		fdput(f);
+		return ERR_PTR(-EPERM);
 	}
 
 	prog = f.file->private_data;
@@ -598,7 +621,7 @@ static int bpf_prog_load(union bpf_attr *attr)
 	if (err)
 		goto free_used_maps;
 
-	err = bpf_prog_new_fd(prog);
+	err = bpf_prog_new_fd(prog, O_RDWR);
 	if (err < 0)
 		/* failed to allocate fd */
 		goto free_used_maps;
@@ -613,7 +636,7 @@ free_prog:
 }
 
 #ifdef CONFIG_BPF_FS
-#define BPF_OBJ_LAST_FIELD bpf_fd
+#define BPF_OBJ_LAST_FIELD file_flags
 static bool bpf_bad_obj_attr(const union bpf_attr *attr)
 {
 	return CHECK_ATTR(BPF_OBJ);
@@ -680,14 +703,14 @@ SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, siz
 		break;
 #ifdef CONFIG_BPF_FS
 	case BPF_OBJ_PIN:
-		if (bpf_bad_obj_attr(&attr))
+		if (bpf_bad_obj_attr(&attr) || attr.file_flags)
 			return -EINVAL;
 		err = bpf_obj_pin_user(attr.bpf_fd, u64_to_ptr(attr.pathname));
 		break;
 	case BPF_OBJ_GET:
 		if (bpf_bad_obj_attr(&attr) || attr.bpf_fd != 0)
 			return -EINVAL;
-		err = bpf_obj_get_user(u64_to_ptr(attr.pathname));
+		err = bpf_obj_get_user(u64_to_ptr(attr.pathname), attr.file_flags);
 		break;
 #endif
 	case BPF_PROG_LOAD:

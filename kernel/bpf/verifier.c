@@ -1867,9 +1867,14 @@ static int replace_map_fd_with_map_ptr(struct verifier_env *env)
 
 			f = fdget(insn->imm);
 
-			map = bpf_map_get(f);
+			/*
+			 * This interpreter only retains the map, not the
+			 * access mode of the userspace handle. Require RW at
+			 * relocation so helpers cannot sidestep a restricted FD.
+			 */
+			map = bpf_map_get(f, FMODE_READ | FMODE_WRITE);
 			if (IS_ERR(map)) {
-				verbose("fd %d is not pointing to valid bpf_map\n",
+				verbose("fd %d does not reference a read/write bpf_map\n",
 					insn->imm);
 				return PTR_ERR(map);
 			}

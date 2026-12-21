@@ -260,7 +260,7 @@ int bpf_obj_pin_user(u32 ufd, const char __user *pathname)
 	if (IS_ERR(pname))
 		return PTR_ERR(pname);
 
-	raw = bpf_fd_probe_obj(ufd, &type);
+	raw = bpf_fd_get_pin(ufd, &type);
 	if (IS_ERR(raw)) {
 		ret = PTR_ERR(raw);
 		goto out;
@@ -275,10 +275,11 @@ out:
 }
 
 static void *bpf_obj_do_get(const struct filename *pathname,
-			    enum bpf_type *type)
+			    enum bpf_type *type, int flags)
 {
 	struct inode *inode;
 	struct path path;
+	int access = ACC_MODE(flags);
 	void *raw;
 	int ret;
 
@@ -291,13 +292,18 @@ static void *bpf_obj_do_get(const struct filename *pathname,
 	if (ret)
 		goto out;
 
-	/* All fds returned by this ABI are read/write, never hand one out
-	 * through a readonly bind mount or on a read-only superblock.
-	 */
-	ret = mnt_want_write(path.mnt);
-	if (ret)
+	if (*type == BPF_TYPE_PROG && flags == O_WRONLY) {
+		ret = -EINVAL;
 		goto out;
-	ret = inode_permission2(path.mnt, inode, MAY_READ | MAY_WRITE);
+	}
+
+	/* A writable fd still cannot be opened through a read-only mount. */
+	if (access & MAY_WRITE) {
+		ret = mnt_want_write(path.mnt);
+		if (ret)
+			goto out;
+	}
+	ret = inode_permission2(path.mnt, inode, access);
 	if (ret)
 		goto drop_write;
 
@@ -309,38 +315,54 @@ static void *bpf_obj_do_get(const struct filename *pathname,
 	raw = bpf_any_get(raw, *type);
 	if (!IS_ERR(raw))
 		touch_atime(&path);
-	mnt_drop_write(path.mnt);
+	if (access & MAY_WRITE)
+		mnt_drop_write(path.mnt);
 	path_put(&path);
 	return raw;
 
 drop_write:
-	mnt_drop_write(path.mnt);
+	if (access & MAY_WRITE)
+		mnt_drop_write(path.mnt);
 out:
 	path_put(&path);
 	return ERR_PTR(ret);
 }
 
-int bpf_obj_get_user(const char __user *pathname)
+int bpf_obj_get_user(const char __user *pathname, u32 file_flags)
 {
 	enum bpf_type type = BPF_TYPE_UNSPEC;
 	struct filename *pname;
-	int ret = -ENOENT;
+	int flags, ret = -ENOENT;
 	void *raw;
+
+	switch (file_flags) {
+	case 0:
+		flags = O_RDWR;
+		break;
+	case BPF_F_RDONLY:
+		flags = O_RDONLY;
+		break;
+	case BPF_F_WRONLY:
+		flags = O_WRONLY;
+		break;
+	default:
+		return -EINVAL;
+	}
 
 	pname = getname(pathname);
 	if (IS_ERR(pname))
 		return PTR_ERR(pname);
 
-	raw = bpf_obj_do_get(pname, &type);
+	raw = bpf_obj_do_get(pname, &type, flags);
 	if (IS_ERR(raw)) {
 		ret = PTR_ERR(raw);
 		goto out;
 	}
 
 	if (type == BPF_TYPE_PROG)
-		ret = bpf_prog_new_fd(raw);
+		ret = bpf_prog_new_fd(raw, flags);
 	else if (type == BPF_TYPE_MAP)
-		ret = bpf_map_new_fd(raw);
+		ret = bpf_map_new_fd(raw, flags);
 	else
 		goto out;
 

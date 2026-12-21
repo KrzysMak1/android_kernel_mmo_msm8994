@@ -133,7 +133,7 @@ void bpf_register_map_type(struct bpf_map_type_list *tl);
 struct bpf_prog *bpf_prog_get_type(u32 ufd, enum bpf_prog_type type);
 void bpf_prog_put(struct bpf_prog *prog);
 
-struct bpf_map *bpf_map_get(struct fd f);
+struct bpf_map *bpf_map_get(struct fd f, fmode_t mode);
 void bpf_map_put(struct bpf_map *map);
 
 /* verify correctness of eBPF program */
