@@ -118,6 +118,16 @@ VTS or CTS conformance.
   bounded BPF metadata and lifetime-scoped IDs. ARM64 and AArch32 guest
   tests passed; the modern loader gates remain unchanged.
 
+- [PR #9](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/9):
+  optional real pidfds and process-exit events. Product build and native/
+  compat QEMU tests passed, including PID reuse checks.
+- [PR #10](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/10):
+  per-CPU BPF array maps. Native and compat passed with two possible CPU slots,
+  including a run with only one online CPU.
+- [PR #11](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/11):
+  v1 cpuset_v2_mode. Actual CPU offline/online tests passed for both opt-in
+  and legacy behavior; this is not unified cgroup2.
+
 Pinned Android 17 R2 also exposes independent gaps:
 
 - [lmkd monitor initialization](https://android.googlesource.com/platform/system/memory/lmkd/+/refs/tags/android-17.0.0_r2/lmkd.cpp#3554)
@@ -148,7 +158,17 @@ head c6d0306bb5b41b832b265798a2943926e5158277. The source delta applied
 without conflicts; integration tree b15a9a90dc5639e0985d3eddda98b6175304431a.
 The ARM64 mmo product config with the experimental options compiled the
 touched VFS, BPF, scheduler, PSI, pidfd and native/compat syscall targets.
-No combined full product Image.gz-dtb was built in this check.
+No combined full product Image.gz-dtb was built in that initial check.
+
+A second local combination included #10 (per-CPU BPF arrays) on the BPF side
+and #9 on the PSI/pidfd side. Tree a048addc9a0ab2c501b8bf248b78ea9c4e8dda8a
+built the full opt-in mmo kernel, modules and Image.gz-dtb with
+TALKMAN_COMPAT_DTBS=1 and TALKMAN_HILL_FLASH=1: 8,997,057 bytes, SHA-256
+1efd76b7b1a40c18ef1d5b0ca5d7fb3c39464f66be74b0af912f55d491ec8f62.
+BPF per-CPU operations, PSI monitor, pidfd and Hill symbols linked. That
+image was not booted; it does not demonstrate camera or hardware function.
+Default configuration and all public branches were left unchanged by the
+integration exercise. Separate #11 cpuset testing is not part of this tree.
 
 One combined ARM64 QEMU Image booted separately into three isolated
 test initramfs files, with no external NIC. That same image passed BPF
