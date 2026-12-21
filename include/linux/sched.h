@@ -1260,6 +1260,11 @@ struct task_struct {
 	unsigned in_execve:1;	/* Tell the LSMs that the process is doing an
 				 * execve */
 	unsigned in_iowait:1;
+#ifdef CONFIG_TALKMAN_PSI_MEMORY
+	/* Separate from the shared flags word; synchronized by the rq lock. */
+	u8 psi_memstall;
+	u8 psi_state;
+#endif
 
 	/* Revert to default priority/policy when forking */
 	unsigned sched_reset_on_fork:1;

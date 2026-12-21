@@ -391,6 +391,16 @@ config TASKSTATS
 
 	  Say N if unsure.
 
+config TALKMAN_PSI_MEMORY
+	bool "Experimental system-wide memory pressure accounting"
+	depends on ARM64 && PROC_FS
+	default n
+	help
+	  Measure time spent stalled by memory reclaim and compaction and
+	  report system-wide memory pressure in /proc/pressure/memory.
+	  Does not provide CPU/IO pressure files, cgroup pressure or
+	  write/poll monitors in this accounting stage. If unsure, say N.
+
 config TASK_DELAY_ACCT
 	bool "Enable per-task delay accounting"
 	depends on TASKSTATS

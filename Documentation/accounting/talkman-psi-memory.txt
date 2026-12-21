@@ -1,0 +1,69 @@
+Experimental Talkman system-wide memory pressure accounting
+===========================================================
+
+This stage is opt-in via TALKMAN_PSI_MEMORY, default n. The existing
+mmo_defconfig and 3.10.108 version remain unchanged. The disabled build
+does not link psi_memory.o, insert fields in task_struct or call any
+PSI code; hot path hook stubs are inline no-ops.
+
+Enabled builds provide read-only /proc/pressure/memory with Linux's
+"some", "full", avg10/60/300 and cumulative total (microseconds). This
+is a system-wide accounting stage, not full Linux PSI, not a modern
+cgroup backport, and not lmkd support. There are no CPU/IO pressure files,
+per-cgroup files, writes, polling triggers, BPF dependencies or Android
+policy changes. In Android 17 R2, lmkd requires accepting a write of
+"some|full threshold_us window_us" and monitoring EPOLLPRI, so a readable
+memory file does not make that daemon work.
+
+Scope and semantics
+-------------------
+Count time flagged as memory stalls (direct page reclaim, direct
+compaction, direct memcg reclaim, kswapd's balance pass). Ordinary
+blocking without a memory stall is not a memory stall. The iowait
+state contributes only to normalization. There are no modern refault
+or swap-in hooks in this change. "some" denotes at least one tracked
+memory waiter on a CPU; "full" counts periods with no runnable task
+on that CPU, plus a bounded tick when actively reclaiming, as in the
+4.9 implementation. Per-CPU stall deltas are normalized by their
+non-idle share before deriving system totals and exponential averages.
+
+Each CPU's runqueue lock serializes accounting writers; a seqcount
+provides coherent read-side sample snapshots. Sleeping memory/io state
+is removed from the previous rq before wake migration, and runnable
+requeues detach and reattach through the existing scheduler wrappers.
+Nested memory stall sections preserve the owner's original state.
+The scheduler does not take the averaging mutex. Background averaging
+is kicked by actual activity instead of permanently polling an idle
+device. Pressure state accounting uses a dedicated task field rather
+than reusing an existing vendor task-flag bit.
+
+Test and limitations
+--------------------
+Compare stock mmo_defconfig with an isolated opt-in mmo_defconfig build.
+For runtime, the selftest tools/testing/selftests/psi/talkman-memory.c
+is deliberately PID-1-only, expects an explicitly named 128 MiB
+AArch64 QEMU test image (not an mmo image), a private devtmpfs and a
+64 MiB synthetic read-only virtual block device. It caps anonymous
+allocation at 72 MiB, checks apparent stall totals increase under
+real reclaim, detects backwards totals and checks ordinary output
+bounds. On SMP it places the worker in turn on both virtual CPUs.
+It is not a benchmark, a latency guarantee across CPU hotplug, a
+complete reclaim attribution audit or a test of the phone.
+
+Source and scope
+----------------
+Linux upstream introduced PSI in eb414681d5a0
+(psi: pressure stall information for CPU, memory, and IO). This stage
+adapts the task state and memory accounting, weighted aggregation and
+time windows from Google's Qualcomm 4.9 port, pinned commit
+5d6ca6be692fffcedb630e33cc01be20586e9d80:
+https://android.googlesource.com/kernel/msm/+/5d6ca6be692fffcedb630e33cc01be20586e9d80/kernel/sched/psi.c
+https://android.googlesource.com/kernel/msm/+/5d6ca6be692fffcedb630e33cc01be20586e9d80/kernel/sched/stats.h
+The ARM64 3.10.108 scheduler, page allocator and reclaim interfaces remain
+the base. This does not bring in the downstream 4.9 cgroup integration
+or incompatible delayed-kthread API. Historical 4.9 PSI code is not
+a statement about current upstream feature or security parity.
+
+Pinned Android 17 R2 consumer:
+https://android.googlesource.com/platform/system/memory/lmkd/+/refs/tags/android-17.0.0_r2/lmkd.cpp#3554
+https://android.googlesource.com/platform/system/memory/lmkd/+/refs/tags/android-17.0.0_r2/libpsi/psi.cpp#36
