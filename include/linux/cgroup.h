@@ -281,6 +281,7 @@ enum {
 
 	CGRP_ROOT_NOPREFIX	= (1 << 1), /* mounted subsystems have no named prefix */
 	CGRP_ROOT_XATTR		= (1 << 2), /* supports extended attributes */
+	CGRP_ROOT_CPUSET_V2_MODE = (1 << 3),
 };
 
 /*
@@ -397,6 +398,7 @@ struct cgroup_map_cb {
 #define CFTYPE_ONLY_ON_ROOT	(1U << 0)	/* only create on root cg */
 #define CFTYPE_NOT_ON_ROOT	(1U << 1)	/* don't create on root cg */
 #define CFTYPE_INSANE		(1U << 2)	/* don't create if sane_behavior */
+#define CFTYPE_CPUSET_V2_ONLY	(1U << 3)	/* requires cpuset_v2_mode */
 
 #define MAX_CFTYPE_NAME		64
 
@@ -527,6 +529,12 @@ struct cgroup_scanner {
 static inline bool cgroup_sane_behavior(const struct cgroup *cgrp)
 {
 	return cgrp->root->flags & CGRP_ROOT_SANE_BEHAVIOR;
+}
+
+/* Hierarchy flags are immutable during its lifetime. */
+static inline bool cgroup_cpuset_v2_mode(const struct cgroup *cgrp)
+{
+	return cgrp->root->flags & CGRP_ROOT_CPUSET_V2_MODE;
 }
 
 /* Caller should hold rcu_read_lock() */

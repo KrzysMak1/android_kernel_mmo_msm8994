@@ -1,0 +1,61 @@
+Talkman cgroup v1: cpuset_v2_mode
+================================
+
+This backport applies to the actual Linux 3.10.108 cgroup v1 cpuset
+controller. To select the changed behavior, a privileged manager mounts
+the cpuset controller with the cpuset_v2_mode option, optionally with
+noprefix. The filesystem type remains cgroup, not cgroup2. No mode is
+enabled by default in mmo_defconfig and the existing VFS, cgroup and
+scheduler access checks still apply.
+
+Requested CPU and memory node lists are exposed as cpus and mems in a
+noprefix mount. The opt-in separately exposes effective_cpus and
+effective_mems as read-only. Effective resources are the intersection
+of requested resources with the parent's effective resources; if that
+gives an empty set, use the parent's effective resources. An empty
+requested mask on a newly created cpuset therefore starts with inherited
+effective resources, while existing group and exclusivity validation
+still applies. In particular, supported changes do not clear a
+requested mask already used by a populated group or invalidate the
+existing request of a child cpuset.
+
+Hotplug recomputes active resources without modifying the saved
+requests. A task in a leaf group is not transferred up merely because
+its configured CPU temporarily went offline. The requested CPU becomes
+effective again when the CPU returns, subject to the parent's limits.
+The equivalent memory-node rule preserves its requested nodemask;
+the available Talkman arm64 QEMU configuration has one memory node,
+so memory-node hotplug itself was not runtime-tested.
+
+This mode bit belongs to a cpuset-only hierarchy and cannot be changed
+by remounting or reusing its superblock. With the option absent the
+legacy task transfer on empty hotplug and legacy files remain unchanged.
+The implementation reuses Talkman's existing cpus_requested and
+cpus_allowed storage, adds a separately retained memory request, and
+takes its propagation order from the existing ordered cpuset hotplug
+workqueue. It does not import the newer kernfs or cgroup2 core. In the
+3.10 tree the mode is read from the specific cgroup that is pinned by
+the caller; it does not depend on globally rereading the active
+cpuset subsystem root across rebinding. Trial CPU masks are independent
+allocations when cpumask storage is off-stack.
+
+Android 17 r2 libprocessgroup still uses a v1 cpuset mount in its
+default mixed hierarchy. It requests cpuset,noprefix,cpuset_v2_mode
+during mount, independently of its required separate cgroup2 mount:
+https://android.googlesource.com/platform/system/core/+/refs/tags/android-17.0.0_r2/libprocessgroup/setup/cgroup_map_write.cpp#187
+https://android.googlesource.com/platform/system/core/+/refs/tags/android-17.0.0_r2/libprocessgroup/profiles/cgroups.json
+
+Upstream provenance (GPLv2):
+https://github.com/torvalds/linux/commit/e1cba4b85daa71b710384d451ff6238d5e4d1ff6
+https://github.com/torvalds/linux/commit/b8d1b8ee93df8ffbabbeadd65d39853cfad6d698
+https://github.com/torvalds/linux/commit/0c05b9bdbfe52ad9b391a28dd26f047715627e0c
+
+The tests use only own processes and exclusively CPU 1 of an isolated
+ARM64 QEMU guest. They cover empty-initial-mask inheritance, effective
+and requested masks, nested parent restriction, existing cpuset
+validation, denied CPU mask writes from an ordinary UID, real affinity
+and membership across CPU offline/online, inconsistent mount rejection,
+and legacy membership transfer with no change to obsolete readouts.
+SELinux is enforcing in this VM, but Android domain policy and actual
+phone hardware are not tested. No complete cgroup v2, Android boot, or
+all feature requirements are implied.
