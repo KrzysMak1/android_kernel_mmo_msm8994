@@ -10,6 +10,7 @@
  * General Public License for more details.
  */
 #include <linux/bpf.h>
+#include <linux/hrtimer.h>
 #include <linux/rcupdate.h>
 #include <linux/random.h>
 #include <linux/smp.h>
@@ -88,4 +89,16 @@ const struct bpf_func_proto bpf_map_delete_elem_proto = {
 	.ret_type = RET_INTEGER,
 	.arg1_type = ARG_CONST_MAP_PTR,
 	.arg2_type = ARG_PTR_TO_MAP_KEY,
+};
+
+/* CLOCK_BOOTTIME in the existing socket program context, not NMI. */
+static u64 bpf_ktime_get_boot_ns(u64 r1, u64 r2, u64 r3, u64 r4, u64 r5)
+{
+	return ktime_to_ns(ktime_get_boottime());
+}
+
+const struct bpf_func_proto bpf_ktime_get_boot_ns_proto = {
+	.func = bpf_ktime_get_boot_ns,
+	.gpl_only = false,
+	.ret_type = RET_INTEGER,
 };

@@ -430,3 +430,31 @@ enabled, and the existing capability and SELinux restrictions in force.
 It creates private test maps, temporary bpffs pins and loopback UDP
 sockets. Build for both AArch64 and AArch32 to exercise syscall ABI
 compatibility; neither result verifies boot or hardware on Talkman.
+
+Boot-inclusive clock helper (optional next stage)
+-------------------------------------------------
+The interpreter's verified socket programs can call
+BPF_FUNC_ktime_get_boot_ns (helper 125). It returns the existing
+CLOCK_BOOTTIME clock in nanoseconds using ktime_get_boottime(), so
+unlike CLOCK_MONOTONIC it includes the time spent suspended. The 3.10
+accessor is suitable in this socket context, not an NMI or tracing
+helper. Other helper IDs, program types, BPF permissions, and
+the default configuration are unchanged.
+
+Android 17 R2 Connectivity uses this clock for local-network and
+loopback reporting limits, UDP loopback cache expiry, TCP connect
+durations and optional packet tracing. The helper does not implement
+those programs, their dependencies or any loader changes.
+
+Derived from Maciej Żenczykowski's upstream helper:
+https://github.com/torvalds/linux/commit/71d19214776e61b33da48f7c1b46e522c7f78221
+The exact Android consumer:
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/progs/netd.c
+
+Build tools/testing/selftests/bpf/talkman-boottime.c with the target
+compiler and installed UAPI headers, for both AArch64 and AArch32.
+The test records calls from a real UDP socket filter in a private BPF
+array and compares them with userspace CLOCK_BOOTTIME around each
+packet. It also checks privilege and that unimplemented helpers
+remain unavailable. This test does not suspend the guest or validate
+Talkman suspend/resume.

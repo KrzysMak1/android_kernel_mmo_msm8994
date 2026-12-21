@@ -261,6 +261,9 @@ enum bpf_func_id {
 	 * Return: 0 on success
 	 */
 	BPF_FUNC_l4_csum_replace,
+
+	/* Elapsed nanoseconds since boot, including time spent suspended. */
+	BPF_FUNC_ktime_get_boot_ns = 125,
 	__BPF_FUNC_MAX_ID,
 };
 
