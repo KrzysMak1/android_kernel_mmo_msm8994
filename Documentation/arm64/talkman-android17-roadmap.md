@@ -138,6 +138,28 @@ Pinned Android 17 R2 also exposes independent gaps:
   remain separate issues. Do not treat any individual backport or emulator
   result as Android 17 readiness.
 
+
+## Combined kernel check (not an Android image)
+
+A disposable worktree combined [PR #8](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/8)
+head ea3dd97b8d1fb13adbf304c978e8697e2c344cde with the independent
+[PSI/pidfd stack through PR #9](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/9)
+head c6d0306bb5b41b832b265798a2943926e5158277. The source delta applied
+without conflicts; integration tree b15a9a90dc5639e0985d3eddda98b6175304431a.
+The ARM64 mmo product config with the experimental options compiled the
+touched VFS, BPF, scheduler, PSI, pidfd and native/compat syscall targets.
+No combined full product Image.gz-dtb was built in this check.
+
+One combined ARM64 QEMU Image booted separately into three isolated
+test initramfs files, with no external NIC. That same image passed BPF
+object metadata (native and AArch32), pidfd (native and AArch32), and
+PSI pressure/poll (two vCPUs and a synthetic read-only disk). The two
+PID1 fixtures that require a specific emulator-only UTS tag were built
+against the exact combined tag without changing the product version or
+the guest kernel source. Successful guest markers were followed by
+System halted. This verifies coexistence of these backports in the VM,
+not hardware parity, a bootable Android ROM or a production stack.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
