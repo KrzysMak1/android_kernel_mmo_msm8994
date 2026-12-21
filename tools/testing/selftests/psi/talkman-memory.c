@@ -4,6 +4,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#ifdef TALKMAN_PSI_TEST_TRIGGERS
+#include <poll.h>
+#include <sys/epoll.h>
+#endif
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -138,10 +142,137 @@ static int drive_reclaim(int fd)
 	return munmap(mem, MAX_TOUCH) ? 43 : 0;
 }
 
+#ifdef TALKMAN_PSI_TEST_TRIGGERS
+#define EVENT_REAL 11
+#define EVENT_HIGH 12
+#define EVENT_CLOSED 13
+
+struct triggers {
+	int epoll, surviving, high, plain;
+};
+
+static int open_monitor(void)
+{
+	int fd = open(PRESSURE, O_WRONLY | O_CLOEXEC);
+
+	require(fd >= 0, "open PSI write monitor");
+	return fd;
+}
+
+static void add_monitor(struct triggers *t, int fd, unsigned int id)
+{
+	struct epoll_event event = { .events = EPOLLPRI, .data.u32 = id };
+
+	require(epoll_ctl(t->epoll, EPOLL_CTL_ADD, fd, &event) == 0,
+		"epoll registration");
+}
+
+static void update_monitor(int fd, const char *request)
+{
+	size_t len = strlen(request) + 1; /* AOSP libpsi includes the NUL. */
+
+	require(write(fd, request, len) == (ssize_t)len, "register PSI trigger");
+}
+
+static void reject_monitor(int fd, const char *request, size_t len, int expected)
+{
+	require(write(fd, request, len) == -1 && errno == expected,
+		"reject invalid or duplicate PSI trigger");
+}
+
+static struct triggers start_monitors(void)
+{
+	static const char *bad[] = {
+		"random 10000 1000000",
+		"some 0 1000000",
+		"full 1100000 1000000",
+		"some 10000 499999",
+		"some 10000 10000001",
+		"some 10000 1000000 extra",
+		"some 4294967296 1000000",
+	};
+	static const char with_nul[] = "some 10000\0 1000000";
+	struct triggers t;
+	struct epoll_event event;
+	int fd, closed;
+	unsigned int i;
+
+	t.epoll = epoll_create1(EPOLL_CLOEXEC);
+	require(t.epoll >= 0, "create pressure epoll fd");
+	fd = open_monitor();
+	for (i = 0; i < sizeof(bad) / sizeof(*bad); i++)
+		reject_monitor(fd, bad[i], strlen(bad[i]) + 1, EINVAL);
+	reject_monitor(fd, with_nul, sizeof(with_nul), EINVAL);
+
+	update_monitor(fd, "some 15000 1000000");
+	reject_monitor(fd, "some 15000 1000000",
+		       sizeof("some 15000 1000000"), EBUSY);
+	add_monitor(&t, fd, EVENT_REAL);
+	t.surviving = dup(fd);
+	require(t.surviving >= 0, "duplicate monitored fd");
+	require(close(fd) == 0, "close original, keep its monitor via dup");
+
+	/* Verify both supported endpoint window sizes, not just rejection. */
+	closed = open_monitor();
+	update_monitor(closed, "full 10000000 10000000");
+	require(close(closed) == 0, "accepted maximum monitor window");
+
+	t.high = open_monitor();
+	update_monitor(t.high, "full 490000 500000");
+	add_monitor(&t, t.high, EVENT_HIGH);
+
+	closed = open_monitor();
+	update_monitor(closed, "some 15000 1000000");
+	add_monitor(&t, closed, EVENT_CLOSED);
+	require(close(closed) == 0, "close last ref to watched monitor");
+
+	t.plain = open_monitor();
+	update_monitor(t.plain, "some 20000 1000000");
+
+	require(epoll_wait(t.epoll, &event, 1, 1250) == 0,
+		"no trigger in idle/quiet window");
+	puts("VMPSI triggers: quiet >1s no wake, bounds accepted, invalid EINVAL, repeat EBUSY");
+	return t;
+}
+
+static void close_monitors(struct triggers *t)
+{
+	close(t->plain);
+	close(t->high);
+	close(t->surviving);
+	close(t->epoll);
+}
+
+static void monitor_signal(struct triggers *t)
+{
+	struct epoll_event event;
+	struct pollfd plain = { .fd = t->plain, .events = POLLPRI };
+
+	/* No pressure file read is performed until these real notifications
+	 * arrive; userspace reads cannot drive polling or fake the event.
+	 */
+	require(epoll_wait(t->epoll, &event, 1, 5000) == 1 &&
+		event.data.u32 == EVENT_REAL && event.events == EPOLLPRI,
+		"real reclaim delivers EPOLLPRI to the surviving file");
+	require(epoll_wait(t->epoll, &event, 1, 250) == 0,
+		"no repeat in window or stale event for a closed monitor");
+	require(poll(&plain, 1, 1500) == 1 && plain.revents == POLLPRI,
+		"real reclaim independently delivers POLLPRI");
+	printf("VMPSI triggers: real EPOLLPRI, independent POLLPRI\n");
+	require(close(t->surviving) == 0, "close last dup ref");
+	require(epoll_wait(t->epoll, &event, 1, 100) == 0,
+		"last close detaches monitor; high threshold stays quiet");
+	t->surviving = -1;
+}
+#endif
+
 int main(void)
 {
 	struct utsname uts;
 	struct sysinfo info;
+#ifdef TALKMAN_PSI_TEST_TRIGGERS
+	struct triggers t;
+#endif
 	struct sample before, after, previous;
 	struct stat st;
 	pid_t child, reaped;
@@ -170,10 +301,20 @@ int main(void)
 	printf("VMPSI baseline some=%" PRIu64 " full=%" PRIu64 "\n",
 	       before.some, before.full);
 	previous = before;
+#ifdef TALKMAN_PSI_TEST_TRIGGERS
+	t = start_monitors();
+#endif
 	child = fork();
 	require(child >= 0, "fork reclaim worker");
-	if (!child)
+	if (!child) {
+#ifdef TALKMAN_PSI_TEST_TRIGGERS
+		close_monitors(&t);
+#endif
 		_exit(drive_reclaim(fd));
+	}
+#ifdef TALKMAN_PSI_TEST_TRIGGERS
+	monitor_signal(&t);
+#endif
 	while ((reaped = waitpid(child, &status, WNOHANG)) == 0 && waits-- > 0) {
 		usleep(250000);
 		after = read_pressure();
@@ -194,6 +335,9 @@ int main(void)
 	require(after.some > before.some && after.full >= before.full,
 		"memory pressure must increase under real bounded reclaim");
 	require(close(fd) == 0, "close synthetic data");
+#ifdef TALKMAN_PSI_TEST_TRIGGERS
+	close_monitors(&t);
+#endif
 	finish(1);
 	return 0;
 }

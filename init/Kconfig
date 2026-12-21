@@ -401,6 +401,15 @@ config TALKMAN_PSI_MEMORY
 	  Does not provide CPU/IO pressure files, cgroup pressure or
 	  write/poll monitors in this accounting stage. If unsure, say N.
 
+config TALKMAN_PSI_MEMORY_TRIGGER
+	bool "Experimental system-wide memory PSI monitors"
+	depends on TALKMAN_PSI_MEMORY
+	default n
+	help
+	  Add standard some/full memory pressure triggers and poll/epoll
+	  priority notification to the global memory pressure file.
+	  The metrics option works independently. If unsure, say N.
+
 config TASK_DELAY_ACCT
 	bool "Enable per-task delay accounting"
 	depends on TASKSTATS
