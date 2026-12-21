@@ -1,0 +1,48 @@
+Talkman 3.10 disposable QEMU functionality probes
+================================================
+
+These two standalone programs are fixtures for an emulator *only*. They
+must not be installed as init on a device and do not touch any hardware.
+Both require the precise test kernel release "3.10.108-qemu-stacked";
+use an explicit localversion on a disposable build, not a version
+change in the product. With native or compat test arguments they use
+only processes spawned by these fixtures and private guest objects.
+
+Native and compat coverage, in separate VM boots:
+
+  binder-mixed-abi.c: native and AArch32 BINDER_VERSION = 8 on binder,
+    hwbinder and vndbinder; ordinary AArch32 request to a temporary
+    ARM64 vndbinder endpoint, exact response. This is only basic IPC.
+  init-fd.c: epoll multiplexes a real counter eventfd, a monotonic
+    single-shot timerfd, a signalfd receiving its own child exit, and
+    AF_UNIX SOCK_SEQPACKET carrying that child's ordinary credentials.
+
+Build each source twice, as static Linux ELF programs with the ARM64
+and AArch32 ABI (known-tested with musl and the kernel's exported UAPI).
+The normal product init and Android SELinux policy are not required.
+Use the same source for both architectures, not an emulator for the
+compat program: Linux itself must execute the 32-bit binary. For
+each boot put the ARM64 program at /init and the ARM32 program at
+/arm-client in a disposable initramfs. Include /dev/console (5,1) and
+/dev/kmsg (1,11). The Binder fixture additionally mounts devtmpfs.
+Select the generic arm64 QEMU virt kernel, not the physical product
+image. Build with CONFIG_COMPAT, CONFIG_SMP, CONFIG_ANDROID_BINDER_IPC,
+CONFIG_DEVTMPFS and standard EVENTFD, SIGNALFD, TIMERFD, EPOLL and
+UNIX support. Leave actual existing Android Binder device names.
+No NIC, no external data, no flash. Typical parameters:
+
+  qemu-system-aarch64 -machine virt,gic-version=2 -cpu cortex-a53 \
+    -smp 2 -m 256M -nic none -display none -serial stdio -monitor none \
+    -kernel <QA-Image> -initrd <QA-fixture.cpio.gz> -no-reboot \
+    -append 'console=ttyAMA0 earlyprintk=pl011,0x9000000 keep_bootcon rdinit=/init enforcing=1 panic=3'
+
+Require the native and 32-bit PASS lines, final RESULT PASS, halt and
+no kernel fault. Some old QEMU combinations do not exit after guest
+halt; in that case stop only the isolated VM after the verified halt
+(for example, via the guest's dedicated QMP session). A timeout alone
+is not a pass. These fixtures were validated separately with a common
+Linux 3.10.108 Image through Talkman #16/#17; standalone basic Binder
+also passed on the earlier #14/#15 integrated image.
+
+These tests do not establish readiness of all Binder commands, Android
+init, Android policy, an Android 17 boot, or any device hardware.
