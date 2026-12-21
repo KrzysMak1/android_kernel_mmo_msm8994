@@ -184,11 +184,22 @@ static int bpf_mkobj(struct inode *dir, struct dentry *dentry, umode_t mode,
 	}
 }
 
+static int bpf_rename(struct inode *old_dir, struct dentry *old_dentry,
+		      struct inode *new_dir, struct dentry *new_dentry)
+{
+	/* Keep the same reserved-name rule as pinning and mkdir. */
+	if (bpf_dname_reserved(new_dentry))
+		return -EPERM;
+
+	return simple_rename(old_dir, old_dentry, new_dir, new_dentry);
+}
+
 static const struct inode_operations bpf_dir_iops = {
 	.lookup		= simple_lookup,
 	.mknod		= bpf_mkobj,
 	.mkdir		= bpf_mkdir,
 	.rmdir		= simple_rmdir,
+	.rename		= bpf_rename,
 	.unlink		= simple_unlink,
 };
 
@@ -392,6 +403,7 @@ static struct dentry *bpf_mount(struct file_system_type *type, int flags,
 static struct file_system_type bpf_fs_type = {
 	.owner		= THIS_MODULE,
 	.name		= "bpf",
+	.fs_flags	= FS_RENAME_NOREPLACE,
 	.mount		= bpf_mount,
 	.kill_sb	= kill_litter_super,
 };

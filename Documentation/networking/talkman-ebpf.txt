@@ -148,3 +148,50 @@ post-create hook even after inode instantiation. Consequently a new pin
 publishes the held object only after the whole VFS operation succeeds. An
 unpublished inode is never returned as a handle. Keep existing pathname LSM
 hooks, dentry labeling, the capability check and old classic/seccomp path.
+
+Experimental bpffs rename for staged Android BPF pins
+-----------------------------------------------------
+
+AOSP Connectivity 0aadd7d299818ab59e0b8e231dd280e5bf214e2e
+(android-17.0.0_r2, bpf/loader/NetBpfLoad.cpp, pinMap and pinProg) can pin a
+map or program at create_location and then atomically move it to pin_location
+with renameat2(RENAME_NOREPLACE). If the final path exists or the rename fails,
+these branches do not fall back to overwriting it. The direct pin path is
+unchanged when create_location is not set.
+
+The standard renameat2 ABI is wired at ARM64 276 and AArch32 compat 382.
+Zero flags use the existing rename implementation, including existing
+overwrite semantics. With RENAME_NOREPLACE, directory locks are held from
+looking up the destination through performing the rename, so an existing
+destination yields EEXIST without replacing either object. bpffs is the only
+filesystem opting in to no-replace operations. On other filesystems the
+locked existence check still returns EEXIST for a present destination, but
+an absent destination returns EINVAL. Unknown flags, EXCHANGE, and WHITEOUT
+return EINVAL. Crossing mounts still returns EXDEV. bpffs
+ordinary rename and no-replace rename both forbid dotted target basenames
+like BPF_OBJ_PIN and mkdir. Source inode, map/program reference and security
+label are not replaced with a fresh pin during rename. Existing mount
+permission checks, DAC, LSM hooks and mnt-aware sdcardfs VFS callers are kept.
+BPFFS pin/get still requires the existing privilege and file permissions.
+
+This addresses one loader dependency only. On 3.10.108 the unmodified
+AOSP loader still rejects the kernel version before it attempts these pin
+steps. No change to that gate, kernel version reporting, BPF program or
+map types, SELinux policy, boot images, or shipping kernel configuration.
+
+Test on a booted kernel with an ordinary writable /tmp. Compile
+tools/testing/selftests/bpf/talkman-rename.c against a target userspace and
+the backport UAPI, as in the smoke test above. Run "ordinary" for a check
+without bpffs (including with BPF_FS disabled), and "on" with the option
+enabled from a trusted test context allowed to mount bpffs and use bpf().
+"on" checks staged map and program pins, two concurrent no-replace moves,
+FD retention after replacing a target via flags zero, cross-mount rejection
+and reserved names. It uses two private mounts under a unique temporary
+directory and does not touch the live /sys/fs/bpf. Do not disable sandbox
+or policy checks to make the test pass.
+
+References:
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/loader/NetBpfLoad.cpp
+https://github.com/torvalds/linux/commit/520c8b16505236fc82daa352e6c5e73cd9870cff
+https://github.com/torvalds/linux/commit/e0e0be8a835520e2f7c89f214dfda570922a1b90
+https://github.com/mukul2259/kernel_oneplus_msm8994/commit/df8c62f5bdc4a287e5cb54ef1ae400cfe0c084a6
