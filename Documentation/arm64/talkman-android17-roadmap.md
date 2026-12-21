@@ -330,6 +330,19 @@ Android ramdisk, real boot header/footer, actual on-device layout
 and packaging are unverified; this does not measure a boot.img
 or establish space for an Android 17 ROM.
 
+### Shared-memory path
+
+The pinned vendor 3.10 has native and AArch32 `memfd_create` and
+the old seal set. It does not expose `F_SEAL_FUTURE_WRITE`.
+[AOSP 17 r2 libcutils](https://android.googlesource.com/platform/system/core/+/refs/tags/android-17.0.0_r2/libcutils/ashmem-dev.cpp#58)
+normally selects the modern memfd region path only with the
+memfd_class policy capability, vendor API level 202604 or newer,
+and target SDK 37 or newer, absent a force property. The memfd
+protection path [expects the real future-write seal](https://android.googlesource.com/platform/system/core/+/refs/tags/android-17.0.0_r2/libcutils/ashmem-dev.cpp#278).
+The legacy ashmem path is distinct. The mere presence of the old
+memfd syscall does not prove modern compatibility, and no policy
+capability or vendor level was modified to select it.
+
 ### Camera userspace boundary
 
 The current [Talkman patch set](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/patches/README.md#L25-L37)
