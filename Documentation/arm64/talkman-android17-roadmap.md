@@ -273,6 +273,9 @@ timerfd expiration, and a local UNIX seqpacket including the ordinary
 sender credentials. The gate did not execute init, lmkd, framework,
 or Android sepolicy. No backport was needed for these specific fd
 primitives; they do not close lmkd's separate vmstat and cgroup gaps.
+A subsequent native and AArch32 ordinary own-child pidfd check passed
+on both the #14/#15 and #19/#20 QEMU images: quiet until its own child
+exited, then EPOLLIN and the exact wait status. No signal was sent.
 [PR #18](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/18)
 includes the two ordinary source fixtures and their disposable setup.
 The exact earlier QEMU tree through #16/#17 is
@@ -295,7 +298,12 @@ Two actual read-only A/B QEMU snapshots kept all old field order
 through short reads and rewind, and the two new fields matched their
 zone totals. The quiet guest did not exercise nonzero reclaim;
 synthetic formatter tests covered nonzero and wrap. Global
-`pgrefill`, workingset refault and complete lmkd are still separate.
+[PR #21](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/21)
+adds a distinct opt-in global `pgrefill` event (not old-zone summation,
+not targeted memcg). Both configurations booted with matching schemas
+apart from the one real field. A quiet guest produced zero, while
+synthetic tests of the kernel branch covered nonzero global and
+targeted cases. Workingset refault and full lmkd remain unverified.
 
 ### Combined product through #20
 
