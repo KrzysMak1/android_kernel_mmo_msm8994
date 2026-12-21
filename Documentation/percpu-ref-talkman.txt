@@ -1,0 +1,61 @@
+Talkman 3.10.108 optional per-CPU reference counts
+==================================================
+
+CONFIG_PERCPU_REFCOUNT (default n) adds a forward-only in-kernel
+reference counting library based on the upstream Linux v4.5
+percpu-refcount implementation, pinned at:
+b562e44f507e863c6792946e4e1b1449fbbac85d
+https://github.com/torvalds/linux/blob/b562e44f507e863c6792946e4e1b1449fbbac85d/lib/percpu-refcount.c
+https://github.com/torvalds/linux/blob/b562e44f507e863c6792946e4e1b1449fbbac85d/include/linux/percpu-refcount.h
+
+It preserves Kent Overstreet/Google's per-CPU counters, tagged mode
+and memory ordering, RCU-sched handoff, unsigned modular summation and
+atomic count bias, ordinary try-get and confirmed live shutdown.
+Publishing the ATOMIC and DEAD bits together locally avoids a
+separate mode transition state. There is no independent reversible
+mode switch in this subset.
+
+Initialize a previously unpublished ref with a non-sleeping release
+callback and GFP_KERNEL; this exact 3.10 __alloc_percpu is blocking
+and zeroes each CPU's allocation. Other allocation flags are
+rejected rather than silently used with the wrong blocking semantics.
+The default initial mode is per-CPU; PERCPU_REF_INIT_ATOMIC selects
+initial atomic mode. An existing reference may get/put more; ordinary
+try-get succeeds until the count reaches zero. Try-get-live additionally
+requires a live object and is guaranteed to fail after kill
+confirmation. An old operation may still have observed the old live
+state before confirmation.
+
+Kill drops the initial ref exactly once. With CPU-local references,
+an extra ref and bias protect the object while a real RCU-sched
+grace period lets old-mode operations finish and the counts fold into
+the atomic count. A non-sleeping confirmation, when requested, runs
+after this transition. The release callback triggers once, on the last
+put; it can execute in RCU context. The caller must still synchronize
+lookup/publication and keep the enclosing object alive until all
+possible readers are quiescent. percpu_ref_exit releases a successfully
+initialized but unpublished allocation on setup failure, or runs after
+last release when no further access is possible.
+
+This subset does not support PERCPU_REF_INIT_DEAD, reinitializing or
+resurrecting, forced mode switches, changing back to per-CPU, or
+non-GFP_KERNEL allocation. These are not required by the pinned v4.5
+cgroup CSS consumer:
+https://github.com/torvalds/linux/blob/b562e44f507e863c6792946e4e1b1449fbbac85d/kernel/cgroup.c
+https://github.com/torvalds/linux/blob/b562e44f507e863c6792946e4e1b1449fbbac85d/include/linux/cgroup.h
+
+A separate default-off DEBUG_KERNEL and SMP option,
+TALKMAN_PERCPU_REFCOUNT_TEST, runs a bounded boot self-test. A pinned
+CPU1 sched-RCU reader spans CPU0 kill, exposing separate modulo counts
+and postponing confirmation until its real RCU read section is over.
+Other cases race balanced get/put on both CPUs, hold existing refs
+through confirmation, check denial of later tryget_live while ordinary
+tryget can still succeed, and verify exact last-release notification
+and rejection at zero. Initial atomic mode, plain no-callback kill and
+unsupported init flags are tested. The diagnostic only prints
+boot markers and registers no interface.
+
+No production caller, current sysfs or cgroup behavior, device
+configuration or userspace entry point is changed. This does not
+implement cgroup2 lifecycle, any controller, procfs reporting, or
+Android 17 support.

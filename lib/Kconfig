@@ -42,6 +42,20 @@ config GENERIC_IO
 config STMP_DEVICE
 	bool
 
+config PERCPU_REFCOUNT
+	bool "Experimental per-CPU reference-counting library"
+	help
+	  Build the optional forward-only per-CPU reference-counting
+	  implementation. There are no users in the default product and no
+	  syscall or filesystem is added by this option.
+
+config TALKMAN_PERCPU_REFCOUNT_TEST
+	bool "Talkman SMP per-CPU reference-counting self-test"
+	depends on PERCPU_REFCOUNT && SMP && DEBUG_KERNEL
+	help
+	  Run a bounded in-kernel SMP reference lifecycle test at boot.
+	  Use only in an isolated test kernel, not on the product device.
+
 config PERCPU_RWSEM
 	boolean
 
