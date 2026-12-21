@@ -262,6 +262,9 @@ enum bpf_func_id {
 	 */
 	BPF_FUNC_l4_csum_replace,
 
+	/* Copy bytes at an absolute offset from skb->data. */
+	BPF_FUNC_skb_load_bytes = 26,
+
 	/* Elapsed nanoseconds since boot, including time spent suspended. */
 	BPF_FUNC_ktime_get_boot_ns = 125,
 	__BPF_FUNC_MAX_ID,

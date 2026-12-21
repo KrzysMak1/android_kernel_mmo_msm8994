@@ -458,3 +458,33 @@ array and compares them with userspace CLOCK_BOOTTIME around each
 packet. It also checks privilege and that unimplemented helpers
 remain unavailable. This test does not suspend the guest or validate
 Talkman suspend/resume.
+
+Read-only absolute packet copies (optional next stage)
+-----------------------------------------------------
+Verified socket programs can call BPF_FUNC_skb_load_bytes (helper 26).
+This copies bytes from a nonnegative offset relative to skb->data, not
+to an L2 or L3 header. It handles linear and fragmented skb storage
+without mutating the packet. A failed packet read clears the entire
+destination slice and returns EFAULT. The existing verifier requires a
+statically known, positive length and a fully initialized stack
+destination; there is no new support for writing to uninitialized
+stack, map values or other memory.
+
+Android 17 R2 Connectivity uses this absolute helper as its pre-4.19
+fallback. Its source explicitly notes the fallback is not equivalent to
+header-relative reads when L2/VLAN headers are present. This does not
+add the later relative helper, verifier output-buffer support, the
+netd program contexts or loader compatibility.
+
+Derived from Daniel Borkmann's upstream helper implementation:
+https://github.com/torvalds/linux/commit/05c74e5e53f6
+For later packet copy and error semantics, see Linux stable v5.15.180:
+https://github.com/gregkh/linux/blob/v5.15.180/net/core/filter.c
+Exact Android consumer:
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/progs/netd.c
+
+Build tools/testing/selftests/bpf/talkman-skb-load.c as above for both
+userspace ABIs. It uses private loopback datagrams and checks the copied
+bytes, a short-packet failure, UDP corking with loopback scatter/gather
+if reported, rejection of unsupported stack arguments, and the same
+capability restriction. It exercises no raw interfaces or physical NICs.

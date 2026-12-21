@@ -22,7 +22,41 @@
  */
 /* Restricted socket verifier operations adapted for Talkman. */
 #include <linux/bpf.h>
+#include <linux/skbuff.h>
 #include "ebpf.h"
+
+/* The existing verifier only permits a whole, initialized BPF stack slice
+ * here, with a known positive length. No packet data or headers are changed.
+ */
+static u64 bpf_skb_load_bytes(u64 r1, u64 offset, u64 r3, u64 length, u64 r5)
+{
+	const struct sk_buff *skb = (const struct sk_buff *)(unsigned long)r1;
+	void *to = (void *)(unsigned long)r3;
+
+	if (unlikely(!length || length > MAX_BPF_STACK))
+		return -EFAULT;
+
+	/* skb_copy_bits() takes signed int offsets and sizes in this tree. */
+	if (unlikely(skb->len > INT_MAX || length > skb->len ||
+		     offset > skb->len - length) ||
+	    skb_copy_bits(skb, (int)offset, to, (int)length))
+		goto fault;
+	return 0;
+
+fault:
+	memset(to, 0, (size_t)length);
+	return -EFAULT;
+}
+
+static const struct bpf_func_proto bpf_skb_load_bytes_proto = {
+	.func = bpf_skb_load_bytes,
+	.gpl_only = false,
+	.ret_type = RET_INTEGER,
+	.arg1_type = ARG_PTR_TO_CTX,
+	.arg2_type = ARG_ANYTHING,
+	.arg3_type = ARG_PTR_TO_STACK,
+	.arg4_type = ARG_CONST_STACK_SIZE,
+};
 
 static const struct bpf_func_proto *
 sk_filter_func_proto(enum bpf_func_id func_id)
@@ -36,6 +70,8 @@ sk_filter_func_proto(enum bpf_func_id func_id)
 		return &bpf_map_delete_elem_proto;
 	case BPF_FUNC_ktime_get_boot_ns:
 		return &bpf_ktime_get_boot_ns_proto;
+	case BPF_FUNC_skb_load_bytes:
+		return &bpf_skb_load_bytes_proto;
 	default:
 		return NULL;
 	}
