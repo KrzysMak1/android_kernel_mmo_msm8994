@@ -391,6 +391,37 @@ config TASKSTATS
 
 	  Say N if unsure.
 
+config TALKMAN_PSI_MEMORY
+	bool "Experimental system-wide memory pressure accounting"
+	depends on ARM64 && PROC_FS
+	default n
+	help
+	  Measure time spent stalled by memory reclaim and compaction and
+	  report system-wide memory pressure in /proc/pressure/memory.
+	  Does not provide CPU/IO pressure files, cgroup pressure or
+	  write/poll monitors in this accounting stage. If unsure, say N.
+
+config TALKMAN_PSI_MEMORY_TRIGGER
+	bool "Experimental system-wide memory PSI monitors"
+	depends on TALKMAN_PSI_MEMORY
+	default n
+	help
+	  Add standard some/full memory pressure triggers and poll/epoll
+	  priority notification to the global memory pressure file.
+	  The metrics option works independently. If unsure, say N.
+
+config TALKMAN_PIDFD
+	bool "Experimental pidfd process handles"
+	depends on ARM64
+	select ANON_INODES
+	default n
+	help
+	  Provide the standard Linux pidfd_open() ABI for thread-group
+	  leaders and process exit notification through poll or epoll.
+	  pidfd_send_signal() accepts only ordinary NULL siginfo and flags=0
+	  and uses the existing signal permission and namespace checks.
+	  If unsure, say N.
+
 config TASK_DELAY_ACCT
 	bool "Enable per-task delay accounting"
 	depends on TASKSTATS

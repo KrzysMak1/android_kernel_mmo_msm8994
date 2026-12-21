@@ -27,6 +27,7 @@
  */
 
 #include <linux/mm.h>
+#include <linux/psi_memory.h>
 #include <linux/module.h>
 #include <linux/nmi.h>
 #include <linux/init.h>
@@ -442,6 +443,44 @@ static struct rq *this_rq_lock(void)
 
 	return rq;
 }
+
+#ifdef CONFIG_TALKMAN_PSI_MEMORY
+/* Match scheduling-state updates and keep nested reclaim balanced. */
+void psi_memstall_enter(unsigned long *saved)
+{
+	struct rq *rq;
+	unsigned long flags;
+
+	*saved = current->psi_memstall;
+	if (*saved || !current->pid)
+		return;
+
+	local_irq_save(flags);
+	rq = this_rq();
+	raw_spin_lock(&rq->lock);
+	current->psi_memstall = 1;
+	psi_memory_set_task(current, cpu_of(rq), true, false);
+	raw_spin_unlock(&rq->lock);
+	local_irq_restore(flags);
+}
+
+void psi_memstall_leave(unsigned long *saved)
+{
+	struct rq *rq;
+	unsigned long flags;
+
+	if (*saved || !current->pid)
+		return;
+
+	local_irq_save(flags);
+	rq = this_rq();
+	raw_spin_lock(&rq->lock);
+	current->psi_memstall = 0;
+	psi_memory_set_task(current, cpu_of(rq), true, false);
+	raw_spin_unlock(&rq->lock);
+	local_irq_restore(flags);
+}
+#endif
 
 #ifdef CONFIG_SCHED_HRTICK
 /*
@@ -868,6 +907,7 @@ static void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 {
 	update_rq_clock(rq);
 	sched_info_queued(p);
+	psi_memory_set_task(p, cpu_of(rq), true, false);
 	p->sched_class->enqueue_task(rq, p, flags);
 	trace_sched_enq_deq_task(p, 1, cpumask_bits(&p->cpus_allowed)[0]);
 }
@@ -876,6 +916,7 @@ static void dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 {
 	update_rq_clock(rq);
 	sched_info_dequeued(p);
+	psi_memory_set_task(p, cpu_of(rq), false, flags & DEQUEUE_SLEEP);
 	p->sched_class->dequeue_task(rq, p, flags);
 	trace_sched_enq_deq_task(p, 0, cpumask_bits(&p->cpus_allowed)[0]);
 }
@@ -3318,6 +3359,14 @@ try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 	/* Refresh src_cpu as it could have changed since we last read it */
 	src_cpu = task_cpu(p);
 	if (src_cpu != cpu) {
+#ifdef CONFIG_TALKMAN_PSI_MEMORY
+		/* Do not leave sleep-persistent state on the previous rq. */
+		if (p->psi_state) {
+			rq = __task_rq_lock(p);
+			psi_memory_set_task(p, cpu_of(rq), false, false);
+			__task_rq_unlock(rq);
+		}
+#endif
 		wake_flags |= WF_MIGRATED;
 		set_task_cpu(p, cpu);
 	} else {
@@ -3437,6 +3486,10 @@ int wake_up_state(struct task_struct *p, unsigned int state)
  */
 static void __sched_fork(struct task_struct *p)
 {
+#ifdef CONFIG_TALKMAN_PSI_MEMORY
+	p->psi_memstall = 0;
+	p->psi_state = 0;
+#endif
 	p->on_rq			= 0;
 
 	p->se.on_rq			= 0;
@@ -4600,6 +4653,7 @@ void scheduler_tick(void)
 	update_rq_clock(rq);
 	update_cpu_load_active(rq);
 	curr->sched_class->task_tick(rq, curr, 0);
+	psi_memory_tick(curr, cpu);
 	update_task_ravg(rq->curr, rq, TASK_UPDATE, sched_clock(), 0);
 	raw_spin_unlock(&rq->lock);
 
@@ -9259,6 +9313,7 @@ void __init sched_init(void)
 	idle_thread_set_boot_cpu();
 #endif
 	init_sched_fair_class();
+	psi_memory_init();
 
 	scheduler_running = 1;
 }

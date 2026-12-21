@@ -232,3 +232,4 @@ x509.genkey:
 endif
 
 obj-$(CONFIG_BPF_SYSCALL) += bpf/
+obj-$(CONFIG_TALKMAN_PIDFD) += pidfd.o

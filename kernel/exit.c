@@ -5,6 +5,7 @@
  */
 
 #include <linux/mm.h>
+#include <linux/talkman_pidfd.h>
 #include <linux/slab.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
@@ -172,6 +173,7 @@ static void delayed_put_task_struct(struct rcu_head *rhp)
 void release_task(struct task_struct * p)
 {
 	struct task_struct *leader;
+	struct pid *exit_pidfd;
 	int zap_leader;
 repeat:
 	/* don't need to get the RCU readlock here - the process is dead and
@@ -184,6 +186,9 @@ repeat:
 
 	write_lock_irq(&tasklist_lock);
 	ptrace_release_task(p);
+	/* For a retiring group leader, pin the identity before detach. */
+	leader = p->group_leader;
+	exit_pidfd = leader == p ? talkman_pidfd_hold_exit(p) : NULL;
 	__exit_signal(p);
 
 	/*
@@ -192,7 +197,6 @@ repeat:
 	 * group leader's parent process. (if it wants notification.)
 	 */
 	zap_leader = 0;
-	leader = p->group_leader;
 	if (leader != p && thread_group_empty(leader) && leader->exit_state == EXIT_ZOMBIE) {
 		/*
 		 * If we were the last child thread and the leader has
@@ -202,9 +206,11 @@ repeat:
 		zap_leader = do_notify_parent(leader, leader->exit_signal);
 		if (zap_leader)
 			leader->exit_state = EXIT_DEAD;
+		exit_pidfd = talkman_pidfd_hold_exit(leader);
 	}
 
 	write_unlock_irq(&tasklist_lock);
+	talkman_pidfd_notify(exit_pidfd);
 	release_thread(p);
 	call_rcu(&p->rcu, delayed_put_task_struct);
 
@@ -651,6 +657,7 @@ static void forget_original_parent(struct task_struct *father)
  */
 static void exit_notify(struct task_struct *tsk, int group_dead)
 {
+	struct pid *exit_pidfd;
 	bool autoreap;
 
 	/*
@@ -681,11 +688,16 @@ static void exit_notify(struct task_struct *tsk, int group_dead)
 	}
 
 	tsk->exit_state = autoreap ? EXIT_DEAD : EXIT_ZOMBIE;
+	/* On 3.10 the exit-state publication follows do_notify_parent().
+	 * Do not wake pidfd pollers there, before the condition is true.
+	 */
+	exit_pidfd = talkman_pidfd_hold_exit(tsk);
 
 	/* mt-exec, de_thread() is waiting for group leader */
 	if (unlikely(tsk->signal->notify_count < 0))
 		wake_up_process(tsk->signal->group_exit_task);
 	write_unlock_irq(&tasklist_lock);
+	talkman_pidfd_notify(exit_pidfd);
 
 	/* If the process is dead, release it - nobody will wait for it */
 	if (autoreap)

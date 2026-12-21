@@ -1,0 +1,108 @@
+Experimental Talkman system-wide memory pressure accounting
+===========================================================
+
+This stage is opt-in via TALKMAN_PSI_MEMORY, default n. The existing
+mmo_defconfig and 3.10.108 version remain unchanged. The disabled build
+does not link psi_memory.o, insert fields in task_struct or call any
+PSI code; hot path hook stubs are inline no-ops.
+
+Enabled accounting builds provide /proc/pressure/memory with Linux's
+"some", "full", avg10/60/300 and cumulative total (microseconds). With
+only TALKMAN_PSI_MEMORY enabled, this file remains read-only. Adding
+TALKMAN_PSI_MEMORY_TRIGGER=y explicitly enables the monitor ABI below.
+Both options default to n and the existing mmo_defconfig is unchanged.
+
+This is not full Linux PSI, a modern cgroup backport, or Android 17 lmkd
+compatibility. There are no CPU/IO pressure files, per-cgroup files,
+BPF dependencies or Android policy changes. The r2 daemon also requires
+genuine pidfd_open() to register its new process records and uses
+pidfd_send_signal() if a cgroup kill descriptor is unavailable.
+
+Scope and semantics
+-------------------
+Count time flagged as memory stalls (direct page reclaim, direct
+compaction, direct memcg reclaim, kswapd's balance pass). Ordinary
+blocking without a memory stall is not a memory stall. The iowait
+state contributes only to normalization. There are no modern refault
+or swap-in hooks in this change. "some" denotes at least one tracked
+memory waiter on a CPU; "full" counts periods with no runnable task
+on that CPU, plus a bounded tick when actively reclaiming, as in the
+4.9 implementation. Per-CPU stall deltas are normalized by their
+non-idle share before deriving system totals and exponential averages.
+
+Each CPU's runqueue lock serializes accounting writers; a seqcount
+provides coherent read-side sample snapshots. Sleeping memory/io state
+is removed from the previous rq before wake migration, and runnable
+requeues detach and reattach through the existing scheduler wrappers.
+Nested memory stall sections preserve the owner's original state.
+The scheduler does not take the averaging mutex. Background averaging
+is kicked by actual activity instead of permanently polling an idle
+device. Pressure state accounting uses a dedicated task field rather
+than reusing an existing vendor task-flag bit.
+
+Optional memory monitor ABI
+---------------------------
+With the trigger option, normal DAC and LSM checks govern writes to
+/proc/pressure/memory (mode 0644). Open a fresh file for each trigger and
+write "some|full threshold_us window_us" (with a final NUL as in Android
+libpsi, or with ordinary whitespace). A window is 500,000 to 10,000,000
+microseconds inclusive, and the threshold must be positive and no
+greater than the window. An existing monitor returns EBUSY on rewrite.
+This experimental global implementation bounds live monitors to 128
+and returns ENOSPC for further registrations.
+
+Poll or epoll for POLLPRI/EPOLLPRI; events come from observed stall
+deltas, not the clock alone. A separate set of per-CPU snapshots keeps
+userspace metric reads from influencing trigger polling. A wake is
+rate-limited to one event per window. While pressure is present, a
+high-priority reclaim-capable workqueue samples at about one tenth of a
+window (rounded to kernel ticks); it goes idle once a watched period
+has been quiet. This 3.10 workqueue adaptation is not a hard real-time
+notification guarantee.
+
+The worker and monitor registration/removal share a mutex. The
+runqueue path can only schedule preallocated delayed work after the
+queue is published and a valid monitor is registered. A wait queue
+belongs to the open file: close of a duplicated FD leaves it armed
+until the last file reference is gone. Final VFS release detaches
+epoll before removing and freeing the monitor. No user policy,
+visibility or task rights are changed by registration.
+
+Test and limitations
+--------------------
+Compare stock mmo_defconfig with an isolated opt-in mmo_defconfig build.
+For runtime, the selftest tools/testing/selftests/psi/talkman-memory.c
+is deliberately PID-1-only, expects an explicitly named 128 MiB
+AArch64 QEMU test image (not an mmo image), a private devtmpfs and a
+64 MiB synthetic read-only virtual block device. It caps anonymous
+allocation at 72 MiB, checks apparent stall totals increase under
+real reclaim, detects backwards totals and checks ordinary output
+bounds. On SMP it places the worker in turn on both virtual CPUs.
+Compile with TALKMAN_PSI_TEST_TRIGGERS to exercise the optional monitor
+ABI: malformed writes, accepted minimum/maximum windows, duplicate
+registration, quiet/no-pressure, a high threshold not firing, real
+poll/epoll notifications independent of PSI reads, and close/dup behavior.
+It is not a benchmark, a latency guarantee across CPU hotplug, a
+complete reclaim attribution audit or a test of the phone.
+
+Source and scope
+----------------
+Linux upstream introduced PSI in eb414681d5a0
+(psi: pressure stall information for CPU, memory, and IO). This stage
+adapts the task state and memory accounting, weighted aggregation and
+time windows from Google's Qualcomm 4.9 port, pinned commit
+5d6ca6be692fffcedb630e33cc01be20586e9d80:
+https://android.googlesource.com/kernel/msm/+/5d6ca6be692fffcedb630e33cc01be20586e9d80/kernel/sched/psi.c
+https://android.googlesource.com/kernel/msm/+/5d6ca6be692fffcedb630e33cc01be20586e9d80/kernel/sched/stats.h
+The ARM64 3.10.108 scheduler, page allocator and reclaim interfaces remain
+the base. The monitor semantics also follow the original upstream PSI
+monitor contribution and Linux v6.1:
+https://github.com/torvalds/linux/commit/0e94682b73bfa6c44c98af7a26771c9c08c055d5
+https://github.com/torvalds/linux/blob/830b3c68c1fb1e9176028d02ef86f3cf76aa2476/kernel/sched/psi.c
+This does not bring in the downstream 4.9 cgroup integration or
+incompatible delayed-kthread API. Historical 4.9 PSI code is not
+a statement about current upstream feature or security parity.
+
+Pinned Android 17 R2 consumer:
+https://android.googlesource.com/platform/system/memory/lmkd/+/refs/tags/android-17.0.0_r2/lmkd.cpp#3554
+https://android.googlesource.com/platform/system/memory/lmkd/+/refs/tags/android-17.0.0_r2/libpsi/psi.cpp#36

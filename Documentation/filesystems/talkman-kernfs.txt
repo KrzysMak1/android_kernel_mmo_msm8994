@@ -1,0 +1,58 @@
+Standalone kernfs foundation for Talkman 3.10.108
+================================================
+
+KERNFS is experimental and defaults to n. It adds the internal
+kernfs API originated in mainline for kernel virtual filesystems.
+It initializes the kernfs node allocator when selected, but by itself
+registers no new filesystem, changes no sysfs function and changes
+neither cgroup v1 nor cgroup2 behavior. The Lumia product defconfig
+is unchanged.
+
+The donor is GPLv2 Linux v4.5 at
+b562e44f507e863c6792946e4e1b1449fbbac85d:
+https://github.com/torvalds/linux/tree/b562e44f507e863c6792946e4e1b1449fbbac85d/fs/kernfs
+https://github.com/torvalds/linux/blob/b562e44f507e863c6792946e4e1b1449fbbac85d/include/linux/kernfs.h
+The permanent empty-directory inode ops originate from that release's
+fs/libfs.c. Old VFS adaptations are local: nameidata symlink cookies,
+exclusive inode mutex for directory positioning, 3.10 inode eviction,
+legacy directory iteration helpers, and inode-aware LSM/xattr listing
+using this tree's simple_xattr_* interfaces. The library retains
+separate active-operation and object lifetime references, VFS dentry
+and inode checks, owner/group metadata, normal inode security hooks,
+and deferred poll/fsnotify behavior. This is not a security review or
+a conversion of this vendor tree's old sysfs.
+
+Optional diagnostic consumer
+----------------------------
+
+TALKMAN_KERNFS_TEST is a separate DEBUG_KERNEL-dependent option and
+defaults to n. It is not selected by KERNFS and must not be enabled in
+the product. It registers talkman-kernfs-test without a user-namespace
+mount flag, requires CAP_SYS_ADMIN in the initial user namespace for
+mounting, and never mounts itself. The test only uses the explicitly
+mounted diagnostic hierarchy of an isolated VM. It supports test
+directories, a tiny per-directory value and its symlink, a read-only
+active callback status, and a bounded delayed read. There is no
+hardware, storage, network, cgroup, or security-policy integration.
+
+The userspace initramfs test at tools/testing/selftests/kernfs/
+covers genuine create, iterate, read/write, symlink, rename, mode and
+ownership changes, privilege denial, notifications, and removal of
+a directory during a controlled in-flight read. Removal drains that
+read before releasing the diagnostic state; the stale descriptor
+cannot call the removed backend. Holding descriptors through rename
+and through removal, closing them, and recreating the same name checks
+distinct inode/content lifetimes. SELinux can be enforcing in QEMU; the
+test does not load Android sepolicy.
+
+What is not in this stage
+-------------------------
+
+This closely related substrate is only a prerequisite for the real
+Android 17 r2 cgroup v2 lifecycle. It creates no cgroup2 filesystem
+type or pseudo-files, does not alter /proc/cgroups or /proc/PID/cgroup,
+and does not implement process migration, cgroup.events, any v2
+controller or the required memory_recursiveprot behavior. The cgroup
+core, css references and fork/exit integration still need separate
+work, and any eventual production choice still needs actual Android
+and native 950 verification.

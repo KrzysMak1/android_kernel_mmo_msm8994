@@ -316,6 +316,9 @@ struct pid *alloc_pid(struct pid_namespace *ns)
 
 	get_pid_ns(ns);
 	atomic_set(&pid->count, 1);
+#ifdef CONFIG_TALKMAN_PIDFD
+	init_waitqueue_head(&pid->wait_pidfd);
+#endif
 	for (type = 0; type < PIDTYPE_MAX; ++type)
 		INIT_HLIST_HEAD(&pid->tasks[type]);
 
@@ -599,4 +602,8 @@ void __init pidmap_init(void)
 
 	init_pid_ns.pid_cachep = KMEM_CACHE(pid,
 			SLAB_HWCACHE_ALIGN | SLAB_PANIC);
+#ifdef CONFIG_TALKMAN_PIDFD
+	init_waitqueue_head(&init_struct_pid.wait_pidfd);
+#endif
+
 }
