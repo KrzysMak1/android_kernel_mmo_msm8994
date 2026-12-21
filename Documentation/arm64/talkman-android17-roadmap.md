@@ -111,6 +111,13 @@ VTS or CTS conformance.
   bounded reclaim in one- and two-CPU QEMU guests. This does not yet supply
   threshold write/poll or working lmkd.
 
+- [PR #7](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/7):
+  optional real memory PSI thresholds and poll events. Product build and
+  bounded UP/SMP QEMU tests passed; not complete lmkd integration.
+- [PR #8](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/8):
+  bounded BPF metadata and lifetime-scoped IDs. ARM64 and AArch32 guest
+  tests passed; the modern loader gates remain unchanged.
+
 Pinned Android 17 R2 also exposes independent gaps:
 
 - [lmkd monitor initialization](https://android.googlesource.com/platform/system/memory/lmkd/+/refs/tags/android-17.0.0_r2/lmkd.cpp#3554)
@@ -120,6 +127,13 @@ Pinned Android 17 R2 also exposes independent gaps:
   requires pidfd_open. The Talkman tree does not define the syscall, and a
   raw integer PID is not an equivalent replacement. This needs a separate
   process-lifetime and signal-permission implementation/test.
+- When cgroups are available, [init service startup](https://android.googlesource.com/platform/system/core/+/refs/tags/android-17.0.0_r2/init/service.cpp#734)
+  invokes createProcessGroup, whose [Android 17 implementation](https://android.googlesource.com/platform/system/core/+/refs/tags/android-17.0.0_r2/libprocessgroup/processgroup.cpp#888)
+  targets the unified hierarchy. The 3.10 baseline has cgroup v1 and its
+  shipping config has MEMCG disabled. Treat real cgroup-v2 behavior as a
+  separate port, not something a directory alias or version label can provide.
+  Test hierarchy, membership, delegation and process cleanup semantics before
+  enabling it on the phone.
 - Existing Qualcomm vendor integration and the stock AOSP BPF version gate
   remain separate issues. Do not treat any individual backport or emulator
   result as Android 17 readiness.
