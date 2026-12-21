@@ -313,6 +313,15 @@ bounded skb reads, vmstat, basic early-init fds, cgroup v1 teardown,
 and LRU_HASH. The phone did not run either image. No device feature
 or Android boot was validated.
 
+Kernel payload budget only: the pinned Talkman board declares
+[a 4,096-byte page](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/BoardConfig.mk#L56-L60)
+and [a 33,554,432-byte boot partition](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/BoardConfig.mk#L187).
+This compressed kernel-plus-DTB payload alone is 9,011,200 bytes
+after page rounding (about 27% of the declared partition). The
+Android ramdisk, real boot header/footer, actual on-device layout
+and packaging are unverified; this does not measure a boot.img
+or establish space for an Android 17 ROM.
+
 ### Camera userspace boundary
 
 The current [Talkman patch set](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/patches/README.md#L25-L37)
