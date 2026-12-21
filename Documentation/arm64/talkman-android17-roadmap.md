@@ -95,6 +95,35 @@ VTS or CTS conformance.
    bypass version, verifier or SELinux checks, and do not call the result an
    Android 17 port based on a config diff or a successful kernel build.
 
+
+## Backport progress and newer confirmed gaps
+
+- [PR #3](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/3):
+  optional bpffs pin/get. QEMU ARM64 passed both opt-in and opt-out tests;
+  the old product configuration remains unchanged.
+- [PR #4](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/4):
+  atomic no-replace rename of staged pins, including AArch32 compat QEMU.
+- [PR #5](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/5):
+  access modes for reopening pinned BPF objects, with native and compat QEMU
+  access checks. No wider BPF permission has been added.
+- [PR #6](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/6):
+  memory-pressure accounting and read-only PSI. Counter tests passed under
+  bounded reclaim in one- and two-CPU QEMU guests. This does not yet supply
+  threshold write/poll or working lmkd.
+
+Pinned Android 17 R2 also exposes independent gaps:
+
+- [lmkd monitor initialization](https://android.googlesource.com/platform/system/memory/lmkd/+/refs/tags/android-17.0.0_r2/lmkd.cpp#3554)
+  requires the PSI threshold ABI. A read-only /proc/pressure/memory is not
+  that ABI.
+- [lmkd process registration](https://android.googlesource.com/platform/system/memory/lmkd/+/refs/tags/android-17.0.0_r2/lmkd.cpp#1125)
+  requires pidfd_open. The Talkman tree does not define the syscall, and a
+  raw integer PID is not an equivalent replacement. This needs a separate
+  process-lifetime and signal-permission implementation/test.
+- Existing Qualcomm vendor integration and the stock AOSP BPF version gate
+  remain separate issues. Do not treat any individual backport or emulator
+  result as Android 17 readiness.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
