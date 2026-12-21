@@ -1,0 +1,14 @@
+config KERNFS
+	bool "Experimental standalone kernfs infrastructure"
+	help
+	  Enable the generic kernel-internal filesystem infrastructure. Merely
+	  enabling this builds a library, not a mountable filesystem. This
+	  does not change sysfs or cgroups on this 3.10 kernel.
+
+config TALKMAN_KERNFS_TEST
+	bool "Talkman kernfs diagnostic filesystem"
+	depends on KERNFS && DEBUG_KERNEL
+	help
+	  Build an isolated diagnostic filesystem for kernfs read, write,
+	  notification and lifetime tests. It must be mounted explicitly
+	  by a privileged test process. Do not enable it in a product build.
