@@ -233,7 +233,16 @@ off. `Image.gz-dtb` was 9,010,946 bytes, SHA-256
 Both appended DTB blobs were individually parsed and matched the
 prior Hill/Cityman variant byte for byte. The product image was not
 booted or released. Matching DTBs does not validate drivers on the
-physical handset.
+physical handset. Comparison with the pinned stock source found no direct edits
+in the hardware driver, sound, arm64 DTS or arm64 defconfig trees;
+the module path list also matches the previous full product build.
+These are static checks, not a substitute for same-device testing.
+
+[PR #16](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/16)
+preserves synchronous cgroup v1 teardown while separating its
+existing CSS lifecycle phases. Both the exact parent and the proposed
+change passed twelve identical cpuset/freezer lifecycle rounds in
+QEMU. The patch does not change how CSS counts refs or add cgroup2.
 
 ### Camera userspace boundary
 
