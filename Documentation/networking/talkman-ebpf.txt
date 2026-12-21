@@ -384,3 +384,49 @@ https://github.com/gregkh/linux/blob/v5.15.180/kernel/bpf/lpm_trie.c
 https://github.com/torvalds/linux/commit/b95a5c4db09bc7c253636cb84dc9b12c577fd5a0
 https://github.com/torvalds/linux/commit/eae6a075e9537dd69891cf77ca5a88fa8a28b4a1
 https://github.com/torvalds/linux/commit/532d6b36b2bfac5514426a97a4df8d103d700d43
+
+Global LRU hash maps (optional next stage)
+-----------------------------------------
+The privileged interpreter also supports flags-zero BPF_MAP_TYPE_LRU_HASH
+(type 9). As in Linux stable v5.15.180, a lookup from a BPF program or a
+successful update refreshes recency; userspace lookup and key iteration do
+not. Inserting a new key at capacity evicts the globally least recently
+used entry. BPF_NOEXIST and BPF_EXIST retain their usual errors without
+evicting anything. BPF_F_NO_PREALLOC, BPF_F_NO_COMMON_LRU and
+BPF_MAP_TYPE_LRU_PERCPU_HASH are not supported by this map implementation.
+
+This target uses one table lock rather than upstream's batched per-CPU
+queues, and preallocates all slots. A replaced, evicted or deleted value
+can still be addressed by a running program; its slot is not reused
+until the RCU grace period completes. Allocation is limited to 1 MiB per
+map including the bucket array and all slab-rounded slots, with spare
+slots reserved for retirement. When every slot is live or waiting for
+RCU, a new value can fail with ENOMEM without evicting or changing the
+table. There is no new per-user/global accounting; the existing
+CAP_SYS_ADMIN requirement and reopened-fd/verifier restrictions are
+unchanged. This is not a scalable, lockless port of the newer map.
+
+In Android 17 R2 Connectivity, netd.c declares a flags-zero 4-byte
+key/4-byte value local network reporting cache (100 entries, API 25Q2+)
+and a 12-byte key/8-byte value loopback reporting cache (100 entries,
+API 26Q2+). These caches rate-limit reporting, not the access checks
+themselves. Both have a 4.9 map selection minimum. That does not remove
+the stock loader's kernel-version or JIT gates and does not provide the
+cgroup, socket-storage, ring buffer or policy support those consumers
+also need.
+
+Sources:
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/progs/netd.c
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/progs/netd.h
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/progs/include/bpf_helpers.h
+https://github.com/torvalds/linux/commit/29ba732acbeece1e34c68483d1ec1f3720fa1bb3
+https://github.com/torvalds/linux/commit/3a08c2fd763450a927d1130de078d6f9e74944fb
+https://github.com/gregkh/linux/blob/v5.15.180/kernel/bpf/hashtab.c
+
+Build tools/testing/selftests/bpf/talkman-lru-hash.c with the target
+userspace compiler and the installed kernel UAPI headers, as above.
+Run it in a privileged test VM with loopback up, BPF_SYSCALL and BPF_FS
+enabled, and the existing capability and SELinux restrictions in force.
+It creates private test maps, temporary bpffs pins and loopback UDP
+sockets. Build for both AArch64 and AArch32 to exercise syscall ABI
+compatibility; neither result verifies boot or hardware on Talkman.

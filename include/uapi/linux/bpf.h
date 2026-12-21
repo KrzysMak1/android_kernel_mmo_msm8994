@@ -119,6 +119,7 @@ enum bpf_map_type {
 	BPF_MAP_TYPE_ARRAY,
 	/* Keep the upstream value; map types 3 through 5 are absent. */
 	BPF_MAP_TYPE_PERCPU_ARRAY = 6,
+	BPF_MAP_TYPE_LRU_HASH = 9,
 	BPF_MAP_TYPE_LPM_TRIE = 11,
 };
 
