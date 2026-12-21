@@ -273,6 +273,29 @@ timerfd expiration, and a local UNIX seqpacket including the ordinary
 sender credentials. The gate did not execute init, lmkd, framework,
 or Android sepolicy. No backport was needed for these specific fd
 primitives; they do not close lmkd's separate vmstat and cgroup gaps.
+[PR #18](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/18)
+includes the two ordinary source fixtures and their disposable setup.
+The exact earlier QEMU tree through #16/#17 is
+[publicly pinned](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/commit/d067e80b01df12d897e044df6b661a7daecd085f).
+
+### Initial vmstat progress and bounded packet access
+
+[PR #19](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/19)
+adds absolute packet byte reads for the existing socket interpreter,
+over an already verifier-initialized stack slice. Native and AArch32
+QEMU backed normal, scatter/gather and short packet behavior.
+Relative headers, initialized output modeling and the Android netd
+packet path are not established.
+
+[PR #20](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/20)
+exposes `pgscan_direct` and `pgscan_kswapd` as real global totals from
+the same snapshots as the existing zone counters required by
+[AOSP lmkd](https://android.googlesource.com/platform/system/memory/lmkd/+/refs/tags/android-17.0.0_r2/lmkd.cpp#2774).
+Two actual read-only A/B QEMU snapshots kept all old field order
+through short reads and rewind, and the two new fields matched their
+zone totals. The quiet guest did not exercise nonzero reclaim;
+synthetic formatter tests covered nonzero and wrap. Global
+`pgrefill`, workingset refault and complete lmkd are still separate.
 
 ### Camera userspace boundary
 
