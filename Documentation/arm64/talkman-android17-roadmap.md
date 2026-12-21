@@ -188,6 +188,44 @@ the guest kernel source. Successful guest markers were followed by
 System halted. This verifies coexistence of these backports in the VM,
 not hardware parity, a bootable Android ROM or a production stack.
 
+### Combined #12/#13 and existing Binder ABI
+
+A local test tree `261427dc4a9aeff741d708f79475099ada4af7b7`
+combined the exact #12 and #13 source changes atop their shared
+history, without updating either PR branch. A single ARM64 Linux
+3.10.108 QEMU Image (SHA-256
+`9e37ee4aafc5c9d8e1d6e7f42f9f3febafbd57babc4e06d233a76b45109e1484`)
+passed the independent cpuset-v1 (including hotplug), kernfs and LPM
+tests on two virtual CPUs. The same image booted separately into a
+Binder probe: the native ARM64 and AArch32 programs both received
+protocol 8 from binder, hwbinder and vndbinder, and an ARM32 process
+sent an exact ordinary request to the ARM64 vndbinder endpoint and
+received the verified reply. This was the existing kernel Binder
+driver, without Android services or Android SELinux policy; no
+device-camera access or full Android Binder compatibility is proved.
+
+[#14](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/14)
+separately validates the default-off per-CPU reference foundation for
+future cgroup state lifetime. Two QEMU SMP runs proved a sched-RCU
+handoff across CPUs and exactly one release after racing references.
+This library is not wired into cgroup v1 or v2 and was not in the
+combined image described above.
+
+### Camera userspace boundary
+
+The current [Talkman patch set](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/patches/README.md#L25-L37)
+carries a legacy 32-bit camera path and
+[packages both camera modules](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/device.mk#L207-L216).
+AOSP 17 r2 still contains a
+[32-bit HIDL provider](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-17.0.0_r2/camera/provider/2.4/default/Android.bp#181),
+but [CameraService rejects a device reporting HAL 1.0](https://android.googlesource.com/platform/frameworks/av/+/refs/tags/android-17.0.0_r2/services/camera/libcameraservice/CameraService.cpp#1723).
+HIDL transport, native HAL version and framework/vendor match are
+separate. Determine the real active backend for each camera from
+the current handset, audit the vendor ELF dependencies, then check
+the resulting kernel/framework/vendor stack. Do not infer this from
+the manifest alone or replace the existing processing path without
+comparing the same camera modes and image quality.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
