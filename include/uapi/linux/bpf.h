@@ -264,6 +264,7 @@ enum bpf_func_id {
 
 	/* Copy bytes at an absolute offset from skb->data. */
 	BPF_FUNC_skb_load_bytes = 26,
+	BPF_FUNC_get_socket_uid = 47,
 
 	/* Elapsed nanoseconds since boot, including time spent suspended. */
 	BPF_FUNC_ktime_get_boot_ns = 125,

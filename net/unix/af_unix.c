@@ -1505,6 +1505,14 @@ static void unix_destruct_scm(struct sk_buff *skb)
 	sock_wfree(skb);
 }
 
+#if IS_BUILTIN(CONFIG_BPF_SYSCALL) && IS_BUILTIN(CONFIG_UNIX)
+bool unix_skb_has_sender(const struct sk_buff *skb)
+{
+	/* unix_scm_to_skb() wraps, but does not replace, send accounting. */
+	return skb->destructor == unix_destruct_scm;
+}
+#endif
+
 /*
  * The "user->unix_inflight" variable is protected by the garbage
  * collection lock, and we just read it locklessly here. If you go

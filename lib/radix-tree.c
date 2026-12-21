@@ -1306,15 +1306,16 @@ static inline void radix_tree_shrink(struct radix_tree_root *root)
 }
 
 /**
- *	radix_tree_delete    -    delete an item from a radix tree
- *	@root:		radix tree root
- *	@index:		index key
+ * radix_tree_delete_item - delete an expected item from a radix tree
+ * @root: radix tree root
+ * @index: index key
+ * @item: expected item, or NULL for any entry at @index
  *
- *	Remove the item at @index from the radix tree rooted at @root.
- *
- *	Returns the address of the deleted item, or NULL if it was not present.
+ * The caller must serialize tree modifications as for radix_tree_delete().
+ * Return the removed item, or NULL if the slot is missing or does not match.
  */
-void *radix_tree_delete(struct radix_tree_root *root, unsigned long index)
+void *radix_tree_delete_item(struct radix_tree_root *root, unsigned long index,
+			     void *item)
 {
 	struct radix_tree_node *node = NULL;
 	struct radix_tree_node *slot = NULL;
@@ -1329,6 +1330,8 @@ void *radix_tree_delete(struct radix_tree_root *root, unsigned long index)
 
 	slot = root->rnode;
 	if (height == 0) {
+		if (item && slot != item)
+			return NULL;
 		root_tag_clear_all(root);
 		root->rnode = NULL;
 		goto out;
@@ -1346,8 +1349,8 @@ void *radix_tree_delete(struct radix_tree_root *root, unsigned long index)
 		slot = slot->slots[offset];
 	} while (shift);
 
-	if (slot == NULL)
-		goto out;
+	if (slot == NULL || (item && slot != item))
+		return NULL;
 
 	/*
 	 * Clear all tags associated with the item to be deleted.
@@ -1392,6 +1395,19 @@ void *radix_tree_delete(struct radix_tree_root *root, unsigned long index)
 
 out:
 	return slot;
+}
+/**
+ *	radix_tree_delete    -    delete an item from a radix tree
+ *	@root:		radix tree root
+ *	@index:		index key
+ *
+ *	Remove the item at @index from the radix tree rooted at @root.
+ *
+ *	Returns the address of the deleted item, or NULL if it was not present.
+ */
+void *radix_tree_delete(struct radix_tree_root *root, unsigned long index)
+{
+	return radix_tree_delete_item(root, index, NULL);
 }
 EXPORT_SYMBOL(radix_tree_delete);
 
