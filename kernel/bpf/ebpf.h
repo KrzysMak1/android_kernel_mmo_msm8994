@@ -32,6 +32,10 @@ struct bpf_map *bpf_map_inc(struct bpf_map *map);
 struct bpf_prog *bpf_prog_inc(struct bpf_prog *prog);
 int bpf_map_new_fd(struct bpf_map *map, int flags);
 int bpf_prog_new_fd(struct bpf_prog *prog, int flags);
+u32 bpf_percpu_array_user_size(const struct bpf_map *map);
+int bpf_percpu_array_copy(struct bpf_map *map, const void *key, void *value);
+int bpf_percpu_array_update(struct bpf_map *map, const void *key,
+			    const void *value, u64 flags);
 #ifdef CONFIG_BPF_FS
 void *bpf_fd_get_pin(u32 ufd, enum bpf_type *type);
 int bpf_obj_pin_user(u32 ufd, const char __user *pathname);

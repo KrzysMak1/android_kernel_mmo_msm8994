@@ -75,6 +75,12 @@ late_initcall(register_sk_filter_ops);
 
 unsigned int sk_run_ebpf(const struct sk_buff *skb, const struct bpf_prog *prog)
 {
-	return BPF_PROG_RUN(prog, skb);
+	unsigned int ret;
+
+	/* Helpers may return a local per-CPU pointer live until program exit. */
+	preempt_disable();
+	ret = BPF_PROG_RUN(prog, skb);
+	preempt_enable();
+	return ret;
 }
 EXPORT_SYMBOL_GPL(sk_run_ebpf);

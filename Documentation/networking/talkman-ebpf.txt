@@ -292,3 +292,46 @@ https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7
 https://github.com/torvalds/linux/commit/1e270976908686ec25fb91b8a34145be54137976
 https://github.com/torvalds/linux/commit/f3f1c054c288bb6e503005e6d73611151ed20e91
 https://github.com/torvalds/linux/commit/dc4bb0e2356149aee4cdae061936f3bbdd45595c
+
+Experimental per-CPU array maps
+------------------------------
+
+Android 17 r2 Connectivity's dscpPolicy.c declares socket_policy_cache_map
+as a PERCPU_ARRAY with 32 entries, 4-byte keys and 44-byte RuleEntry values.
+The map's default minimum kernel metadata is 4.9, while the actual
+set_dscp_ether traffic-control program requires 5.15. This patch supplies
+the map primitive only, not the DSCP program, tc or Android boot.
+
+* Adds upstream BPF_MAP_TYPE_PERCPU_ARRAY (6). The map has a fixed array
+  of entries and an independent zero-initialized value per possible CPU.
+  BPF_MAP_LOOKUP_ELEM and BPF_MAP_UPDATE_ELEM exchange a vector of
+  round_up(value_size, 8)-byte slots, in ascending possible-CPU order.
+  Offline possible CPUs still have slots. This is not a vector indexed by
+  only the currently online CPUs. Userspace writes ignore padding and
+  reads zero it; the logical value size in object info is unchanged.
+* The array backing plus pointer table is bounded at 1 MiB per map, with
+  the existing generic key/value/count limits retained. This is not a
+  total per-user quota or an estimate of all allocator overhead.
+* The supported socket interpreter stays on one CPU throughout each run.
+  BPF helpers look up or update that CPU's value. The syscall transfers
+  all possible CPU slots. Normal array key iteration and no-delete
+  behavior apply; update only accepts the standard array flags.
+* The CAP_SYS_ADMIN, per-fd data-access and verifier relocation checks
+  are unchanged. Neither PERCPU_HASH nor new helpers, JIT, map creation
+  flags, or other program types are added. The product config stays off.
+
+Compile tools/testing/selftests/bpf/talkman-percpu-array.c as above. Run in
+a trusted context with writable /tmp, sysfs and loopback available. The test
+probes the possible-CPU list, uses private sockets/maps and a temporary
+bpffs mount, and verifies vector padding, permissions, per-CPU filter
+decisions and CPU-local helper updates. Boot a test VM with two possible
+CPUs and then with maxcpus=1 to distinguish possible and online CPU
+counts. Neither config is a physical Talkman test.
+
+References:
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/progs/dscpPolicy.c
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/progs/dscpPolicy.h
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/progs/include/bpf_helpers.h
+https://github.com/torvalds/linux/commit/a10423b87a7eae75da79ce80a8d9475047a674ee
+https://github.com/torvalds/linux/commit/15a07b33814d14ca817887dbea8530728dc0fbe4
+https://github.com/torvalds/linux/commit/9c2d63b843a5c8a8d0559cc067b5398aa5ec3ffc
