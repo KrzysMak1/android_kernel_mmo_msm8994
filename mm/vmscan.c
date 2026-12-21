@@ -1818,8 +1818,12 @@ static void shrink_active_list(unsigned long nr_to_scan,
 
 	nr_taken = isolate_lru_pages(nr_to_scan, lruvec, &l_hold,
 				     &nr_scanned, sc, isolate_mode, lru);
-	if (global_reclaim(sc))
+	if (global_reclaim(sc)) {
 		zone->pages_scanned += nr_scanned;
+#ifdef CONFIG_TALKMAN_LMKD_PGREFILL
+		__count_vm_events(TALKMAN_PGREFILL_GLOBAL, nr_scanned);
+#endif
+	}
 
 	reclaim_stat->recent_scanned[file] += nr_taken;
 
