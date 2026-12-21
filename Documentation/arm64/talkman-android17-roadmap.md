@@ -95,6 +95,34 @@ VTS or CTS conformance.
    bypass version, verifier or SELinux checks, and do not call the result an
    Android 17 port based on a config diff or a successful kernel build.
 
+## Mandatory hardware parity gate
+
+"Complete" means preserving every function that works on the current Talkman
+ROM before the Android 17 experiment. Compare the same physical phone, known
+firmware and hardware, and the same peripherals or scene. Record the exact
+old/new ROM, kernel, config, DTB, proprietary-vendor build and RM model in a
+test report, not any device or carrier secrets. Do not mix the QEMU kernel
+config with the product one.
+
+Use the [public v27 table](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/README.md#L49-L79)
+as a historical starting inventory on one RM-1104, not the current runtime
+test. Reconfirm the baseline on the actual latest installation. Mark each
+row `pass`, `regression`, `not verified`, or `already unsupported`.
+A regression or unverified working baseline row blocks a hardware parity claim.
+
+| Area | Paired checks on the same handset |
+| --- | --- |
+| Boot, storage and stability | Cold/warm boot, lock/unlock, reboot, read/write persistent internal storage, suspend/resume and screen-off battery behavior if confirmed in baseline. |
+| Display and input | Native resolution, touch across the panel, brightness, backlight, orientation and existing color profiles. |
+| Wi-Fi, Bluetooth, modem | Both Wi-Fi bands and rejoin after suspend; Bluetooth scan, pairing and A2DP if confirmed on that baseline; SIM/LTE registration, data, ordinary calls/SMS/MMS and existing call-audio paths. |
+| Audio and power | Loudspeaker and any working microphone, earpiece or headset path; USB charging, current/battery reporting and safe behavior across standby. |
+| Rear and front camera | Preview/capture on both cameras where supported; compare equivalent resolution, save latency, focus/OIS, existing flash behavior and the same controlled scene for AE, AWB, corners and color. Confirm the same PureView/ARC paths and calibration are used, not merely that the app opens. |
+| Sensors and peripherals | Compare all sensors, NFC and location at the level actually working in the baseline; test existing USB data or other peripherals where applicable. |
+
+Features already unsupported remain separately listed, not passed or promised
+by this gate. A VM boot, kernel build, DTB match or app-launch screenshot alone
+does not satisfy hardware parity. Do not flash or release on that basis.
+
 No change to the default branch, phone, or flashable release is implied by
 this roadmap. Retest boot, storage, display, networking, suspend and the
 existing Talkman camera baseline before giving any compatibility claim.
