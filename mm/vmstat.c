@@ -1238,14 +1238,57 @@ static void *vmstat_next(struct seq_file *m, void *arg, loff_t *pos)
 	return (unsigned long *)m->private + *pos;
 }
 
+static void vmstat_show_field(struct seq_file *m, const char *name,
+			      unsigned long value)
+{
+	seq_puts(m, name);
+	seq_put_decimal_ull(m, ' ', value);
+	seq_putc(m, '\n');
+}
+
 static int vmstat_show(struct seq_file *m, void *arg)
 {
 	unsigned long *l = arg;
 	unsigned long off = l - (unsigned long *)m->private;
 
-	seq_puts(m, vmstat_text[off]);
-	seq_put_decimal_ull(m, ' ', *l);
-	seq_putc(m, '\n');
+#ifdef CONFIG_VM_EVENT_COUNTERS
+#define VMSTAT_VM_EVENTS (NR_VM_ZONE_STAT_ITEMS + NR_VM_WRITEBACK_STAT_ITEMS)
+#define VMSTAT_KSWAPD_FIRST (VMSTAT_VM_EVENTS + PGSCAN_KSWAPD_NORMAL - ZONE_NORMAL)
+#define VMSTAT_DIRECT_FIRST (VMSTAT_VM_EVENTS + PGSCAN_DIRECT_NORMAL - ZONE_NORMAL)
+#define VMSTAT_DIRECT_END (VMSTAT_VM_EVENTS + PGSCAN_DIRECT_THROTTLE)
+	static const struct {
+		unsigned int first, end;
+		const char *name;
+	} scans[] = {
+		{ VMSTAT_KSWAPD_FIRST, VMSTAT_DIRECT_FIRST, "pgscan_kswapd" },
+		{ VMSTAT_DIRECT_FIRST, VMSTAT_DIRECT_END, "pgscan_direct" },
+	};
+	unsigned int i, zone;
+
+	for (i = 0; i < ARRAY_SIZE(scans); i++) {
+		unsigned long total = 0;
+
+		if (off < scans[i].first || off >= scans[i].end)
+			continue;
+		/* Place the original zone fields and their alias in one seq
+		 * record so a buffer boundary cannot split their snapshot.
+		 * Only the first position of a group emits the record.
+		 */
+		if (off != scans[i].first)
+			return SEQ_SKIP;
+		for (zone = 0; zone < scans[i].end - scans[i].first; zone++) {
+			vmstat_show_field(m, vmstat_text[off + zone], l[zone]);
+			total += l[zone];
+		}
+		vmstat_show_field(m, scans[i].name, total);
+		return 0;
+	}
+#undef VMSTAT_DIRECT_END
+#undef VMSTAT_DIRECT_FIRST
+#undef VMSTAT_KSWAPD_FIRST
+#undef VMSTAT_VM_EVENTS
+#endif
+	vmstat_show_field(m, vmstat_text[off], *l);
 	return 0;
 }
 
