@@ -4343,13 +4343,45 @@ static int cgroup_mkdir(struct inode *dir, struct dentry *dentry, umode_t mode)
 	return cgroup_create(c_parent, dentry, mode | S_IFDIR);
 }
 
+/* Block new live CSS references before invoking controller callbacks. */
+static void cgroup_block_css_tryget_locked(struct cgroup *cgrp)
+{
+	struct cgroup_subsys *ss;
+
+	lockdep_assert_held(&cgroup_mutex);
+
+	for_each_subsys(cgrp->root, ss) {
+		struct cgroup_subsys_state *css = cgrp->subsys[ss->subsys_id];
+
+		WARN_ON(atomic_read(&css->refcnt) < 0);
+		atomic_add(CSS_DEACT_BIAS, &css->refcnt);
+	}
+}
+
+static void cgroup_offline_subsystems_locked(struct cgroup *cgrp)
+{
+	struct cgroup_subsys *ss;
+
+	lockdep_assert_held(&cgroup_mutex);
+
+	/* Complete all offline callbacks before putting any CSS base ref. */
+	for_each_subsys(cgrp->root, ss)
+		offline_css(ss, cgrp);
+
+	/*
+	 * Each CSS owns a dentry reference until its last put. Removal
+	 * is independent of those outstanding references.
+	 */
+	for_each_subsys(cgrp->root, ss)
+		css_put(cgrp->subsys[ss->subsys_id]);
+}
+
 static int cgroup_destroy_locked(struct cgroup *cgrp)
 	__releases(&cgroup_mutex) __acquires(&cgroup_mutex)
 {
 	struct dentry *d = cgrp->dentry;
 	struct cgroup *parent = cgrp->parent;
 	struct cgroup_event *event, *tmp;
-	struct cgroup_subsys *ss;
 
 	lockdep_assert_held(&d->d_inode->i_mutex);
 	lockdep_assert_held(&cgroup_mutex);
@@ -4357,33 +4389,9 @@ static int cgroup_destroy_locked(struct cgroup *cgrp)
 	if (atomic_read(&cgrp->count) || !list_empty(&cgrp->children))
 		return -EBUSY;
 
-	/*
-	 * Block new css_tryget() by deactivating refcnt and mark @cgrp
-	 * removed.  This makes future css_tryget() and child creation
-	 * attempts fail thus maintaining the removal conditions verified
-	 * above.
-	 */
-	for_each_subsys(cgrp->root, ss) {
-		struct cgroup_subsys_state *css = cgrp->subsys[ss->subsys_id];
-
-		WARN_ON(atomic_read(&css->refcnt) < 0);
-		atomic_add(CSS_DEACT_BIAS, &css->refcnt);
-	}
+	cgroup_block_css_tryget_locked(cgrp);
 	set_bit(CGRP_REMOVED, &cgrp->flags);
-
-	/* tell subsystems to initate destruction */
-	for_each_subsys(cgrp->root, ss)
-		offline_css(ss, cgrp);
-
-	/*
-	 * Put all the base refs.  Each css holds an extra reference to the
-	 * cgroup's dentry and cgroup removal proceeds regardless of css
-	 * refs.  On the last put of each css, whenever that may be, the
-	 * extra dentry ref is put so that dentry destruction happens only
-	 * after all css's are released.
-	 */
-	for_each_subsys(cgrp->root, ss)
-		css_put(cgrp->subsys[ss->subsys_id]);
+	cgroup_offline_subsystems_locked(cgrp);
 
 	raw_spin_lock(&release_list_lock);
 	if (!list_empty(&cgrp->release_list))

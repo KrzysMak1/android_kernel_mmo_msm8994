@@ -1,0 +1,31 @@
+Talkman 3.10.108 cgroup v1 teardown phases
+=========================================
+
+This step separates the internal CSS teardown phases while preserving
+their existing synchronous order. After the same live-membership and
+child-list checks, block new CSS references, set CGRP_REMOVED, offline
+all controllers and then drop the CSS base references. Existing unlink,
+parent release and event cleanup run afterwards as before. It adds
+neither new workqueue scheduling nor a wait, and uses the same held
+inode and cgroup mutexes. CSS storage, root CSS, all controller APIs and
+v1 filesystem semantics are otherwise unchanged.
+
+The conceptual donor is the mainline teardown split series:
+https://github.com/torvalds/linux/commit/455050d23e1bfc47ca98e943ad5b2f3a9bbe45fb
+https://github.com/torvalds/linux/commit/ea15f8ccdb430af1e8bc9b4e19a230eb4c356777
+The latter switches to asynchronous controller offline in its own
+tree; that observable change is deliberately not included here.
+
+The same standalone private initramfs test is run before and after
+the refactor on Linux 3.10.108 in isolated QEMU. It mounts an actual
+cgroup v1 cpuset+freezer hierarchy, owns all children it moves and
+freezes, checks busy rmdir rejects, immediate parent removal, stale
+descriptor denial, fresh inode on same-name recreation, ordinary
+credential denial and clean unmount. It neither touches live phone
+cgroups nor claims exhaustive lock/RCU coverage or Android support.
+
+Future wiring of per-CPU references into CSS must separately handle
+fallible non-root creation, root/early boot, sched-RCU confirmation
+prior to process-context offline, handoff references, and final drops.
+This prep does not select or use the standalone reference library
+and does not register cgroup2.
