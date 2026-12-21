@@ -825,6 +825,10 @@ const char * const vmstat_text[] = {
 	"thp_zero_page_alloc_failed",
 #endif
 
+#ifdef CONFIG_TALKMAN_LMKD_PGREFILL
+	"pgrefill",
+#endif
+
 #endif /* CONFIG_VM_EVENTS_COUNTERS */
 };
 #endif /* CONFIG_PROC_FS || CONFIG_SYSFS || CONFIG_NUMA */

@@ -1561,6 +1561,17 @@ config VM_EVENT_COUNTERS
 	  on EXPERT systems.  /proc/vmstat will only show page counts
 	  if VM event counters are disabled.
 
+
+config TALKMAN_LMKD_PGREFILL
+	bool "Talkman global pgrefill counter for Android userspace"
+	depends on VM_EVENT_COUNTERS && PROC_FS
+	default n
+	help
+	  Report the number of pages scanned on the active LRU during
+	  allocator/global reclaim as pgrefill in /proc/vmstat. Reclaim
+	  targeting a memory cgroup does not increment this counter.
+	  Existing per-zone pgrefill counters are not changed.
+
 config SLUB_DEBUG
 	default y
 	bool "Enable SLUB debugging support" if EXPERT
