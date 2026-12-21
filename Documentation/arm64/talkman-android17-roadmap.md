@@ -297,6 +297,22 @@ zone totals. The quiet guest did not exercise nonzero reclaim;
 synthetic formatter tests covered nonzero and wrap. Global
 `pgrefill`, workingset refault and complete lmkd are still separate.
 
+### Combined product through #20
+
+The exact [integration checkpoint](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/commit/6e538a0f20e6d8b78f9178cdaca239173ee02bf9)
+uses tested source tree `ca5d98fddc0c46284f3654b9a0050acb0269e0db`.
+The full opt-in mmo build linked its kernel and 17 modules;
+`Image.gz-dtb` was 9,010,874 bytes, SHA-256
+`c2d42c94cded880aa67f3ffea45b3ab714e3cb58a75933c801bc572a600108d6`.
+Both mmo config variants, the module path list and each appended
+DTB hash were byte-identical to the earlier checkpoint. The same
+source in a distinct ARM64 QEMU configuration (Image SHA-256
+`fbd242db70cdbc8ce62a10efa1dea8bb114debf1c5db1d3a46593ad32ad14703`)
+passed per-CPU bootstrap plus five isolated functional boots:
+bounded skb reads, vmstat, basic early-init fds, cgroup v1 teardown,
+and LRU_HASH. The phone did not run either image. No device feature
+or Android boot was validated.
+
 ### Camera userspace boundary
 
 The current [Talkman patch set](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/patches/README.md#L25-L37)
