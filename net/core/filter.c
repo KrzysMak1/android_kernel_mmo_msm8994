@@ -36,6 +36,9 @@
 #include <asm/uaccess.h>
 #include <asm/unaligned.h>
 #include <linux/filter.h>
+#ifdef CONFIG_BPF_SYSCALL
+#include <linux/bpf.h>
+#endif
 #include <linux/ratelimit.h>
 #include <linux/seccomp.h>
 #include <linux/if_vlan.h>
@@ -641,6 +644,13 @@ void sk_filter_release_rcu(struct rcu_head *rcu)
 {
 	struct sk_filter *fp = container_of(rcu, struct sk_filter, rcu);
 
+#ifdef CONFIG_BPF_SYSCALL
+	if (fp->ebpf) {
+		bpf_prog_put(fp->ebpf);
+		kfree(fp);
+		return;
+	}
+#endif
 	bpf_jit_free(fp);
 	kfree(fp);
 }
@@ -650,6 +660,9 @@ static int __sk_prepare_filter(struct sk_filter *fp)
 {
 	int err;
 
+#ifdef CONFIG_BPF_SYSCALL
+	fp->ebpf = NULL;
+#endif
 	fp->bpf_func = sk_run_filter;
 
 	err = sk_chk_filter(fp->insns, fp->len);
@@ -756,6 +769,34 @@ int sk_attach_filter(struct sock_fprog *fprog, struct sock *sk)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(sk_attach_filter);
+
+#ifdef CONFIG_BPF_SYSCALL
+int sk_attach_bpf(u32 fd, struct sock *sk)
+{
+	struct sk_filter *fp, *old_fp;
+	struct bpf_prog *prog;
+
+	if (!capable(CAP_SYS_ADMIN) || sock_flag(sk, SOCK_FILTER_LOCKED))
+		return -EPERM;
+	prog = bpf_prog_get_type(fd, BPF_PROG_TYPE_SOCKET_FILTER);
+	if (IS_ERR(prog))
+		return PTR_ERR(prog);
+	fp = sock_kmalloc(sk, sizeof(*fp), GFP_KERNEL);
+	if (!fp) {
+		bpf_prog_put(prog);
+		return -ENOMEM;
+	}
+	atomic_set(&fp->refcnt, 1);
+	fp->len = 0;
+	fp->bpf_func = NULL;
+	fp->ebpf = prog;
+	old_fp = rcu_dereference_protected(sk->sk_filter, sock_owned_by_user(sk));
+	rcu_assign_pointer(sk->sk_filter, fp);
+	if (old_fp)
+		sk_filter_uncharge(sk, old_fp);
+	return 0;
+}
+#endif
 
 int sk_detach_filter(struct sock *sk)
 {
@@ -865,6 +906,12 @@ int sk_get_filter(struct sock *sk, struct sock_filter __user *ubuf, unsigned int
 	ret = 0;
 	if (!filter)
 		goto out;
+#ifdef CONFIG_BPF_SYSCALL
+	if (filter->ebpf) {
+		ret = -EACCES;
+		goto out;
+	}
+#endif
 	ret = filter->len;
 	if (!len)
 		goto out;

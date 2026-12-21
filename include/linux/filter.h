@@ -20,6 +20,11 @@ struct compat_sock_fprog {
 
 struct sk_buff;
 struct sock;
+#ifdef CONFIG_BPF_SYSCALL
+struct bpf_prog;
+unsigned int sk_run_ebpf(const struct sk_buff *skb, const struct bpf_prog *prog);
+int sk_attach_bpf(u32 fd, struct sock *sk);
+#endif
 
 struct sk_filter
 {
@@ -28,6 +33,9 @@ struct sk_filter
 	unsigned int		(*bpf_func)(const struct sk_buff *skb,
 					    const struct sock_filter *filter);
 	struct rcu_head		rcu;
+#ifdef CONFIG_BPF_SYSCALL
+	struct bpf_prog		*ebpf;
+#endif
 	struct sock_filter     	insns[0];
 };
 
@@ -77,7 +85,12 @@ static inline void bpf_jit_compile(struct sk_filter *fp)
 static inline void bpf_jit_free(struct sk_filter *fp)
 {
 }
+#ifdef CONFIG_BPF_SYSCALL
+#define SK_RUN_FILTER(FILTER, SKB) ((FILTER)->ebpf ? \
+	sk_run_ebpf((SKB), (FILTER)->ebpf) : sk_run_filter((SKB), (FILTER)->insns))
+#else
 #define SK_RUN_FILTER(FILTER, SKB) sk_run_filter(SKB, FILTER->insns)
+#endif
 #endif
 
 enum {

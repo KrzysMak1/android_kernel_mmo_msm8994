@@ -263,6 +263,16 @@ config BQL
 	select DQL
 	default y
 
+config BPF_SYSCALL
+	bool "Experimental privileged eBPF socket filters (ARM64)"
+	depends on ARM64 && NET && DEBUG_SET_MODULE_RONX && !BPF_JIT
+	select ANON_INODES
+	default n
+	help
+	  Provide the bpf() syscall, array and hash maps, and interpreted
+	  socket filters. Requires CAP_SYS_ADMIN. This limited backport is
+	  not a replacement for Android's full BPF loader. If unsure, say N.
+
 config BPF_JIT
 	bool "enable BPF Just In Time compiler"
 	depends on HAVE_BPF_JIT

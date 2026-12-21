@@ -883,6 +883,11 @@ set_rcvbuf:
 		ret = sock_set_timeout(&sk->sk_sndtimeo, optval, optlen);
 		break;
 
+#ifdef CONFIG_BPF_SYSCALL
+	case SO_ATTACH_BPF:
+		ret = optlen == sizeof(u32) ? sk_attach_bpf(val, sk) : -EINVAL;
+		break;
+#endif
 	case SO_ATTACH_FILTER:
 		ret = -EINVAL;
 		if (optlen == sizeof(struct sock_fprog)) {

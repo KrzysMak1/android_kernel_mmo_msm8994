@@ -1,0 +1,99 @@
+Experimental eBPF socket filters on ARM64
+======================================
+
+This is an opt-in networking experiment for the Talkman 3.10.108 kernel,
+not general Android eBPF support. Keep the shipping mmo_defconfig unchanged.
+The verifier is from a historical stable series, not a current security
+baseline. Do not enable this on production devices or expose it to untrusted
+loaders. Existing classic socket filters and seccomp retain their old
+interpreter. No camera driver, blob, device tree or SELinux policy is changed.
+
+Supported surface
+-----------------
+* Native ARM64 bpf syscall 280 and compat AArch32 syscall 386; both take the
+  same aligned UAPI. CAP_SYS_ADMIN is required for every command and also
+  for attaching an eBPF program fd with SO_ATTACH_BPF.
+* ARRAY and HASH maps: create, lookup, update, next key and, for hash, delete.
+  The experimental per-map ceilings are 512-byte keys, 4096-byte values,
+  16,384 entries and 1 MiB of logical key+value payload (not resident bytes
+  or a total per-user quota). The later RLIMIT_MEMLOCK accounting is absent.
+* BPF_PROG_TYPE_SOCKET_FILTER with the upstream verifier and interpreter.
+  Helpers: map lookup/update/delete. Direct context reads: only the 32-bit
+  __sk_buff.len field. Packet load instructions use the socket buffer's
+  checked accessors. No direct context writes or packet-writing helper.
+* No JIT. Instructions live in non-executable pages and must be made read-only
+  after verification, before a program fd is returned. The old ARM64
+  set_memory_ro implementation requires module-range virtual addresses unless
+  FORCE_PAGES is used, so only virtual address space (not executable module
+  memory) is taken from that range.
+* No bpffs, pin/get, cgroup attachment, tc, tracing, BTF, per-CPU maps or
+  modern object discovery. Numeric UAPI enum entries do not imply support.
+  This does not make Android 12/LineageOS 19.1 bpfloader, netd traffic
+  accounting, or newer Android releases compatible.
+
+Build
+-----
+From the repository root, with the usual AArch64 GCC 4.9 toolchain on PATH
+and bc installed (HOSTCFLAGS=-fcommon works with newer host GCC):
+
+  export ARCH=arm64 CROSS_COMPILE=aarch64-linux-android-
+  mkdir -p out
+  make O="$PWD/out" mmo_defconfig
+  make O="$PWD/out" HOSTCFLAGS=-fcommon -j8 Image.gz-dtb
+
+For a separate opt-in comparison build:
+
+  mkdir -p out-bpf
+  make O="$PWD/out-bpf" mmo_defconfig
+  scripts/config --file out-bpf/.config --enable BPF_SYSCALL
+  make O="$PWD/out-bpf" olddefconfig
+  grep '^CONFIG_BPF_SYSCALL=y$' out-bpf/.config
+  make O="$PWD/out-bpf" HOSTCFLAGS=-fcommon -j8 Image.gz-dtb
+  make O="$PWD/out-bpf" INSTALL_HDR_PATH="$PWD/out-bpf/uapi" headers_install
+
+The option requires NET, DEBUG_SET_MODULE_RONX and no BPF_JIT. With it off,
+there is no kernel/bpf code linked and the syscall resolves to ENOSYS.
+
+Runtime checks (not a flash procedure)
+-------------------------------------
+Build tools/testing/selftests/bpf/talkman-smoke.c with a target userspace
+compiler, e.g. an Android NDK toolchain for an ARM64 Android userspace:
+
+  aarch64-linux-android24-clang -std=gnu99 -Wall -Wextra -O2 \
+    -idirafter "$PWD/out-bpf/uapi/include" \
+    tools/testing/selftests/bpf/talkman-smoke.c -o talkman-smoke
+
+Alternatively use a Linux AArch64 userspace compiler and -static. On a
+running test kernel with loopback up, the test only creates its own UDP
+sockets and temporary fds. Run modes from a suitable existing context:
+
+  ./talkman-smoke classic   # classic accept, drop, detach, receive
+  ./talkman-smoke off       # classic + bpf syscall ENOSYS, config off
+  ./talkman-smoke denied    # config on, without CAP_SYS_ADMIN: expect EPERM
+  ./talkman-smoke on        # config on, trusted CAP_SYS_ADMIN test context
+
+"on" checks both map types and key iteration, verifier rejection, reference
+lifetimes across close, a map-controlled drop/allow decision, direct length
+read, replacement and detach. A passing host "classic" run is not an eBPF
+runtime result for this kernel. Verify the running config in addition to
+errno: SELinux, userspace seccomp or network restrictions can also affect
+these results. Do not disable those protections to force a test to pass.
+An actual Talkman boot, Android service compatibility, 32-bit runtime and
+performance all require separate validation.
+
+Sources and scope of adaptation
+--------------------------------
+Linux stable v4.1.52, commit c4ff7514e71ddb85d05f262cd40f841f494775c8:
+https://github.com/gregkh/linux/tree/c4ff7514e71ddb85d05f262cd40f841f494775c8/kernel/bpf
+The UAPI, maps, syscall, verifier and interpreter are based on that tree.
+Private definitions come from include/linux/filter.h; socket verifier ops
+are a restricted adaptation of net/core/filter.c. Upstream license and
+copyright notices have been retained. The wrapper and capability/size gates
+adapt those interfaces to 3.10's existing socket filtering implementation.
+
+Comparison: the SHIELD Tablet Android 3.10 port separated the internal engine
+from the syscall/maps/verifier work:
+https://github.com/damnms/android_kernel_nvidia_shield/commit/7378c30be82a9cc8760bdca98e7b13a2fd7382c1
+https://github.com/damnms/android_kernel_nvidia_shield/commit/e8b29700ca897fab190e858d169a6574f18d9d00
+This port deliberately does not import that downstream's broader conversion
+of existing classic/TC/other consumers or its device-specific changes.
