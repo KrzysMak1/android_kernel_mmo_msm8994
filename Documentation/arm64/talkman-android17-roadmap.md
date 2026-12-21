@@ -211,6 +211,20 @@ handoff across CPUs and exactly one release after racing references.
 This library is not wired into cgroup v1 or v2 and was not in the
 combined image described above.
 
+### Combined #14/#15
+
+[PR #15](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/15)
+adds the bounded global LRU_HASH map as required by two netd caches;
+it does not attach or run netd's Android policy programs. A further
+local combined tree `16519206f0d95dd8f1788888ff3f88c2ea94c18d` overlays
+both tested #14/#15 changes onto the combined history above.
+The resulting QEMU image (SHA-256
+`39bb498754c1dd967c23a1e1833a73f8410491e065c6808a408a25d75ade100e`)
+passed all five separate two-vCPU boots: LRU_HASH (native and compat),
+Binder v8 mixed ABI, v1 cpuset, kernfs, and LPM (native and compat).
+The per-CPU reference selftest passed during each boot. This is
+integrated VM evidence, not a build or boot report for the handset.
+
 ### Camera userspace boundary
 
 The current [Talkman patch set](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/patches/README.md#L25-L37)
