@@ -14,12 +14,47 @@
 #include <linux/syscalls.h>
 #include <linux/slab.h>
 #include <linux/anon_inodes.h>
+#include <linux/idr.h>
 #include <linux/file.h>
 #include <linux/license.h>
 #include "ebpf.h"
 #include <linux/version.h>
 
 static LIST_HEAD(bpf_map_types);
+
+/* Separate lifetime ID namespaces, following upstream's cyclic allocator. */
+static DEFINE_IDR(bpf_map_ids);
+static DEFINE_IDR(bpf_prog_ids);
+static DEFINE_SPINLOCK(bpf_map_id_lock);
+static DEFINE_SPINLOCK(bpf_prog_id_lock);
+
+static int bpf_obj_alloc_id(struct idr *ids, spinlock_t *lock, void *obj)
+{
+	int id;
+
+	idr_preload(GFP_KERNEL);
+	spin_lock_bh(lock);
+	id = idr_alloc_cyclic(ids, obj, 1, INT_MAX, GFP_ATOMIC);
+	spin_unlock_bh(lock);
+	idr_preload_end();
+
+	return id;
+}
+
+static void bpf_obj_free_id(struct idr *ids, spinlock_t *lock, u32 id)
+{
+	if (!id)
+		return;
+
+	spin_lock_bh(lock);
+	idr_remove(ids, id);
+	spin_unlock_bh(lock);
+}
+
+void bpf_prog_free_id(u32 id)
+{
+	bpf_obj_free_id(&bpf_prog_ids, &bpf_prog_id_lock, id);
+}
 
 static struct bpf_map *find_and_alloc_map(union bpf_attr *attr)
 {
@@ -50,7 +85,8 @@ static void bpf_map_free_deferred(struct work_struct *work)
 {
 	struct bpf_map *map = container_of(work, struct bpf_map, work);
 
-	/* implementation dependent freeing */
+	/* Last reference is gone; no fd or pin can see this ID again. */
+	bpf_obj_free_id(&bpf_map_ids, &bpf_map_id_lock, map->id);
 	map->ops->map_free(map);
 }
 
@@ -131,14 +167,19 @@ static int map_create(union bpf_attr *attr)
 
 	atomic_set(&map->refcnt, 1);
 
-	err = bpf_map_new_fd(map, O_RDWR);
-
+	err = bpf_obj_alloc_id(&bpf_map_ids, &bpf_map_id_lock, map);
 	if (err < 0)
-		/* failed to allocate fd */
 		goto free_map;
+	map->id = err;
+
+	err = bpf_map_new_fd(map, O_RDWR);
+	if (err < 0)
+		goto free_id;
 
 	return err;
 
+free_id:
+	bpf_obj_free_id(&bpf_map_ids, &bpf_map_id_lock, map->id);
 free_map:
 	map->ops->map_free(map);
 	return err;
@@ -621,6 +662,11 @@ static int bpf_prog_load(union bpf_attr *attr)
 	if (err)
 		goto free_used_maps;
 
+	err = bpf_obj_alloc_id(&bpf_prog_ids, &bpf_prog_id_lock, prog);
+	if (err < 0)
+		goto free_used_maps;
+	prog->aux->id = err;
+
 	err = bpf_prog_new_fd(prog, O_RDWR);
 	if (err < 0)
 		/* failed to allocate fd */
@@ -632,6 +678,89 @@ free_used_maps:
 	free_used_maps(prog->aux);
 free_prog:
 	bpf_prog_free(prog);
+	return err;
+}
+
+/*
+ * Report only a bounded, initialized metadata prefix. Like the upstream ABI,
+ * a larger zeroed userspace struct is accepted and receives the actual
+ * prefix length, while nonzero unsupported input is rejected.
+ */
+static int bpf_copy_object_info(const union bpf_attr *attr,
+				union bpf_attr __user *uattr,
+				const void *info, u32 supported)
+{
+	unsigned char __user *uinfo = u64_to_ptr(attr->info.info);
+	u32 requested = attr->info.info_len;
+	u32 copied = min(requested, supported);
+	u32 pos;
+
+	if (requested > PAGE_SIZE)
+		return -E2BIG;
+	if (requested > supported) {
+		if (!access_ok(VERIFY_READ, uinfo, requested))
+			return -EFAULT;
+		for (pos = supported; pos < requested; pos++) {
+			unsigned char byte;
+			int err = get_user(byte, uinfo + pos);
+
+			if (err)
+				return err;
+			if (byte)
+				return -E2BIG;
+		}
+	}
+	if (copied && copy_to_user(uinfo, info, copied))
+		return -EFAULT;
+
+	return put_user(copied, &uattr->info.info_len);
+}
+
+#define BPF_OBJ_GET_INFO_BY_FD_LAST_FIELD info.info
+static int bpf_obj_get_info_by_fd(const union bpf_attr *attr,
+				  union bpf_attr __user *uattr, u32 size)
+{
+	struct fd f;
+	int err;
+
+	if (size < offsetof(union bpf_attr, info.info) + sizeof(attr->info.info) ||
+	    CHECK_ATTR(BPF_OBJ_GET_INFO_BY_FD))
+		return -EINVAL;
+
+	f = fdget(attr->info.bpf_fd);
+	if (!f.file)
+		return -EBADF;
+
+	/* Immutable metadata is available on an existing BPF fd of any mode. */
+	if (f.file->f_op == &bpf_map_fops) {
+		const struct bpf_map *map = f.file->private_data;
+		const struct bpf_map_info info = {
+			.type = map->map_type,
+			.id = map->id,
+			.key_size = map->key_size,
+			.value_size = map->value_size,
+			.max_entries = map->max_entries,
+			/* No map creation flags in the supported ABI. */
+			.map_flags = 0,
+		};
+
+		err = bpf_copy_object_info(attr, uattr, &info, sizeof(info));
+	} else if (f.file->f_op == &bpf_prog_fops) {
+		const struct bpf_prog *prog = f.file->private_data;
+		const struct bpf_prog_info info = {
+			.type = prog->type,
+			.id = prog->aux->id,
+			/* No JIT or tag generation in this interpreter-only port. */
+			.jited_prog_len = 0,
+			.xlated_prog_len = prog->len * sizeof(struct bpf_insn),
+		};
+
+		err = bpf_copy_object_info(attr, uattr, &info, sizeof(info));
+	} else {
+		err = -EINVAL;
+	}
+
+	fdput(f);
 	return err;
 }
 
@@ -715,6 +844,9 @@ SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, siz
 #endif
 	case BPF_PROG_LOAD:
 		err = bpf_prog_load(&attr);
+		break;
+	case BPF_OBJ_GET_INFO_BY_FD:
+		err = bpf_obj_get_info_by_fd(&attr, uattr, size);
 		break;
 	default:
 		err = -EINVAL;

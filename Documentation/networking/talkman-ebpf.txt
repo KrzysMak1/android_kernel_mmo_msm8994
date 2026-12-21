@@ -243,3 +243,52 @@ restrictions and a read-only bind mount, and drops specific capabilities
 only within test children. It does not change policy. Native and compat
 QEMU use a generic virt platform, not the Talkman hardware. This does not
 change any Android kernel-version check or establish Android boot support.
+
+Experimental fd-only BPF object metadata
+----------------------------------------
+
+Android 17 r2 Connectivity's BpfSyscallWrappers.h queries BPF_OBJ_GET_INFO_BY_FD
+(command 15) for map type, ID, key/value sizes, max entries and creation flags;
+for programs it reads ID, JIT length and translated length. BpfMapRO checks
+its map's dimensions and flags. In eng/cuttlefish testing bpfLock can use a
+map ID as an offset for an existing F_OFD_SETLK. These are metadata needs;
+they do not require kernel addresses, program bytes or object enumeration.
+
+This stage implements those field prefixes only:
+* Maps report their actual type/dimensions, positive ID and zero creation
+  flags. Creation flags are not accepted by this tree's BPF_MAP_CREATE.
+  Per-fd reopen rights are independent and are not map creation flags.
+* Programs report their actual type, positive ID and interpreted instruction
+  length in bytes. JIT length is zero on this interpreter-only port. The tag
+  is unsupported and explicitly zero. JIT and translated bytes, addresses,
+  names and other later fields are not exposed.
+* IDs live in separate cyclic per-type namespaces, allocated before FD
+  publication and removed when the last reference is reclaimed (or FD setup
+  fails). An ID belongs to an object, not a file descriptor or pin name.
+  No GET_*_BY_ID or GET_NEXT_ID commands are added.
+* CAP_SYS_ADMIN and a live, correctly typed BPF fd are required. The fd may
+  be read-only, write-only or read/write where that mode is already allowed.
+  Viewing metadata does not change FD mode or data-operation permissions.
+* A short output request copies only the requested prefix. A larger zeroed
+  buffer receives the supported prefix and its length, without changing its
+  unsupported tail. Nonzero unsupported bytes or requests larger than one
+  page are rejected, and bad user pointers fail normally.
+
+The full Android loader remains gated on kernel version. The Android 17 r2
+loader also rejects zero JIT length at its modern API levels if it reaches
+program validation. This backport does not pretend the interpreter is a JIT,
+add Android's program/map types, or change the device configuration.
+
+Compile tools/testing/selftests/bpf/talkman-objinfo.c as above. Run in a
+trusted test context with a private writable /tmp in which bpffs can be
+mounted. The test verifies permissions, length negotiation, invalid user
+buffers, read/write fd modes, distinct and stable IDs through close/reopen
+and unlink, and OFD-lock offset separation. Native/compat test binaries
+exercise the same ABI.
+
+References:
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/syscall_wrappers/include/BpfSyscallWrappers.h
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/loader/NetBpfLoad.cpp
+https://github.com/torvalds/linux/commit/1e270976908686ec25fb91b8a34145be54137976
+https://github.com/torvalds/linux/commit/f3f1c054c288bb6e503005e6d73611151ed20e91
+https://github.com/torvalds/linux/commit/dc4bb0e2356149aee4cdae061936f3bbdd45595c

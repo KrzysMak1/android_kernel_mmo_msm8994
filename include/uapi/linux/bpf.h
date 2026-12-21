@@ -109,6 +109,8 @@ enum bpf_cmd {
 	BPF_PROG_LOAD,
 	BPF_OBJ_PIN,
 	BPF_OBJ_GET,
+	/* Keep the upstream command number; slots 8 through 14 are absent. */
+	BPF_OBJ_GET_INFO_BY_FD = 15,
 };
 
 enum bpf_map_type {
@@ -169,6 +171,31 @@ union bpf_attr {
 		__u32		bpf_fd;
 		__u32		file_flags;
 	};
+	struct { /* BPF_OBJ_GET_INFO_BY_FD */
+		__u32		bpf_fd;
+		__u32		info_len;
+		__aligned_u64	info;
+	} info;
+} __attribute__((aligned(8)));
+
+/* Supported prefixes of the upstream info ABI. */
+#define BPF_TAG_SIZE	8
+
+struct bpf_prog_info {
+	__u32 type;
+	__u32 id;
+	__u8 tag[BPF_TAG_SIZE];	/* Not computed by this backport; zero. */
+	__u32 jited_prog_len;
+	__u32 xlated_prog_len;
+} __attribute__((aligned(8)));
+
+struct bpf_map_info {
+	__u32 type;
+	__u32 id;
+	__u32 key_size;
+	__u32 value_size;
+	__u32 max_entries;
+	__u32 map_flags;
 } __attribute__((aligned(8)));
 
 /* integer value in 'imm' field of BPF_CALL instruction selects which helper

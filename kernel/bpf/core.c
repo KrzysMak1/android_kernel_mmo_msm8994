@@ -116,6 +116,9 @@ EXPORT_SYMBOL_GPL(bpf_prog_realloc);
 
 void __bpf_prog_free(struct bpf_prog *fp)
 {
+	/* A reallocation transfers aux and never frees the ID. */
+	if (fp->aux)
+		bpf_prog_free_id(fp->aux->id);
 	kfree(fp->aux);
 	vfree(fp);
 }
