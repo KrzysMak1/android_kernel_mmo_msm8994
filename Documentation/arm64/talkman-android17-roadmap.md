@@ -305,6 +305,25 @@ apart from the one real field. A quiet guest produced zero, while
 synthetic tests of the kernel branch covered nonzero global and
 targeted cases. Workingset refault and full lmkd remain unverified.
 
+[PR #22](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/22)
+adds a real socket-owner UID helper for the existing interpreter,
+only where ownership is established by the skb. Native and AArch32
+fixtures checked independent sender/socket owners and absent-socket
+overflow. No Android routing or remapped namespace result.
+[PR #23](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/23)
+adds exact-entry deletion for future page-cache work; old callers
+are unchanged and no working-set metric is emitted.
+
+### Combined #21/#22
+
+With opt-in global pgrefill, a local combined QEMU tree
+`8e0625c3968c00ed331f962010ec69d6dcfe8bfe` (Image SHA-256
+`f88c5adfee72586f7ddb72fa4b357d20c83e56b07d23210008691fd8df84ddbc`)
+passed five independent boots: socket UID, actual quiet vmstat
+schema, owned early-init/pidfd/classic-memfd operations, absolute
+skb reads and cgroup v1 teardown. This combined QEMU result does
+not include PR #23, Android services or hardware.
+
 ### Combined product through #20
 
 The exact [integration checkpoint](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/commit/6e538a0f20e6d8b78f9178cdaca239173ee02bf9)
