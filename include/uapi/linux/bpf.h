@@ -119,6 +119,7 @@ enum bpf_map_type {
 	BPF_MAP_TYPE_ARRAY,
 	/* Keep the upstream value; map types 3 through 5 are absent. */
 	BPF_MAP_TYPE_PERCPU_ARRAY = 6,
+	BPF_MAP_TYPE_LPM_TRIE = 11,
 };
 
 enum bpf_prog_type {
@@ -136,6 +137,14 @@ enum bpf_prog_type {
 #define BPF_NOEXIST	1 /* create new element if it didn't exist */
 #define BPF_EXIST	2 /* update existing element */
 
+/* Creation flag required by BPF_MAP_TYPE_LPM_TRIE. */
+#define BPF_F_NO_PREALLOC	(1U << 0)
+
+struct bpf_lpm_trie_key {
+	__u32 prefixlen;		/* Bit count in the network-order data below. */
+	__u8 data[0];
+};
+
 /* Access modes for BPF_OBJ_GET (zero requests read/write). */
 #define BPF_F_RDONLY		(1U << 3)
 #define BPF_F_WRONLY		(1U << 4)
@@ -146,6 +155,7 @@ union bpf_attr {
 		__u32	key_size;	/* size of key in bytes */
 		__u32	value_size;	/* size of value in bytes */
 		__u32	max_entries;	/* max number of entries in a map */
+		__u32	map_flags;	/* BPF_MAP_CREATE flags */
 	};
 
 	struct { /* anonymous struct used by BPF_MAP_*_ELEM commands */

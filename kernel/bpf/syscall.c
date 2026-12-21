@@ -68,6 +68,7 @@ static struct bpf_map *find_and_alloc_map(union bpf_attr *attr)
 				return map;
 			map->ops = tl->ops;
 			map->map_type = attr->map_type;
+			map->map_flags = attr->map_flags;
 			return map;
 		}
 	}
@@ -141,7 +142,7 @@ int bpf_map_new_fd(struct bpf_map *map, int flags)
 		   offsetof(union bpf_attr, CMD##_LAST_FIELD) - \
 		   sizeof(attr->CMD##_LAST_FIELD)) != NULL
 
-#define BPF_MAP_CREATE_LAST_FIELD max_entries
+#define BPF_MAP_CREATE_LAST_FIELD map_flags
 /* called via syscall */
 static int map_create(union bpf_attr *attr)
 {
@@ -151,6 +152,12 @@ static int map_create(union bpf_attr *attr)
 	err = CHECK_ATTR(BPF_MAP_CREATE);
 	if (err)
 		return -EINVAL;
+	if (attr->map_type == BPF_MAP_TYPE_LPM_TRIE) {
+		if (attr->map_flags != BPF_F_NO_PREALLOC)
+			return -EINVAL;
+	} else if (attr->map_flags) {
+		return -EINVAL;
+	}
 
 	/* Small device; bound individual allocations and size calculations.
 	 * This early ABI has no later per-user locked-memory accounting.
@@ -760,8 +767,7 @@ static int bpf_obj_get_info_by_fd(const union bpf_attr *attr,
 			.key_size = map->key_size,
 			.value_size = map->value_size,
 			.max_entries = map->max_entries,
-			/* No map creation flags in the supported ABI. */
-			.map_flags = 0,
+			.map_flags = map->map_flags,
 		};
 
 		err = bpf_copy_object_info(attr, uattr, &info, sizeof(info));

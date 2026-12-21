@@ -335,3 +335,52 @@ https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7
 https://github.com/torvalds/linux/commit/a10423b87a7eae75da79ce80a8d9475047a674ee
 https://github.com/torvalds/linux/commit/15a07b33814d14ca817887dbea8530728dc0fbe4
 https://github.com/torvalds/linux/commit/9c2d63b843a5c8a8d0559cc067b5398aa5ec3ffc
+
+Experimental longest-prefix-match trie maps
+-------------------------------------------
+
+Android 17 r2 Connectivity's netd.c declares local_net_access_map and
+local_net_uid_host_allowlist_map as LPM_TRIE maps: 28-byte keys, one-byte
+bool values, up to 1000 entries. Their map metadata starts at API 25Q2
+and kernel 4.14; the type requires BPF_F_NO_PREALLOC. The backport adds
+this reusable map primitive, not cgroup/TC programs, hooks, Android
+local-network enforcement, or Android boot.
+
+* BPF_MAP_TYPE_LPM_TRIE is type 11. The native/compat key starts with
+  a native-endian u32 prefix bit count and carries network-order payload.
+  Lookup selects the longest stored matching prefix; exact update and
+  deletion identify a prefix independent of unused host bits. Iteration
+  returns more specific keys first in postorder.
+* Only LPM_TRIE accepts a nonzero creation flag and requires exactly
+  BPF_F_NO_PREALLOC. Other types still require zero flags, and old callers
+  passing the original 16-byte map-create request are unchanged. Object
+  info reports the actual type, sizes, capacity and creation flags.
+* Dynamic nodes charge a conservative rounded kmalloc object unit, at
+  least the architecture slab minimum. The per-map 1 MiB budget includes
+  trie metadata, intermediate nodes and RCU-retired nodes until callbacks
+  release their charge. It is not a global memory quota and does not
+  include allocator internals or separately bounded syscall buffers.
+  Mutations can return ENOMEM while retired nodes still consume the cap.
+* Map values are 8-byte aligned inside a node even for odd key payload
+  lengths. Internal padding is initialized and is not exported with the
+  key or value. Existing CAP_SYS_ADMIN, file-mode and verifier checks
+  are unchanged. There are no new BPF hooks, map types or JIT changes.
+
+Compile tools/testing/selftests/bpf/talkman-lpm-trie.c as above. The
+test needs a private writable /tmp, loopback and permission to mount
+bpffs and use BPF. It exercises the requested map shape, exact update
+flags and replacement at capacity, longest-prefix selection, deletion
+and postorder, concurrent replacements and a socket program loading
+a 64-bit value from an uneven key layout. This is safe functional
+testing with synthetic keys, not a local-network policy test.
+
+The tagged Android loader's kernel-version gates are unchanged. The
+same is true of its netd cgroupv2 and TC dependencies.
+
+Sources:
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/progs/netd.c
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/progs/include/bpf_helpers.h
+https://github.com/gregkh/linux/blob/v5.15.180/kernel/bpf/lpm_trie.c
+https://github.com/torvalds/linux/commit/b95a5c4db09bc7c253636cb84dc9b12c577fd5a0
+https://github.com/torvalds/linux/commit/eae6a075e9537dd69891cf77ca5a88fa8a28b4a1
+https://github.com/torvalds/linux/commit/532d6b36b2bfac5514426a97a4df8d103d700d43

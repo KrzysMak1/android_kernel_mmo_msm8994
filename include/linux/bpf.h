@@ -33,6 +33,7 @@ struct bpf_map {
 	u32 key_size;
 	u32 value_size;
 	u32 max_entries;
+	u32 map_flags;
 	const struct bpf_map_ops *ops;
 	struct work_struct work;
 };
