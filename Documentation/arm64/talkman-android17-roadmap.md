@@ -4,6 +4,13 @@ Status: feasibility and acceptance criteria only. This document proposes no
 kernel, device configuration or bootloader changes. Do not treat any compiled
 artifact as a flashable release.
 
+## Decision (2026-12-21)
+
+The target stays on the actual Talkman Linux 3.10.108 kernel. The ACK 6.18
+work below is a completed comparative probe, not the implementation path.
+Keep each backport isolated, tested, and proposed as a draft PR. Android 17
+runtime compatibility remains an open and unsupported goal on this kernel.
+
 ## Baselines
 
 - Existing kernel: lineage-19.1, Linux 3.10.108, commit
@@ -12,7 +19,7 @@ artifact as a flashable release.
   [baccc18e](https://github.com/KrzysMak1/android_device_msft_talkman/tree/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec).
   The public v27 hardware results apply to one RM-1104, not all Talkman units.
 - Android baseline: [AOSP android-17.0.0_r2, manifest 8946a827](https://android.googlesource.com/platform/manifest/+/8946a827cad2f74782fc4aa96ce9196e56a40d15).
-- New kernel candidate: [ACK android17-6.18, 2f3e3820](https://android.googlesource.com/kernel/common/+/2f3e382098ef130bec6414b2defdd53252d32848).
+- Historical comparison kernel: [ACK android17-6.18, 2f3e3820](https://android.googlesource.com/kernel/common/+/2f3e382098ef130bec6414b2defdd53252d32848).
   This exact tree has the
   [Talkman/MSM8992 DTS](https://android.googlesource.com/kernel/common/+/2f3e382098ef130bec6414b2defdd53252d32848/arch/arm64/boot/dts/qcom/msm8992-msft-lumia-octagon-talkman.dts).
   Compare device-side choices with
@@ -30,8 +37,10 @@ supply bpffs pin/get, cgroup/TC programs, or Android's required loader ABI.
 In pinned AOSP r2, [NetBpfLoad.cpp](https://android.googlesource.com/platform/packages/modules/Connectivity/+/refs/tags/android-17.0.0_r2/bpf/loader/NetBpfLoad.cpp#757)
 rejects kernels below 4.9 before loading any programs and applies later
 platform-specific minima. Adding more 3.10 BPF interfaces does not remove that
-gate. Do not falsify kernel versions, skip VINTF checks or disable security
-policy to make tests pass. Use a newer kernel for the Android 17 path.
+gate. The stock loader cannot run on this 3.10 kernel; any supported
+compatibility claim is out of scope until the actual constraints are met.
+Do not falsify kernel versions, skip VINTF checks or disable security policy
+to make tests pass.
 
 The [ACK matrix](https://source.android.com/docs/core/architecture/kernel/android-common#compatibility-matrix)
 lists several supported kernel families besides 6.18, with specific release
@@ -58,36 +67,34 @@ VTS or CTS conformance.
    I2C/SPI unit address. This was an isolated DTB build, not a full kernel,
    dt-schema validation, boot, or peripheral test.
 
-## Next reviewable PRs and acceptance gates
+## Active 3.10 stages and acceptance gates
 
-1. **Reproduce the legacy product boot artifact.** Pin the compiler and
-   reproduce both 3.10 builds using the actual
-   [BoardConfig switches](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/BoardConfig.mk#L87-L110),
-   including the compatibility DTBs, Hill flash setting and image format.
-   Compare effective configs, boot image layout and size, and compiled DTBs.
-   PR #1's separate runtime gate is an actual RM-1104 boot, classic BPF
-   regression test, and the privileged/unprivileged socket/map smoke tests
-   under the existing policy. Do not flash automatically.
-2. **Bring up pinned ACK on an isolated branch.** Reproduce the arm64 Image
-   and Talkman DTB build with the prescribed toolchain. Verify the boot
-   chain's format and placement requirements, DT schema and storage
-   controller mapping before scheduling any device test. A controlled device
-   boot must reach logs, storage and interactive shell before choosing this
-   kernel as the production port base. If the boot or essential drivers
-   fail, maintain a concrete blocker list and compare the same-model 5.15
-   reference. No compatibility claim from a compiled DTB alone.
-3. **Integrate Android in separately testable changes.** Obtain a report
-   from actual images using checkvintf, list vendor/HAL ABI needs, and verify
-   partition budgets, storage, binder, APEX layout and SELinux enforcing.
-   Today's device tree declares FCM 3 and sets a permissive boot parameter;
-   a new release must reconcile the actual HALs and policy, not edit labels
-   or copy the permissive setting to get green checks. Keep proprietary
-   vendor inputs local. Test stock NetBpfLoad/networking, display/touch,
-   audio, modem, charging, suspend and camera before treating the port as
-   usable. Camera regression coverage must separately compare the 32-bit
-   legacy HAL, ION path and actual image output with the known Talkman
-   baseline. Do not assume a camera driver or ABI is portable from 3.10.
+1. **Verify the eBPF base.** PR #1 supplies opt-in privileged socket filters.
+   Reproduce the actual product boot image using the
+   [legacy BoardConfig](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/BoardConfig.mk#L87-L110),
+   then boot a controlled Talkman test image and run the classic and
+   privileged/unprivileged checks before claiming device support. The PR's
+   successful host builds are not a device result.
+2. **Backport one missing BPF capability at a time.** Start with optional
+   bpffs object pin/get on top of PR #1. Validate build on/off, mount and
+   inode permissions, access checks, object lifetime across fd close and
+   unlink, and classic BPF/seccomp regression. Keep the existing default
+   configuration and policy unchanged. Separate map/program semantics,
+   cgroup/traffic-control integration and networking tests into later work;
+   do not assume loading one object is equivalent to Android networking.
+3. **Map the rest of the real userspace dependencies.** Pin the userspace
+   consumers for binder/IPC, storage/encryption, cgroups and pressure
+   accounting, namespaces, security policy and ordinary syscalls. Inventory
+   what the shipping tree already implements and confirm behavior with
+   minimal tests. Land each coherent dependency as a separate patch series
+   and test opt-in, opt-out and relevant regressions. Integrate VINTF, APEX,
+   vendor ABI and partition checks only against actual assembled images.
+4. **Report the stock Android 17 blocker separately.** With the actual
+   kernel version, the pinned AOSP loader fails its unconditional version
+   gate regardless of feature parity. Keep that failure visible. Do not
+   bypass version, verifier or SELinux checks, and do not call the result an
+   Android 17 port based on a config diff or a successful kernel build.
 
-Maintain 3.10 as the existing baseline while evaluating ACK. Keep draft PRs
-separate and do not merge or publish flashable images based only on host
-compilation.
+No change to the default branch, phone, or flashable release is implied by
+this roadmap. Retest boot, storage, display, networking, suspend and the
+existing Talkman camera baseline before giving any compatibility claim.
