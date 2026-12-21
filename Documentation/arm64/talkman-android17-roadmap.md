@@ -313,6 +313,11 @@ overflow. No Android routing or remapped namespace result.
 [PR #23](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/23)
 adds exact-entry deletion for future page-cache work; old callers
 are unchanged and no working-set metric is emitted.
+[PR #24](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/24)
+adopts exact-entry deletion only in the existing shmem swap-removal
+path. Synthetic matching, mismatch and release-order tests passed;
+native targeted object and normal tmpfs QEMU checks passed without
+active swap. No real swap or workingset-refault claim.
 
 ### Combined #21/#22
 
