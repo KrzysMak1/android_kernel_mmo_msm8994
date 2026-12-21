@@ -324,6 +324,19 @@ schema, owned early-init/pidfd/classic-memfd operations, absolute
 skb reads and cgroup v1 teardown. This combined QEMU result does
 not include PR #23, Android services or hardware.
 
+### Combined product through #23
+
+The exact [integration checkpoint](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/commit/51c570c67d15471f36c60c2710133fdf8da0e11f)
+uses verified source tree `a0f0541a156b7bea65567b224ee0a0d3b69d01ec`.
+Full opt-in mmo kernel and 17 modules linked. The Hill/Cityman
+`Image.gz-dtb` was 9,011,038 bytes, SHA-256
+`e7946986ad910eed79681c80cbb8697c7a9fecfb13e76eb9fd9a3124eefc64fe`.
+Both appended DTB hashes and module paths matched the prior product;
+the only corresponding config delta was the default-off pgrefill
+option enabled in the experimental product. The phone did not run
+this image. The distinct #23 clean primitive passed its own QEMU
+functional test; the combined VM tests immediately above are #21/#22.
+
 ### Combined product through #20
 
 The exact [integration checkpoint](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/commit/6e538a0f20e6d8b78f9178cdaca239173ee02bf9)
