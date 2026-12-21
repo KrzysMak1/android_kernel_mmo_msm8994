@@ -84,6 +84,7 @@ struct cpuset {
 	cpumask_var_t cpus_allowed;	/* CPUs allowed to tasks in cpuset */
 	cpumask_var_t cpus_requested;   /* CPUS requested, but not used because of hotplug */
 	nodemask_t mems_allowed;	/* Memory Nodes allowed to tasks */
+	nodemask_t mems_requested;	/* configured in cpuset_v2_mode */
 
 	/*
 	 * This is old Memory Nodes tasks took on.
@@ -363,10 +364,12 @@ static void cpuset_update_task_spread_flag(struct cpuset *cs,
  * are only set if the other's are set.  Call holding cpuset_mutex.
  */
 
-static int is_cpuset_subset(const struct cpuset *p, const struct cpuset *q)
+static int is_cpuset_subset(const struct cpuset *p, const struct cpuset *q,
+			    bool v2_mode)
 {
 	return	cpumask_subset(p->cpus_requested, q->cpus_requested) &&
-		nodes_subset(p->mems_allowed, q->mems_allowed) &&
+		(v2_mode ? nodes_subset(p->mems_requested, q->mems_requested) :
+			   nodes_subset(p->mems_allowed, q->mems_allowed)) &&
 		is_cpu_exclusive(p) <= is_cpu_exclusive(q) &&
 		is_mem_exclusive(p) <= is_mem_exclusive(q);
 }
@@ -387,7 +390,13 @@ static struct cpuset *alloc_trial_cpuset(struct cpuset *cs)
 		kfree(trial);
 		return NULL;
 	}
+	if (!alloc_cpumask_var(&trial->cpus_requested, GFP_KERNEL)) {
+		free_cpumask_var(trial->cpus_allowed);
+		kfree(trial);
+		return NULL;
+	}
 	cpumask_copy(trial->cpus_allowed, cs->cpus_allowed);
+	cpumask_copy(trial->cpus_requested, cs->cpus_requested);
 
 	return trial;
 }
@@ -398,6 +407,7 @@ static struct cpuset *alloc_trial_cpuset(struct cpuset *cs)
  */
 static void free_trial_cpuset(struct cpuset *trial)
 {
+	free_cpumask_var(trial->cpus_requested);
 	free_cpumask_var(trial->cpus_allowed);
 	kfree(trial);
 }
@@ -426,6 +436,7 @@ static int validate_change(struct cpuset *cur, struct cpuset *trial)
 {
 	struct cgroup_subsys_state *css;
 	struct cpuset *c, *par;
+	bool v2_mode = cgroup_cpuset_v2_mode(cur->css.cgroup);
 	int ret;
 
 	rcu_read_lock();
@@ -433,7 +444,7 @@ static int validate_change(struct cpuset *cur, struct cpuset *trial)
 	/* Each of our child cpusets must be a subset of us */
 	ret = -EBUSY;
 	cpuset_for_each_child(c, css, cur)
-		if (!is_cpuset_subset(c, trial))
+		if (!is_cpuset_subset(c, trial, v2_mode))
 			goto out;
 
 	/* Remaining checks don't apply to root cpuset */
@@ -443,9 +454,11 @@ static int validate_change(struct cpuset *cur, struct cpuset *trial)
 
 	par = parent_cs(cur);
 
-	/* We must be a subset of our parent cpuset */
+	/* Only legacy mode requires requested masks to be parent subsets. */
 	ret = -EACCES;
-	if (!is_cpuset_subset(trial, par))
+	if ((!v2_mode && !is_cpuset_subset(trial, par, false)) ||
+	    is_cpu_exclusive(trial) > is_cpu_exclusive(par) ||
+	    is_mem_exclusive(trial) > is_mem_exclusive(par))
 		goto out;
 
 	/*
@@ -460,7 +473,10 @@ static int validate_change(struct cpuset *cur, struct cpuset *trial)
 			goto out;
 		if ((is_mem_exclusive(trial) || is_mem_exclusive(c)) &&
 		    c != cur &&
-		    nodes_intersects(trial->mems_allowed, c->mems_allowed))
+		    (v2_mode ? nodes_intersects(trial->mems_requested,
+						c->mems_requested) :
+			       nodes_intersects(trial->mems_allowed,
+						c->mems_allowed)))
 			goto out;
 	}
 
@@ -469,10 +485,18 @@ static int validate_change(struct cpuset *cur, struct cpuset *trial)
 	 * have empty cpus_allowed or mems_allowed.
 	 */
 	ret = -ENOSPC;
-	if ((cgroup_is_populated(cur->css.cgroup) || cur->attach_in_progress) &&
-	    (cpumask_empty(trial->cpus_allowed) &&
-	     nodes_empty(trial->mems_allowed)))
-		goto out;
+	if (cgroup_is_populated(cur->css.cgroup) || cur->attach_in_progress) {
+		if (v2_mode) {
+			if ((!cpumask_empty(cur->cpus_requested) &&
+			     cpumask_empty(trial->cpus_requested)) ||
+			    (!nodes_empty(cur->mems_requested) &&
+			     nodes_empty(trial->mems_requested)))
+				goto out;
+		} else if (cpumask_empty(trial->cpus_allowed) &&
+			   nodes_empty(trial->mems_allowed)) {
+			goto out;
+		}
+	}
 
 	ret = 0;
 out:
@@ -885,6 +909,8 @@ static void update_tasks_cpumask_hier(struct cpuset *root_cs, bool update_root)
 	rcu_read_unlock();
 }
 
+static void update_v2_subtree(struct cpuset *cs);
+
 /**
  * update_cpumask - update the cpus_allowed mask of a cpuset and all tasks in it
  * @cs: the cpuset to consider
@@ -895,6 +921,7 @@ static int update_cpumask(struct cpuset *cs, struct cpuset *trialcs,
 {
 	int retval;
 	int is_load_balanced;
+	bool v2_mode = cgroup_cpuset_v2_mode(cs->css.cgroup);
 
 	/* top_cpuset.cpus_allowed tracks cpu_online_mask; it's read-only */
 	if (cs == &top_cpuset)
@@ -907,7 +934,10 @@ static int update_cpumask(struct cpuset *cs, struct cpuset *trialcs,
 	 * with tasks have cpus.
 	 */
 	if (!*buf) {
-		cpumask_clear(trialcs->cpus_allowed);
+		if (v2_mode)
+			cpumask_clear(trialcs->cpus_requested);
+		else
+			cpumask_clear(trialcs->cpus_allowed);
 	} else {
 		retval = cpulist_parse(buf, trialcs->cpus_requested);
 		if (retval < 0)
@@ -930,13 +960,17 @@ static int update_cpumask(struct cpuset *cs, struct cpuset *trialcs,
 	is_load_balanced = is_sched_load_balance(trialcs);
 
 	mutex_lock(&callback_mutex);
-	cpumask_copy(cs->cpus_allowed, trialcs->cpus_allowed);
+	if (!v2_mode)
+		cpumask_copy(cs->cpus_allowed, trialcs->cpus_allowed);
 	cpumask_copy(cs->cpus_requested, trialcs->cpus_requested);
 	mutex_unlock(&callback_mutex);
 
-	update_tasks_cpumask_hier(cs, true);
+	if (v2_mode)
+		update_v2_subtree(cs);
+	else
+		update_tasks_cpumask_hier(cs, true);
 
-	if (is_load_balanced)
+	if (is_load_balanced || v2_mode)
 		rebuild_sched_domains_locked();
 	return 0;
 }
@@ -1124,6 +1158,62 @@ static void update_tasks_nodemask_hier(struct cpuset *root_cs, bool update_root)
 }
 
 /*
+ * Compute requested/effective separation for an opted-in non-root
+ * cpuset. Empty or unavailable requests inherit the parent's effective
+ * resources. cpuset_mutex protects the masks and the static scratch space.
+ */
+static void update_v2_effective(struct cpuset *cs)
+{
+	static cpumask_t cpus;
+	static nodemask_t mems;
+	struct cpuset *parent = parent_cs(cs);
+	bool cpu_changed, mem_changed;
+
+	cpumask_and(&cpus, cs->cpus_requested, parent->cpus_allowed);
+	if (cpumask_empty(&cpus))
+		cpumask_copy(&cpus, parent->cpus_allowed);
+	nodes_and(mems, cs->mems_requested, parent->mems_allowed);
+	if (nodes_empty(mems))
+		mems = parent->mems_allowed;
+
+	cpu_changed = !cpumask_equal(&cpus, cs->cpus_allowed);
+	mem_changed = !nodes_equal(mems, cs->mems_allowed);
+	if (!cpu_changed && !mem_changed)
+		return;
+
+	mutex_lock(&callback_mutex);
+	cpumask_copy(cs->cpus_allowed, &cpus);
+	cs->mems_allowed = mems;
+	mutex_unlock(&callback_mutex);
+
+	if (cpu_changed)
+		update_tasks_cpumask(cs);
+	if (mem_changed)
+		update_tasks_nodemask(cs);
+}
+
+/* Caller holds cpuset_mutex; take a css ref before the task scan may sleep. */
+static void update_v2_subtree(struct cpuset *cs)
+{
+	struct cpuset *cp;
+	struct cgroup_subsys_state *pos_css;
+
+	/* Pre-order, @cs included: a parent is always updated first. */
+	rcu_read_lock();
+	cpuset_for_each_descendant_pre(cp, pos_css, cs) {
+		if (!css_tryget_online(&cp->css))
+			continue;
+		rcu_read_unlock();
+
+		update_v2_effective(cp);
+
+		rcu_read_lock();
+		css_put(&cp->css);
+	}
+	rcu_read_unlock();
+}
+
+/*
  * Handle user request to change the 'mems' memory placement
  * of a cpuset.  Needs to validate the request, update the
  * cpusets mems_allowed, and for each task in the cpuset,
@@ -1139,6 +1229,13 @@ static void update_tasks_nodemask_hier(struct cpuset *root_cs, bool update_root)
 static int update_nodemask(struct cpuset *cs, struct cpuset *trialcs,
 			   const char *buf)
 {
+	bool v2_mode = cgroup_cpuset_v2_mode(cs->css.cgroup);
+	nodemask_t *requested = v2_mode ? &trialcs->mems_requested :
+					  &trialcs->mems_allowed;
+	nodemask_t *current_req = v2_mode ? &cs->mems_requested :
+					    &cs->mems_allowed;
+	const nodemask_t *valid = v2_mode ? &node_possible_map :
+					    &node_states[N_MEMORY];
 	int retval;
 
 	/*
@@ -1157,20 +1254,19 @@ static int update_nodemask(struct cpuset *cs, struct cpuset *trialcs,
 	 * with tasks have memory.
 	 */
 	if (!*buf) {
-		nodes_clear(trialcs->mems_allowed);
+		nodes_clear(*requested);
 	} else {
-		retval = nodelist_parse(buf, trialcs->mems_allowed);
+		retval = nodelist_parse(buf, *requested);
 		if (retval < 0)
 			goto done;
 
-		if (!nodes_subset(trialcs->mems_allowed,
-				node_states[N_MEMORY])) {
+		if (!nodes_subset(*requested, *valid)) {
 			retval =  -EINVAL;
 			goto done;
 		}
 	}
 
-	if (nodes_equal(cs->mems_allowed, trialcs->mems_allowed)) {
+	if (nodes_equal(*current_req, *requested)) {
 		retval = 0;		/* Too easy - nothing to do */
 		goto done;
 	}
@@ -1179,10 +1275,13 @@ static int update_nodemask(struct cpuset *cs, struct cpuset *trialcs,
 		goto done;
 
 	mutex_lock(&callback_mutex);
-	cs->mems_allowed = trialcs->mems_allowed;
+	*current_req = *requested;
 	mutex_unlock(&callback_mutex);
 
-	update_tasks_nodemask_hier(cs, true);
+	if (v2_mode)
+		update_v2_subtree(cs);
+	else
+		update_tasks_nodemask_hier(cs, true);
 done:
 	return retval;
 }
@@ -1527,6 +1626,8 @@ typedef enum {
 	FILE_MEMORY_MIGRATE,
 	FILE_CPULIST,
 	FILE_MEMLIST,
+	FILE_EFFECTIVE_CPULIST,
+	FILE_EFFECTIVE_MEMLIST,
 	FILE_CPU_EXCLUSIVE,
 	FILE_MEM_EXCLUSIVE,
 	FILE_MEM_HARDWALL,
@@ -1686,6 +1787,8 @@ static int cpuset_common_seq_show(struct seq_file *sf, void *v)
 {
 	struct cpuset *cs = css_cs(seq_css(sf));
 	cpuset_filetype_t type = seq_cft(sf)->private;
+	bool v2_root = cs == &top_cpuset &&
+		       cgroup_cpuset_v2_mode(cs->css.cgroup);
 	ssize_t count;
 	char *buf, *s;
 	int ret = 0;
@@ -1697,9 +1800,21 @@ static int cpuset_common_seq_show(struct seq_file *sf, void *v)
 
 	switch (type) {
 	case FILE_CPULIST:
-		s += cpulist_scnprintf(s, count, cs->cpus_requested);
+		s += cpulist_scnprintf(s, count, v2_root ? cpu_possible_mask :
+				       cs->cpus_requested);
+		break;
+	case FILE_EFFECTIVE_CPULIST:
+		s += cpulist_scnprintf(s, count, cs->cpus_allowed);
 		break;
 	case FILE_MEMLIST:
+		if (v2_root)
+			s += nodelist_scnprintf(s, count, node_possible_map);
+		else if (cgroup_cpuset_v2_mode(cs->css.cgroup))
+			s += nodelist_scnprintf(s, count, cs->mems_requested);
+		else
+			s += nodelist_scnprintf(s, count, cs->mems_allowed);
+		break;
+	case FILE_EFFECTIVE_MEMLIST:
 		s += nodelist_scnprintf(s, count, cs->mems_allowed);
 		break;
 	default:
@@ -1784,6 +1899,20 @@ static struct cftype files[] = {
 		.write = cpuset_write_resmask,
 		.max_write_len = (100U + 6 * MAX_NUMNODES),
 		.private = FILE_MEMLIST,
+	},
+
+	{
+		.name = "effective_cpus",
+		.flags = CFTYPE_CPUSET_V2_ONLY,
+		.seq_show = cpuset_common_seq_show,
+		.private = FILE_EFFECTIVE_CPULIST,
+	},
+
+	{
+		.name = "effective_mems",
+		.flags = CFTYPE_CPUSET_V2_ONLY,
+		.seq_show = cpuset_common_seq_show,
+		.private = FILE_EFFECTIVE_MEMLIST,
 	},
 
 	{
@@ -1915,6 +2044,13 @@ static int cpuset_css_online(struct cgroup_subsys_state *css)
 
 	number_of_cpusets++;
 
+	if (cgroup_cpuset_v2_mode(css->cgroup)) {
+		mutex_lock(&callback_mutex);
+		cpumask_copy(cs->cpus_allowed, parent->cpus_allowed);
+		cs->mems_allowed = parent->mems_allowed;
+		mutex_unlock(&callback_mutex);
+	}
+
 	if (!test_bit(CGRP_CPUSET_CLONE_CHILDREN, &css->cgroup->flags))
 		goto out_unlock;
 
@@ -1944,6 +2080,13 @@ static int cpuset_css_online(struct cgroup_subsys_state *css)
 	cs->mems_allowed = parent->mems_allowed;
 	cpumask_copy(cs->cpus_allowed, parent->cpus_allowed);
 	cpumask_copy(cs->cpus_requested, parent->cpus_requested);
+	if (cgroup_cpuset_v2_mode(css->cgroup)) {
+		cs->mems_requested = parent->mems_requested;
+		if (parent == &top_cpuset) {
+			cs->mems_requested = node_possible_map;
+			cpumask_copy(cs->cpus_requested, cpu_possible_mask);
+		}
+	}
 	mutex_unlock(&callback_mutex);
 out_unlock:
 	mutex_unlock(&cpuset_mutex);
@@ -2010,6 +2153,7 @@ int __init cpuset_init(void)
 	cpumask_setall(top_cpuset.cpus_allowed);
 	cpumask_setall(top_cpuset.cpus_requested);
 	nodes_setall(top_cpuset.mems_allowed);
+	nodes_setall(top_cpuset.mems_requested);
 
 	fmeter_init(&top_cpuset.fmeter);
 	set_bit(CS_SCHED_LOAD_BALANCE, &top_cpuset.flags);
@@ -2080,6 +2224,13 @@ retry:
 	if (cs->attach_in_progress) {
 		mutex_unlock(&cpuset_mutex);
 		goto retry;
+	}
+
+	if (cgroup_cpuset_v2_mode(cs->css.cgroup)) {
+		if (is_cpuset_online(cs))
+			update_v2_effective(cs);
+		mutex_unlock(&cpuset_mutex);
+		return;
 	}
 
 	cpumask_and(&new_allowed, cs->cpus_requested, top_cpuset.cpus_allowed);

@@ -1579,6 +1579,8 @@ static int cgroup_show_options(struct seq_file *seq,
 		seq_puts(seq, ",noprefix");
 	if (root->flags & CGRP_ROOT_XATTR)
 		seq_puts(seq, ",xattr");
+	if (root->flags & CGRP_ROOT_CPUSET_V2_MODE)
+		seq_puts(seq, ",cpuset_v2_mode");
 
 	spin_lock(&release_agent_path_lock);
 	if (strlen(root->release_agent_path))
@@ -1640,6 +1642,10 @@ static int parse_cgroupfs_options(char *data, struct cgroup_sb_opts *opts)
 		}
 		if (!strcmp(token, "clone_children")) {
 			opts->cpuset_clone_children = true;
+			continue;
+		}
+		if (!strcmp(token, "cpuset_v2_mode")) {
+			opts->flags |= CGRP_ROOT_CPUSET_V2_MODE;
 			continue;
 		}
 		if (!strcmp(token, "xattr")) {
@@ -1725,6 +1731,11 @@ static int parse_cgroupfs_options(char *data, struct cgroup_sb_opts *opts)
 	 * the cpuset subsystem.
 	 */
 	if ((opts->flags & CGRP_ROOT_NOPREFIX) && (opts->subsys_mask & mask))
+		return -EINVAL;
+
+	/* The Android mixed hierarchy puts cpuset on its own v1 mount. */
+	if ((opts->flags & CGRP_ROOT_CPUSET_V2_MODE) &&
+	    (!opts->subsys_mask || opts->subsys_mask != (u16)~mask))
 		return -EINVAL;
 
 	/* Can't specify "none" and some subsystems */
@@ -2089,6 +2100,10 @@ static struct dentry *cgroup_mount(struct file_system_type *fs_type,
 			goto out_unlock;
 		}
 
+		if ((root->flags ^ opts.flags) & CGRP_ROOT_CPUSET_V2_MODE) {
+			ret = -EINVAL;
+			goto out_unlock;
+		}
 		if (root->flags ^ opts.flags)
 			pr_warn("new mount options do not match the existing superblock, will be ignored\n");
 
@@ -3784,6 +3799,9 @@ restart:
 		if ((cft->flags & CFTYPE_NOT_ON_ROOT) && !cgroup_parent(cgrp))
 			continue;
 		if ((cft->flags & CFTYPE_ONLY_ON_ROOT) && cgroup_parent(cgrp))
+			continue;
+		if ((cft->flags & CFTYPE_CPUSET_V2_ONLY) &&
+		    !cgroup_cpuset_v2_mode(cgrp))
 			continue;
 
 		if (is_add) {

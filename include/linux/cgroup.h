@@ -510,6 +510,13 @@ static inline bool cgroup_on_dfl(const struct cgroup *cgrp)
 {
 	return cgrp->root == &cgrp_dfl_root;
 }
+
+/* Hierarchy flags are immutable during its lifetime. */
+static inline bool cgroup_cpuset_v2_mode(const struct cgroup *cgrp)
+{
+	return cgrp->root->flags & CGRP_ROOT_CPUSET_V2_MODE;
+}
+
 /*
  * cgroup_is_descendant - test ancestry
  * @cgrp: the cgroup to be tested
