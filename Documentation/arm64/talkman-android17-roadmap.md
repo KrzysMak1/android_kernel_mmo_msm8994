@@ -244,6 +244,23 @@ existing CSS lifecycle phases. Both the exact parent and the proposed
 change passed twelve identical cpuset/freezer lifecycle rounds in
 QEMU. The patch does not change how CSS counts refs or add cgroup2.
 
+### Combined #16/#17
+
+[PR #17](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/17)
+adds genuine CLOCK_BOOTTIME to the existing socket interpreter. With
+no JIT or netd attachment implied, native and AArch32 socket tests
+compared it against actual userspace CLOCK_BOOTTIME.
+
+A local combined #16/#17 QEMU tree
+`2999cfad497fbc9ad6d66c23bf9c19ecf8ff416e` with kernel image SHA-256
+`6076380266a99c700a057e4ed6449e8d6b3c6b7e3f9e3457f143955efb82db52`
+passed six isolated guests: CLOCK_BOOTTIME, cgroup v1 teardown,
+LRU_HASH, cpuset, kernfs, and basic mixed-ABI Binder. The stronger
+separate Binder compatibility gate remains unresolved; basic IPC
+does not establish Android's full Binder/cgroup service behavior.
+The later #16/#17 tree was not included in the full product build
+reported above.
+
 ### Camera userspace boundary
 
 The current [Talkman patch set](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/patches/README.md#L25-L37)
