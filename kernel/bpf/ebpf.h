@@ -20,6 +20,24 @@
 struct sk_buff;
 struct sock;
 struct seccomp_data;
+enum bpf_type {
+	BPF_TYPE_UNSPEC,
+	BPF_TYPE_PROG,
+	BPF_TYPE_MAP,
+};
+
+struct bpf_map;
+struct bpf_prog;
+struct bpf_map *bpf_map_inc(struct bpf_map *map);
+struct bpf_prog *bpf_prog_inc(struct bpf_prog *prog);
+int bpf_map_new_fd(struct bpf_map *map);
+int bpf_prog_new_fd(struct bpf_prog *prog);
+#ifdef CONFIG_BPF_FS
+void *bpf_fd_probe_obj(u32 ufd, enum bpf_type *type);
+int bpf_obj_pin_user(u32 ufd, const char __user *pathname);
+int bpf_obj_get_user(const char __user *pathname);
+#endif
+
 struct bpf_prog_aux;
 /* ArgX, context and stack frame pointer register positions. Note,
  * Arg1, Arg2, Arg3, etc are used as argument mappings of function

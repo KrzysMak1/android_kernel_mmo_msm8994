@@ -72,6 +72,7 @@
 #define SYSFS_MAGIC		0x62656572
 #define USBDEVICE_SUPER_MAGIC	0x9fa2
 #define MTD_INODE_FS_MAGIC      0x11307854
+#define BPF_FS_MAGIC             0xcafe4a11
 #define ANON_INODE_FS_MAGIC	0x09041934
 
 

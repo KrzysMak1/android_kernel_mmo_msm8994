@@ -77,6 +77,26 @@ static const struct file_operations bpf_map_fops = {
 	.release = bpf_map_release,
 };
 
+/* Every increment starts from an already live fd/inode reference. */
+#define BPF_MAX_REFCNT 32768
+
+struct bpf_map *bpf_map_inc(struct bpf_map *map)
+{
+	return atomic_add_unless(&map->refcnt, 1, BPF_MAX_REFCNT) ?
+	       map : ERR_PTR(-EBUSY);
+}
+
+struct bpf_prog *bpf_prog_inc(struct bpf_prog *prog)
+{
+	return atomic_add_unless(&prog->aux->refcnt, 1, BPF_MAX_REFCNT) ?
+	       prog : ERR_PTR(-EBUSY);
+}
+
+int bpf_map_new_fd(struct bpf_map *map)
+{
+	return anon_inode_getfd("bpf-map", &bpf_map_fops, map, O_RDWR | O_CLOEXEC);
+}
+
 /* helper macro to check that unused fields 'union bpf_attr' are zero */
 #define CHECK_ATTR(CMD) \
 	memchr_inv((void *) &attr->CMD##_LAST_FIELD + \
@@ -111,7 +131,7 @@ static int map_create(union bpf_attr *attr)
 
 	atomic_set(&map->refcnt, 1);
 
-	err = anon_inode_getfd("bpf-map", &bpf_map_fops, map, O_RDWR | O_CLOEXEC);
+	err = bpf_map_new_fd(map);
 
 	if (err < 0)
 		/* failed to allocate fd */
@@ -447,6 +467,32 @@ static const struct file_operations bpf_prog_fops = {
         .release = bpf_prog_release,
 };
 
+int bpf_prog_new_fd(struct bpf_prog *prog)
+{
+	return anon_inode_getfd("bpf-prog", &bpf_prog_fops, prog, O_RDWR | O_CLOEXEC);
+}
+
+#ifdef CONFIG_BPF_FS
+/* Inspect a single open file, even if another thread replaces ufd. */
+void *bpf_fd_probe_obj(u32 ufd, enum bpf_type *type)
+{
+	struct fd f = fdget(ufd);
+	void *obj = ERR_PTR(-EINVAL);
+
+	if (!f.file)
+		return ERR_PTR(-EBADF);
+	if (f.file->f_op == &bpf_map_fops) {
+		*type = BPF_TYPE_MAP;
+		obj = bpf_map_inc(f.file->private_data);
+	} else if (f.file->f_op == &bpf_prog_fops) {
+		*type = BPF_TYPE_PROG;
+		obj = bpf_prog_inc(f.file->private_data);
+	}
+	fdput(f);
+	return obj;
+}
+#endif
+
 static struct bpf_prog *get_prog(struct fd f)
 {
 	struct bpf_prog *prog;
@@ -481,7 +527,7 @@ struct bpf_prog *bpf_prog_get_type(u32 ufd, enum bpf_prog_type type)
 		fdput(f);
 		return ERR_PTR(-EINVAL);
 	}
-	atomic_inc(&prog->aux->refcnt);
+	prog = bpf_prog_inc(prog);
 	fdput(f);
 	return prog;
 }
@@ -552,7 +598,7 @@ static int bpf_prog_load(union bpf_attr *attr)
 	if (err)
 		goto free_used_maps;
 
-	err = anon_inode_getfd("bpf-prog", &bpf_prog_fops, prog, O_RDWR | O_CLOEXEC);
+	err = bpf_prog_new_fd(prog);
 	if (err < 0)
 		/* failed to allocate fd */
 		goto free_used_maps;
@@ -565,6 +611,14 @@ free_prog:
 	bpf_prog_free(prog);
 	return err;
 }
+
+#ifdef CONFIG_BPF_FS
+#define BPF_OBJ_LAST_FIELD bpf_fd
+static bool bpf_bad_obj_attr(const union bpf_attr *attr)
+{
+	return CHECK_ATTR(BPF_OBJ);
+}
+#endif
 
 SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, size)
 {
@@ -624,6 +678,18 @@ SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, siz
 	case BPF_MAP_GET_NEXT_KEY:
 		err = map_get_next_key(&attr);
 		break;
+#ifdef CONFIG_BPF_FS
+	case BPF_OBJ_PIN:
+		if (bpf_bad_obj_attr(&attr))
+			return -EINVAL;
+		err = bpf_obj_pin_user(attr.bpf_fd, u64_to_ptr(attr.pathname));
+		break;
+	case BPF_OBJ_GET:
+		if (bpf_bad_obj_attr(&attr) || attr.bpf_fd != 0)
+			return -EINVAL;
+		err = bpf_obj_get_user(u64_to_ptr(attr.pathname));
+		break;
+#endif
 	case BPF_PROG_LOAD:
 		err = bpf_prog_load(&attr);
 		break;

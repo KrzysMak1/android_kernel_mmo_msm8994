@@ -68,7 +68,7 @@ enum bpf_cmd {
 	/* create a map with given type and attributes
 	 * fd = bpf(BPF_MAP_CREATE, union bpf_attr *, u32 size)
 	 * returns fd or negative error
-	 * map is deleted when fd is closed
+	 * map is deleted when its last reference is released
 	 */
 	BPF_MAP_CREATE,
 
@@ -107,6 +107,8 @@ enum bpf_cmd {
 	 * returns fd or negative error
 	 */
 	BPF_PROG_LOAD,
+	BPF_OBJ_PIN,
+	BPF_OBJ_GET,
 };
 
 enum bpf_map_type {
@@ -157,6 +159,10 @@ union bpf_attr {
 		__u32		log_size;	/* size of user buffer */
 		__aligned_u64	log_buf;	/* user supplied buffer */
 		__u32		kern_version;	/* checked when prog_type=kprobe */
+	};
+	struct { /* BPF_OBJ_PIN, BPF_OBJ_GET */
+		__aligned_u64	pathname;
+		__u32		bpf_fd;
 	};
 } __attribute__((aligned(8)));
 

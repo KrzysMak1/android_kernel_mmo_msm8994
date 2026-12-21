@@ -26,7 +26,9 @@ Supported surface
   set_memory_ro implementation requires module-range virtual addresses unless
   FORCE_PAGES is used, so only virtual address space (not executable module
   memory) is taken from that range.
-* No bpffs, pin/get, cgroup attachment, tc, tracing, BTF, per-CPU maps or
+* Optional BPF_FS adds an in-memory bpf filesystem and privileged OBJ_PIN
+  and OBJ_GET for the existing map/program types (see below).
+* No cgroup attachment, tc, tracing, BTF, per-CPU maps or
   modern object discovery. Numeric UAPI enum entries do not imply support.
   This does not make Android 12/LineageOS 19.1 bpfloader, netd traffic
   accounting, or newer Android releases compatible.
@@ -45,14 +47,16 @@ For a separate opt-in comparison build:
 
   mkdir -p out-bpf
   make O="$PWD/out-bpf" mmo_defconfig
-  scripts/config --file out-bpf/.config --enable BPF_SYSCALL
+  scripts/config --file out-bpf/.config --enable BPF_SYSCALL --enable BPF_FS
   make O="$PWD/out-bpf" olddefconfig
-  grep '^CONFIG_BPF_SYSCALL=y$' out-bpf/.config
+  grep -E '^CONFIG_BPF_(SYSCALL|FS)=y$' out-bpf/.config
   make O="$PWD/out-bpf" HOSTCFLAGS=-fcommon -j8 Image.gz-dtb
   make O="$PWD/out-bpf" INSTALL_HDR_PATH="$PWD/out-bpf/uapi" headers_install
 
 The option requires NET, DEBUG_SET_MODULE_RONX and no BPF_JIT. With it off,
 there is no kernel/bpf code linked and the syscall resolves to ENOSYS.
+With BPF_SYSCALL=y but BPF_FS=n, the bpf filesystem is not registered;
+its PIN and GET commands return EINVAL for a privileged caller.
 
 Runtime checks (not a flash procedure)
 -------------------------------------
@@ -71,6 +75,7 @@ sockets and temporary fds. Run modes from a suitable existing context:
   ./talkman-smoke off       # classic + bpf syscall ENOSYS, config off
   ./talkman-smoke denied    # config on, without CAP_SYS_ADMIN: expect EPERM
   ./talkman-smoke on        # config on, trusted CAP_SYS_ADMIN test context
+  ./talkman-smoke bpffs /sys/fs/bpf  # BOTH options, already-mounted test fs
 
 "on" checks both map types and key iteration, verifier rejection, reference
 lifetimes across close, a map-controlled drop/allow decision, direct length
@@ -80,6 +85,33 @@ errno: SELinux, userspace seccomp or network restrictions can also affect
 these results. Do not disable those protections to force a test to pass.
 An actual Talkman boot, Android service compatibility, 32-bit runtime and
 performance all require separate validation.
+
+Object pinning (optional second stage)
+-------------------------------------
+When BPF_FS is on, /sys/fs/bpf is a mount point, not an automatic mount.
+Use a dedicated test mount established under normal device policy. Pins
+survive the creating process, not reboot or final unmount. Mounting in an
+unprivileged user namespace is not supported. The root is a sticky 01777
+directory; create a private 0700 subdirectory for sensitive handles. This
+stage rejects filesystem-specific mount options, including mode=, rather
+than silently ignoring them. Dotted names are reserved.
+
+All bpf() commands still require CAP_SYS_ADMIN. PIN creates a new 0600 name
+(subject to umask; no overwrite) and takes one object reference. GET requests
+an O_RDWR | O_CLOEXEC fd: the mount must be writable and the inode must be
+both readable and writable under normal VFS/LSM permission checks. Removing
+a pin does not invalidate already-open fds. chmod/chown use normal VFS
+paths, subject to ownership and policy; no policy exemptions are installed.
+This is the historical pin/get ABI, without file_flags, read-only reopening,
+link/rename/RENAME_NOREPLACE or later Android BPF-specific LSM hooks.
+
+The bpffs smoke mode uses a new private subdirectory on the supplied mount.
+It pins a map and a trivial socket filter, closes the original fds, checks
+duplicate rejection, permissions and CLOEXEC, removes the pins, and verifies
+the reopened fds remain usable. DAC tests drop effective DAC override bits
+only in a forked child; an incompatible test context fails rather than
+altering policy. This is not a test of Android service/domain access,
+arbitrary permission transitions, hardware, a complete loader or a boot.
 
 Sources and scope of adaptation
 --------------------------------
@@ -97,3 +129,22 @@ https://github.com/damnms/android_kernel_nvidia_shield/commit/7378c30be82a9cc876
 https://github.com/damnms/android_kernel_nvidia_shield/commit/e8b29700ca897fab190e858d169a6574f18d9d00
 This port deliberately does not import that downstream's broader conversion
 of existing classic/TC/other consumers or its device-specific changes.
+
+
+BPF_FS source: Linux stable v4.4.302, peeled commit
+a09b2d8f61ea0e9ae735c400399b97966a9418d6, kernel/bpf/inode.c and syscall.c:
+https://github.com/gregkh/linux/tree/a09b2d8f61ea0e9ae735c400399b97966a9418d6/kernel/bpf
+The original persistent maps/programs change is
+https://github.com/torvalds/linux/commit/b2197755b2633e164a439682fb05a9b5ea48f706
+SHIELD 3.10 comparison for mountpoint lifetime, object open and page discard:
+https://github.com/damnms/android_kernel_nvidia_shield/blob/7b9ec1b179777fcc3839db92d5f4baf86c6f2eca/kernel/bpf/inode.c
+
+Adaptations: this tree has no program-array maps or their separate usercnt;
+the existing ARRAY/HASH and socket program types need one object reference.
+Use a common bounded reference increment for pin, get, verifier and socket
+attachment. Resolve each candidate fd once. The vendor VFS takes a mount
+argument on creation/permission checks and can reject a creation in its
+post-create hook even after inode instantiation. Consequently a new pin
+publishes the held object only after the whole VFS operation succeeds. An
+unpublished inode is never returned as a handle. Keep existing pathname LSM
+hooks, dentry labeling, the capability check and old classic/seccomp path.

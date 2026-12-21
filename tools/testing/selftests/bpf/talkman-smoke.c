@@ -2,6 +2,13 @@
 /* Exercise the experimental ABI using only private UDP loopback sockets. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <linux/capability.h>
+#include <linux/magic.h>
+#include <sys/stat.h>
+#include <sys/vfs.h>
+#include <sys/wait.h>
 #include <linux/bpf.h>
 #include <linux/filter.h>
 #include <netinet/in.h>
@@ -175,14 +182,120 @@ static void positive(struct pair *p)
 	CHECK(setsockopt(p->rx, SOL_SOCKET, SO_DETACH_FILTER, &valopt, sizeof(valopt)) == 0);
 }
 
+static int obj(enum bpf_cmd cmd, const char *path, int fd)
+{
+	union bpf_attr a = {};
+
+	a.pathname = PTR(path);
+	a.bpf_fd = fd;
+	return bpf_cmd(cmd, &a);
+}
+
+/* Only clean up pins in the private directory made by this process. */
+static char testdir[PATH_MAX], mpath[PATH_MAX], ppath[PATH_MAX];
+
+static void cleanup_pins(void)
+{
+	if (ppath[0])
+		unlink(ppath);
+	if (mpath[0])
+		unlink(mpath);
+	if (testdir[0])
+		rmdir(testdir);
+}
+
+static void denied_by_mode(const char *path)
+{
+	struct __user_cap_header_struct h = { .version = _LINUX_CAPABILITY_VERSION_3 };
+	struct __user_cap_data_struct caps[2] = {};
+	int status;
+	pid_t child;
+
+	/* Preserve the parent's credentials. The child only drops effective
+	 * DAC override capabilities it may have inherited; never acquire any.
+	 */
+	child = fork();
+	CHECK(child >= 0);
+	if (!child) {
+		if (syscall(SYS_capget, &h, caps) ||
+		    !(caps[0].effective & (1U << CAP_SYS_ADMIN)))
+			_exit(1);
+		caps[0].effective &= ~((1U << CAP_DAC_OVERRIDE) |
+				     (1U << CAP_DAC_READ_SEARCH));
+		if (syscall(SYS_capset, &h, caps))
+			_exit(1);
+		_exit(obj(BPF_OBJ_GET, path, 0) == -1 && errno == EACCES ? 0 : 1);
+	}
+	CHECK(waitpid(child, &status, 0) == child);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void pinning(const char *mount)
+{
+	const struct bpf_insn pass[] = {
+		INS(BPF_ALU64|BPF_MOV|BPF_K, 0, 0, 0, -1),
+		INS(BPF_JMP|BPF_EXIT, 0, 0, 0, 0)
+	};
+	struct statfs fs;
+	struct pair p;
+	uint32_t key = 0, val = 123, got = 0;
+	char dir[PATH_MAX];
+	int m, prog, m2, p2, n;
+
+	CHECK(statfs(mount, &fs) == 0);
+	CHECK((unsigned long)(unsigned int)fs.f_type == BPF_FS_MAGIC);
+	n = snprintf(dir, sizeof(dir), "%s/talkman_XXXXXX", mount);
+	CHECK(n > 0 && (size_t)n < sizeof(dir) && mkdtemp(dir));
+	strcpy(testdir, dir);
+	CHECK(atexit(cleanup_pins) == 0);
+	n = snprintf(mpath, sizeof(mpath), "%s/map", dir);
+	CHECK(n > 0 && (size_t)n < sizeof(mpath));
+	n = snprintf(ppath, sizeof(ppath), "%s/prog", dir);
+	CHECK(n > 0 && (size_t)n < sizeof(ppath));
+
+	m = new_map(BPF_MAP_TYPE_ARRAY);
+	CHECK(m >= 0 && map_op(m, BPF_MAP_UPDATE_ELEM, &key, &val) == 0);
+	prog = load(pass, NR(pass));
+	CHECK(prog >= 0);
+	CHECK(obj(BPF_OBJ_PIN, mpath, m) == 0);
+	CHECK(obj(BPF_OBJ_PIN, mpath, m) == -1 && errno == EEXIST);
+	CHECK(obj(BPF_OBJ_PIN, ppath, prog) == 0);
+	CHECK(close(m) == 0 && close(prog) == 0);
+	CHECK(obj(BPF_OBJ_GET, mpath, 1) == -1 && errno == EINVAL);
+	CHECK(chmod(mpath, 0400) == 0);
+	denied_by_mode(mpath);
+	CHECK(chmod(mpath, 0200) == 0);
+	denied_by_mode(mpath);
+	CHECK(chmod(mpath, 0600) == 0);
+	m2 = obj(BPF_OBJ_GET, mpath, 0);
+	p2 = obj(BPF_OBJ_GET, ppath, 0);
+	CHECK(m2 >= 0 && p2 >= 0);
+	CHECK(fcntl(m2, F_GETFD) == FD_CLOEXEC && fcntl(p2, F_GETFD) == FD_CLOEXEC);
+	CHECK(unlink(mpath) == 0 && unlink(ppath) == 0);
+	CHECK(obj(BPF_OBJ_GET, mpath, 0) == -1 && errno == ENOENT);
+	CHECK(map_op(m2, BPF_MAP_LOOKUP_ELEM, &key, &got) == 0 && got == val);
+	p = open_pair();
+	CHECK(setsockopt(p.rx, SOL_SOCKET, SO_ATTACH_BPF, &p2, sizeof(p2)) == 0);
+	CHECK(close(p2) == 0);
+	packet(&p, 1);
+	CHECK(close(m2) == 0 && close(p.rx) == 0 && close(p.tx) == 0);
+	CHECK(rmdir(testdir) == 0);
+	testdir[0] = mpath[0] = ppath[0] = 0;
+}
+
 int main(int argc, char **argv)
 {
 	struct pair p;
 	int fd=-1;
 
+	if (argc == 3 && !strcmp(argv[1], "bpffs")) {
+		pinning(argv[2]);
+		puts("PASS: bpffs");
+		return 0;
+	}
 	if (argc != 2 || (strcmp(argv[1], "on") && strcmp(argv[1], "off") &&
 			 strcmp(argv[1], "denied") && strcmp(argv[1], "classic"))) {
-		fprintf(stderr, "usage: %s on|off|denied|classic\n", argv[0]);
+		fprintf(stderr, "usage: %s on|off|denied|classic | bpffs MOUNT\n", argv[0]);
 		return 2;
 	}
 	p = open_pair();
@@ -193,6 +306,8 @@ int main(int argc, char **argv)
 		CHECK(new_map(BPF_MAP_TYPE_HASH) == -1 && errno == ENOSYS);
 	else if (strcmp(argv[1], "denied") == 0) {
 		CHECK(new_map(BPF_MAP_TYPE_HASH) == -1 && errno == EPERM);
+		CHECK(obj(BPF_OBJ_PIN, "/sys/fs/bpf", 0) == -1 && errno == EPERM);
+		CHECK(obj(BPF_OBJ_GET, "/sys/fs/bpf", 0) == -1 && errno == EPERM);
 		CHECK(setsockopt(p.rx, SOL_SOCKET, SO_ATTACH_BPF, &fd, sizeof(fd)) == -1 &&
 		      errno == EPERM);
 	}

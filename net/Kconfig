@@ -273,6 +273,16 @@ config BPF_SYSCALL
 	  socket filters. Requires CAP_SYS_ADMIN. This limited backport is
 	  not a replacement for Android's full BPF loader. If unsure, say N.
 
+config BPF_FS
+	bool "Experimental privileged BPF object filesystem"
+	depends on BPF_SYSCALL && SYSFS
+	default n
+	help
+	  Allow trusted loaders to pin maps and socket filters on a bpf
+	  filesystem. This requires CAP_SYS_ADMIN and ordinary VFS/LSM
+	  permissions. Does not enable Android's complete BPF ABI.
+	  If unsure, say N.
+
 config BPF_JIT
 	bool "enable BPF Just In Time compiler"
 	depends on HAVE_BPF_JIT
