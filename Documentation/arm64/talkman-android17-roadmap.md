@@ -261,6 +261,19 @@ does not establish Android's full Binder/cgroup service behavior.
 The later #16/#17 tree was not included in the full product build
 reported above.
 
+### Early userspace fd primitives
+
+The existing 3.10 kernel provides the control fds used by
+[AOSP init's property wakeup](https://android.googlesource.com/platform/system/core/+/refs/tags/android-17.0.0_r2/init/init.cpp#150),
+[init child monitoring](https://android.googlesource.com/platform/system/core/+/refs/tags/android-17.0.0_r2/init/service.cpp#849)
+and core services. On the exact combined #16/#17 QEMU image above,
+ordinary static native and AArch32 programs both passed epoll of
+eventfd, signalfd SIGCHLD for their own child, CLOCK_MONOTONIC
+timerfd expiration, and a local UNIX seqpacket including the ordinary
+sender credentials. The gate did not execute init, lmkd, framework,
+or Android sepolicy. No backport was needed for these specific fd
+primitives; they do not close lmkd's separate vmstat and cgroup gaps.
+
 ### Camera userspace boundary
 
 The current [Talkman patch set](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/patches/README.md#L25-L37)
