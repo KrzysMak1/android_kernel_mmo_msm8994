@@ -1,0 +1,81 @@
+Talkman: synthetic legacy sync fence ABI smoke test
+=================================================
+
+This test links unchanged Android 17 R2 system/core/libsync/sync.c
+against a test libc. In a disposable ARM64 QEMU guest it checks the
+legacy staging fence ABI with normal synthetic software fences. This
+is not an Android build, a display/DRM/GPU/HAL test, or a phone test.
+
+Guest prerequisites
+-------------------
+
+Use a generic VM configuration of the Talkman 3.10.108 kernel, with
+CONFIG_COMPAT and CONFIG_COMPAT_BINFMT_ELF for the AArch32 run. In that
+temporary VM config only, enable CONFIG_STAGING, CONFIG_ANDROID,
+CONFIG_SYNC, CONFIG_SW_SYNC, CONFIG_SW_SYNC_USER and CONFIG_DEVTMPFS.
+Mount devtmpfs at /dev in the VM so /dev/sw_sync is available; leave
+debugfs unmounted for the legacy device path. Keep the normal security
+configuration. Never enable CONFIG_SW_SYNC_USER in a phone/product
+configuration as part of this test. Software timelines below belong
+only to the test process and the VM has no production workload.
+
+Pinned public C source and headers
+----------------------------------
+
+Android tag: android-17.0.0_r2
+  system/core  f27a8b52f9bf2b6c185c244ea0d7373df6ecfd8a
+  bionic       1e1721d77f0129d8c097bc7a745c65cece499ae1
+
+Stage the exact files from the AOSP Gitiles paths below. The next
+line after each file shows its expected Git blob ID (git hash-object of
+the decoded file). No Android source or headers are bundled here.
+
+  libsync/sync.c                        stage/sync.c
+    c4c4472be6631e0b3e056a14d5c5a04b14b286ba
+  libsync/include/android/sync.h        stage/android/sync.h
+    32bb878baaa1f834463ea4a6ddf7ba029c960be6
+  libsync/include/ndk/sync.h            stage/ndk/sync.h
+    38ccb686c133ceb219cdef25ac28227f148252c7
+  libc/kernel/uapi/linux/sync_file.h    stage/linux/sync_file.h
+    bde8c162e398e5a3e9bf5be93cbbe3abb751b4f6
+
+Set a Bash shell to stop on fetch failure. A fetch example for the C
+source (repeat using the table above, changing project for Bionic):
+
+  set -euo pipefail
+  mkdir -p stage/{android,ndk,linux}
+  core=https://android.googlesource.com/platform/system/core
+  rev=f27a8b52f9bf2b6c185c244ea0d7373df6ecfd8a
+  curl -fsSL "$core/+/$rev/libsync/sync.c?format=TEXT" |
+    base64 -d > stage/sync.c
+  test "$(git hash-object stage/sync.c)" = c4c4472be6631e0b3e056a14d5c5a04b14b286ba
+
+Build and run
+-------------
+
+Build this fixture and the unchanged sync.c together in C11 mode using
+a static libc for ARM64 and ARMv7 EABI with the respective Linux type
+headers (in particular linux/types.h). Use -D_GNU_SOURCE for sync.c.
+Add stage/ to the include path. Android's API declaration annotation
+__INTRODUCED_IN(api) can be predefined to nothing when compiling
+outside Bionic. If a standalone musl sysroot does not provide
+sys/cdefs.h, add a C-only test include with just empty __BEGIN_DECLS,
+__END_DECLS and __INTRODUCED_IN(api); no libsync behavior is stubbed.
+Use an ARMv7-capable toolchain/sysroot for the AArch32 build. A full
+Android build or vendor libraries are not required.
+
+In the same disposable guest run each binary as its own process
+twice, once with no arguments, once with info-first:
+
+  ./talkman-libsync-a64
+  ./talkman-libsync-a32
+  ./talkman-libsync-a64 info-first
+  ./talkman-libsync-a32 info-first
+
+All four runs must exit zero. The first libsync operation needing
+version detection is either sync_merge() or sync_file_info(). Check
+that the merged fence stays pending with 0/2 and then 1/2 points
+signaled after advancing only the first test timeline, then signals
+when both points are signaled. The fixture checks poll-backed readiness
+and the converted info, including a nonzero timestamp for each signaled
+point. Tests use two private timelines and do not load Android policy.
