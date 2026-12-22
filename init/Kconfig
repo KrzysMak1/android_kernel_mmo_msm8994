@@ -1572,6 +1572,14 @@ config TALKMAN_LMKD_PGREFILL
 	  targeting a memory cgroup does not increment this counter.
 	  Existing per-zone pgrefill counters are not changed.
 
+config TALKMAN_LIST_LRU
+	bool "Talkman list LRU groundwork"
+	default n
+	help
+	  Build a private, bounded list LRU queue implementation for future
+	  Talkman memory management work. This option does not register a
+	  shrinker or alter the kernel's page reclaim or page caches.
+
 config SLUB_DEBUG
 	default y
 	bool "Enable SLUB debugging support" if EXPERT
