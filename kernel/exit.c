@@ -1610,6 +1610,8 @@ SYSCALL_DEFINE5(waitid, int, which, pid_t, upid, struct siginfo __user *,
 	struct pid *pid = NULL;
 	enum pid_type type;
 	long ret;
+	unsigned int f_flags = 0;
+	bool nothing_yet;
 
 	if (options & ~(WNOHANG|WNOWAIT|WEXITED|WSTOPPED|WCONTINUED|
 			__WNOTHREAD|__WCLONE|__WALL))
@@ -1635,7 +1637,7 @@ SYSCALL_DEFINE5(waitid, int, which, pid_t, upid, struct siginfo __user *,
 		type = PIDTYPE_PID;
 		if (upid < 0)
 			return -EINVAL;
-		pid = pidfd_get_pid(upid);
+		pid = pidfd_get_pid(upid, &f_flags);
 		if (IS_ERR(pid))
 			return PTR_ERR(pid);
 		break;
@@ -1652,7 +1654,12 @@ SYSCALL_DEFINE5(waitid, int, which, pid_t, upid, struct siginfo __user *,
 	wo.wo_info	= infop;
 	wo.wo_stat	= NULL;
 	wo.wo_rusage	= ru;
+	/* A nonblocking pidfd never sleeps, whatever the options say. */
+	if (f_flags & O_NONBLOCK)
+		wo.wo_flags |= WNOHANG;
 	ret = do_wait(&wo);
+	/* Without WNOHANG from the caller, "nothing yet" is an error. */
+	nothing_yet = !ret && (f_flags & O_NONBLOCK) && !(options & WNOHANG);
 
 	if (ret > 0) {
 		ret = 0;
@@ -1675,6 +1682,9 @@ SYSCALL_DEFINE5(waitid, int, which, pid_t, upid, struct siginfo __user *,
 		if (!ret)
 			ret = put_user(0, &infop->si_status);
 	}
+
+	if (!ret && nothing_yet)
+		ret = -EAGAIN;
 
 	put_pid(pid);
 	return ret;

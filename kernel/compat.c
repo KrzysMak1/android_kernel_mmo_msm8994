@@ -564,7 +564,8 @@ COMPAT_SYSCALL_DEFINE5(waitid,
 			 uru ? (struct rusage __user *)&ru : NULL);
 	set_fs(old_fs);
 
-	if (ret < 0)
+	/* -EAGAIN: nothing to report yet on a nonblocking pidfd. */
+	if (ret < 0 && ret != -EAGAIN)
 		return ret;
 
 	/* Nothing was waited for: clear the fields, as native waitid() does. */

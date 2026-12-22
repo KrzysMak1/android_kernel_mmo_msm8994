@@ -40,6 +40,7 @@
 #include <linux/proc_fs.h>
 #include <linux/anon_inodes.h>
 #include <linux/file.h>
+#include <uapi/linux/pidfd.h>
 #include <linux/cgroup-defs.h>
 
 #define pid_hashfn(nr, ns)	\
@@ -568,6 +569,7 @@ struct pid *find_ge_pid(int nr, struct pid_namespace *ns)
  * pidfd_create() - Create a new pid file descriptor.
  *
  * @pid:  struct pid that the pidfd will reference
+ * @flags: additional file flags (PIDFD_NONBLOCK)
  *
  * This creates a new pid file descriptor with the O_CLOEXEC flag set.
  *
@@ -577,12 +579,12 @@ struct pid *find_ge_pid(int nr, struct pid_namespace *ns)
  * Return: On success, a cloexec pidfd is returned.
  *         On error, a negative errno number will be returned.
  */
-static int pidfd_create(struct pid *pid)
+static int pidfd_create(struct pid *pid, unsigned int flags)
 {
 	int fd;
 
 	fd = anon_inode_getfd("[pidfd]", &pidfd_fops, get_pid(pid),
-			      O_RDWR | O_CLOEXEC);
+			      flags | O_RDWR | O_CLOEXEC);
 	if (fd < 0)
 		put_pid(pid);
 
@@ -593,7 +595,7 @@ static int pidfd_create(struct pid *pid)
  * pidfd_open() - Open new pid file descriptor.
  *
  * @pid:   pid for which to retrieve a pidfd
- * @flags: flags to pass
+ * @flags: flags to pass (PIDFD_NONBLOCK)
  *
  * This creates a new pid file descriptor with the O_CLOEXEC flag set for
  * the process identified by @pid. Currently, the process identified by
@@ -611,7 +613,7 @@ SYSCALL_DEFINE2(pidfd_open, pid_t, pid, unsigned int, flags)
 	struct pid *p;
 	struct task_struct *tsk;
 
-	if (flags)
+	if (flags & ~PIDFD_NONBLOCK)
 		return -EINVAL;
 
 	if (pid <= 0)
@@ -629,12 +631,12 @@ SYSCALL_DEFINE2(pidfd_open, pid_t, pid, unsigned int, flags)
 		ret = -EINVAL;
 	rcu_read_unlock();
 
-	fd = ret ?: pidfd_create(p);
+	fd = ret ?: pidfd_create(p, flags);
 	put_pid(p);
 	return fd;
 }
 
-struct pid *pidfd_get_pid(unsigned int fd)
+struct pid *pidfd_get_pid(unsigned int fd, unsigned int *flags)
 {
 	struct fd f;
 	struct pid *pid;
@@ -643,10 +645,12 @@ struct pid *pidfd_get_pid(unsigned int fd)
 	if (!f.file)
 		return ERR_PTR(-EBADF);
 
-	if (f.file->f_op == &pidfd_fops)
+	if (f.file->f_op == &pidfd_fops) {
 		pid = get_pid(f.file->private_data);
-	else
+		*flags = f.file->f_flags;
+	} else {
 		pid = ERR_PTR(-EBADF);
+	}
 
 	fdput(f);
 	return pid;

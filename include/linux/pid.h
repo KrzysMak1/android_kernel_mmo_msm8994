@@ -79,8 +79,13 @@ struct pid_link
 
 extern const struct file_operations pidfd_fops;
 
-/* Return the pid of a pidfd with a reference held, -EBADF for other files. */
-extern struct pid *pidfd_get_pid(unsigned int fd);
+struct file;
+
+/*
+ * Return the pid of a pidfd with a reference held, and its file flags.
+ * -EBADF if @fd is not a pidfd.
+ */
+extern struct pid *pidfd_get_pid(unsigned int fd, unsigned int *flags);
 
 static inline struct pid *get_pid(struct pid *pid)
 {
