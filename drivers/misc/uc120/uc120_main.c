@@ -32,13 +32,14 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_gpio.h>
-#include <linux/pm.h>
+#include <linux/suspend.h>
 #include <linux/power_supply.h>
 #include <linux/qpnp/qpnp-adc.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
 #include <linux/usb.h>
+#include <linux/usb/dwc3-msm.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
@@ -73,6 +74,8 @@ struct uc120 {
 	struct regulator *vbus_switch;	/* got on first use */
 	bool vbus_enabled, vconn_enabled, switch_enabled;	/* by us */
 	int saved_ua;			/* usb CURRENT_MAX before host_charge */
+	bool host_dirty;		/* dwc3 was asked to switch */
+	struct notifier_block pm_nb;
 	struct delayed_work watchdog;
 
 	u8 *tx, *rx;			/* DMA safe */
@@ -423,11 +426,14 @@ static int uc120_op_vconn_supply(void *ctx, bool on)
 
 static int uc120_op_set_host(void *ctx, bool on)
 {
+	struct uc120 *uc = ctx;
+
+	uc->host_dirty = true;
 	/*
 	 * 2 = host without the boost (dwc3): VBUS is ours to switch, after
 	 * the checks in uc120_source.c
 	 */
-	return uc120_usb_set(ctx, POWER_SUPPLY_PROP_USB_OTG, on ? 2 : 0);
+	return uc120_usb_set(uc, POWER_SUPPLY_PROP_USB_OTG, on ? 2 : 0);
 }
 
 /*
@@ -605,6 +611,68 @@ static void uc120_calibration(struct device_node *np)
 		memcpy(params.cal, nominal, sizeof(params.cal));
 }
 
+#define UC120_HOST_OFF_MS	3000
+
+/*
+ * Before anything is suspended: VBUS off and host off, then wait until dwc3
+ * has taken the host down. It does that in work items that keep running
+ * while devices suspend. Gives up the suspend when that takes too long.
+ */
+static int uc120_sleep_prepare(struct uc120 *uc)
+{
+	struct power_supply *psy;
+	unsigned long end;
+
+	/* a PD negotiation may hold the lock for seconds: cut it short */
+	uc->core.abort = true;
+	mutex_lock(&uc->lock);
+	uc->core.abort = false;
+	uc120_core_suspend(&uc->core);
+	mutex_unlock(&uc->lock);
+
+	if (!uc->host_dirty)
+		return 0;
+	psy = uc120_usb_psy(uc);
+	end = jiffies + msecs_to_jiffies(UC120_HOST_OFF_MS);
+	while (psy && !dwc3_msm_host_stopped(psy)) {
+		if (time_after(jiffies, end)) {
+			dev_err(&uc->spi->dev,
+				"USB host still up, no suspend now\n");
+			return -EBUSY;
+		}
+		msleep(20);
+	}
+	uc->host_dirty = false;
+	return 0;
+}
+
+static void uc120_sleep_done(struct uc120 *uc)
+{
+	mutex_lock(&uc->lock);
+	uc120_core_resume(&uc->core);
+	mutex_unlock(&uc->lock);
+	uc->kick = true;
+	wake_up(&uc->wq);
+}
+
+/* PM_POST_* comes after a failed or refused PM_*_PREPARE too */
+static int uc120_pm_notify(struct notifier_block *nb, unsigned long action,
+			   void *data)
+{
+	struct uc120 *uc = container_of(nb, struct uc120, pm_nb);
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+		return uc120_sleep_prepare(uc) ? NOTIFY_BAD : NOTIFY_OK;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+		uc120_sleep_done(uc);
+		return NOTIFY_OK;
+	}
+	return NOTIFY_DONE;
+}
+
 static int uc120_probe(struct spi_device *spi)
 {
 	struct device_node *np = spi->dev.of_node;
@@ -678,6 +746,8 @@ static int uc120_probe(struct spi_device *spi)
 	}
 	uc120_dev = uc;
 	usb_register_notify(&uc120_usb_nb);
+	uc->pm_nb.notifier_call = uc120_pm_notify;
+	register_pm_notifier(&uc->pm_nb);
 	uc120_wake();
 	dev_info(&spi->dev, "UC120 Type-C PHY, mode %u\n", params.mode);
 	return 0;
@@ -703,6 +773,7 @@ static int uc120_remove(struct spi_device *spi)
 {
 	struct uc120 *uc = spi_get_drvdata(spi);
 
+	unregister_pm_notifier(&uc->pm_nb);
 	usb_unregister_notify(&uc120_usb_nb);
 	uc120_quiesce(uc, "remove");
 	uc120_op_vconn_supply(uc, false);
@@ -716,35 +787,6 @@ static void uc120_shutdown(struct spi_device *spi)
 	uc120_quiesce(spi_get_drvdata(spi), "shutdown");
 }
 
-#ifdef CONFIG_PM_SLEEP
-static int uc120_suspend(struct device *dev)
-{
-	struct uc120 *uc = dev_get_drvdata(dev);
-
-	/* a PD negotiation may hold the lock for seconds: cut it short */
-	uc->core.abort = true;
-	mutex_lock(&uc->lock);
-	uc->core.abort = false;
-	uc120_core_suspend(&uc->core);
-	mutex_unlock(&uc->lock);
-	return 0;
-}
-
-static int uc120_resume(struct device *dev)
-{
-	struct uc120 *uc = dev_get_drvdata(dev);
-
-	mutex_lock(&uc->lock);
-	uc120_core_resume(&uc->core);
-	mutex_unlock(&uc->lock);
-	uc->kick = true;
-	wake_up(&uc->wq);
-	return 0;
-}
-#endif
-
-static SIMPLE_DEV_PM_OPS(uc120_pm, uc120_suspend, uc120_resume);
-
 static const struct of_device_id uc120_of_match[] = {
 	{ .compatible = "microsoft,uc120" },
 	{ }
@@ -756,7 +798,6 @@ static struct spi_driver uc120_driver = {
 		.name = "uc120",
 		.owner = THIS_MODULE,
 		.of_match_table = uc120_of_match,
-		.pm = &uc120_pm,
 	},
 	.probe = uc120_probe,
 	.remove = uc120_remove,
