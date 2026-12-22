@@ -1230,8 +1230,8 @@ The earlier donor alone is not suitable. Ordinary owned nonsecret
 memory fixtures show the existing kernel rejects the unimplemented
 advice on both ABIs and retains normal fork behavior. Any new
 protected fork behavior must be real and verified, not a bypass;
-no runtime Bionic, randomness, policy or version changes. No
-candidate has yet been published or validated.
+no runtime Bionic, randomness, policy or version changes. At that initial observation a candidate was not yet validated; see the
+subsequent verified draft #43 below.
 
 ### Ordinary allocation, removable storage and sensors
 
