@@ -425,10 +425,11 @@ EXPORT_SYMBOL(radix_tree_insert);
  * is_slot == 0 : search for the node.
  */
 static void *radix_tree_lookup_element(struct radix_tree_root *root,
-				unsigned long index, int is_slot)
+				      unsigned long index, int is_slot,
+				      struct radix_tree_node **leafp)
 {
 	unsigned int height, shift;
-	struct radix_tree_node *node, **slot;
+	struct radix_tree_node *node, *parent, **slot;
 
 	node = rcu_dereference_raw(root->rnode);
 	if (node == NULL)
@@ -448,6 +449,7 @@ static void *radix_tree_lookup_element(struct radix_tree_root *root,
 	shift = (height-1) * RADIX_TREE_MAP_SHIFT;
 
 	do {
+		parent = node;
 		slot = (struct radix_tree_node **)
 			(node->slots + ((index>>shift) & RADIX_TREE_MAP_MASK));
 		node = rcu_dereference_raw(*slot);
@@ -458,6 +460,8 @@ static void *radix_tree_lookup_element(struct radix_tree_root *root,
 		height--;
 	} while (height > 0);
 
+	if (leafp)
+		*leafp = parent;
 	return is_slot ? (void *)slot : indirect_to_ptr(node);
 }
 
@@ -476,9 +480,30 @@ static void *radix_tree_lookup_element(struct radix_tree_root *root,
  */
 void **radix_tree_lookup_slot(struct radix_tree_root *root, unsigned long index)
 {
-	return (void **)radix_tree_lookup_element(root, index, 1);
+	return (void **)radix_tree_lookup_element(root, index, 1, NULL);
 }
 EXPORT_SYMBOL(radix_tree_lookup_slot);
+
+/**
+ * radix_tree_lookup_leaf_slot_locked - observe an occupied slot and its leaf
+ * @root: radix tree to search
+ * @index: lookup key
+ * @leafp: receives the opaque leaf, or NULL for a direct root entry
+ * @slotp: receives the occupied slot
+ *
+ * Return true on a hit. On a miss, both outputs are NULL. The caller must
+ * exclude other writers across the lookup and any use of these observations.
+ * Do not retain them across mutation or after releasing that protection.
+ * This lookup takes no reference and does not change the tree.
+ */
+bool radix_tree_lookup_leaf_slot_locked(struct radix_tree_root *root,
+				       unsigned long index,
+				       struct radix_tree_node **leafp, void ***slotp)
+{
+	*leafp = NULL;
+	*slotp = radix_tree_lookup_element(root, index, 1, leafp);
+	return *slotp != NULL;
+}
 
 /**
  *	radix_tree_lookup    -    perform lookup operation on a radix tree
@@ -494,7 +519,7 @@ EXPORT_SYMBOL(radix_tree_lookup_slot);
  */
 void *radix_tree_lookup(struct radix_tree_root *root, unsigned long index)
 {
-	return radix_tree_lookup_element(root, index, 0);
+	return radix_tree_lookup_element(root, index, 0, NULL);
 }
 EXPORT_SYMBOL(radix_tree_lookup);
 
