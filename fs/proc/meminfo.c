@@ -27,6 +27,12 @@ static int meminfo_proc_show(struct seq_file *m, void *v)
 	unsigned long allowed;
 	struct vmalloc_info vmi;
 	long cached;
+#ifdef CONFIG_TALKMAN_MEMAVAILABLE
+	long available;
+	unsigned long pagecache, reclaimable;
+	unsigned long wmark_low = 0;
+	struct zone *zone;
+#endif
 	unsigned long pages[NR_LRU_LISTS];
 	int lru;
 
@@ -50,12 +56,34 @@ static int meminfo_proc_show(struct seq_file *m, void *v)
 	for (lru = LRU_BASE; lru < NR_LRU_LISTS; lru++)
 		pages[lru] = global_page_state(NR_LRU_BASE + lru);
 
+#ifdef CONFIG_TALKMAN_MEMAVAILABLE
+	for_each_zone(zone)
+		wmark_low += low_wmark_pages(zone);
+
+	/* Estimate allocations possible without swapping (in pages). */
+	available = (long)i.freeram - (long)totalreserve_pages;
+
+	/* Keep at least half the file cache or the low watermark. */
+	pagecache = pages[LRU_ACTIVE_FILE] + pages[LRU_INACTIVE_FILE];
+	pagecache -= min(pagecache / 2, wmark_low);
+	available += (long)pagecache;
+
+	/* Some reclaimable slab is in use and cannot actually be freed. */
+	reclaimable = global_page_state(NR_SLAB_RECLAIMABLE);
+	available += (long)(reclaimable - min(reclaimable / 2, wmark_low));
+	if (available < 0)
+		available = 0;
+#endif
+
 	/*
 	 * Tagged format, for easy grepping and expansion.
 	 */
 	seq_printf(m,
 		"MemTotal:       %8lu kB\n"
 		"MemFree:        %8lu kB\n"
+#ifdef CONFIG_TALKMAN_MEMAVAILABLE
+		"MemAvailable:   %8lu kB\n"
+#endif
 		"Buffers:        %8lu kB\n"
 		"Cached:         %8lu kB\n"
 		"SwapCached:     %8lu kB\n"
@@ -108,6 +136,9 @@ static int meminfo_proc_show(struct seq_file *m, void *v)
 		,
 		K(i.totalram),
 		K(i.freeram),
+#ifdef CONFIG_TALKMAN_MEMAVAILABLE
+		K((unsigned long)available),
+#endif
 		K(i.bufferram),
 		K(cached),
 		K(total_swapcache_pages()),

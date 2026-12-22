@@ -28,6 +28,16 @@ config PROC_FS
 	  This option will enlarge your kernel by about 67 KB. Several
 	  programs depend on this, so everyone should say Y here.
 
+config TALKMAN_MEMAVAILABLE
+	bool "Report estimated available memory in /proc/meminfo (Talkman)"
+	depends on ARM64 && PROC_FS && MMU
+	default n
+	help
+	  Report the upstream reserve-aware estimate of memory available
+	  for new applications without swapping. This is informational only;
+	  it changes neither allocation nor reclaim policy. Keep disabled
+	  for the legacy product until runtime validation is complete.
+
 config PROC_KCORE
 	bool "/proc/kcore support" if !ARM
 	depends on PROC_FS && MMU

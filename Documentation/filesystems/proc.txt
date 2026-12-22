@@ -811,6 +811,10 @@ AnonHugePages:   49152 kB
     MemTotal: Total usable ram (i.e. physical ram minus a few reserved
               bits and the kernel binary code)
      MemFree: The sum of LowFree+HighFree
+MemAvailable: With CONFIG_TALKMAN_MEMAVAILABLE, an estimate of memory
+              available for new applications without swapping. It excludes
+              allocator reserves and discounts file cache and reclaimable
+              slab using the low watermarks. It is not a guarantee or limit.
      Buffers: Relatively temporary storage for raw disk blocks
               shouldn't get tremendously large (20MB or so)
       Cached: in-memory cache for files read from the disk (the

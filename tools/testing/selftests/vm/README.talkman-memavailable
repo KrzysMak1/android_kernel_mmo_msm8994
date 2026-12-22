@@ -1,0 +1,26 @@
+Talkman experimental MemAvailable read-only report
+=================================================
+
+Enable CONFIG_TALKMAN_MEMAVAILABLE for an ARM64/MMU/proc build. This adds
+only the conventional MemAvailable line, in kB, after MemFree, using
+existing free-page, reserve, file-LRU, reclaimable-slab and low-watermark
+accounting. It does not change MM or reclaim policy. Default is off.
+
+Upstream provenance (GPL kernel changes):
+  34e431b0ae398fc54ea69ff85ec700722c9da773
+  84ad5802a33a4964a49b8f7d24d80a214a096b19
+
+The standalone fixture talkman-memavailable.c is intended for a quiet,
+isolated generic ARM64 guest with AArch32 compat, ordinary /proc/meminfo
+and a nonprivileged client (UID 65534). Build it for both ABIs with a real
+libc (tested Android API 37 static Bionic). Compare complete ordered FIELD
+markers to the pristine kernel: absent on the baseline and OFF, present
+exactly once immediately after MemFree on ON, other field names/order
+unchanged. MemTotal/MemFree/MemAvailable have decimal kB units and page
+alignment. In a quiet idle guest the reported estimate must be positive
+and <= MemTotal; under real pressure zero is legitimate. The estimate
+may differ across snapshots; do not compare exact values across ABI runs.
+
+No stress, sysctl/policy changes or real hardware operations are needed.
+This only tests the ordinary reporting interface. Actual modern Android
+framework integration and same-device functionality are separate gates.
