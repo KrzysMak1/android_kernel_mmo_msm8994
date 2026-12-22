@@ -224,6 +224,13 @@ static size_t longest_prefix_match(const struct lpm_trie *trie,
 	return prefixlen;
 }
 
+/* Programs may use atomic operations, which need a naturally aligned value. */
+static inline size_t lpm_value_offset(size_t data_size)
+{
+	return ALIGN(offsetof(struct lpm_trie_node, data) + data_size, 8) -
+	       offsetof(struct lpm_trie_node, data);
+}
+
 /* Called from syscall or from eBPF program */
 static void *trie_lookup_elem(struct bpf_map *map, void *_key)
 {
@@ -274,14 +281,15 @@ static void *trie_lookup_elem(struct bpf_map *map, void *_key)
 	if (!found)
 		return NULL;
 
-	return found->data + trie->data_size;
+	return found->data + lpm_value_offset(trie->data_size);
 }
 
 static struct lpm_trie_node *lpm_trie_node_alloc(const struct lpm_trie *trie,
 						 const void *value)
 {
 	struct lpm_trie_node *node;
-	size_t size = sizeof(struct lpm_trie_node) + trie->data_size;
+	size_t size = sizeof(struct lpm_trie_node) +
+		      lpm_value_offset(trie->data_size);
 
 	if (value)
 		size += trie->map.value_size;
@@ -293,10 +301,18 @@ static struct lpm_trie_node *lpm_trie_node_alloc(const struct lpm_trie *trie,
 	node->flags = 0;
 
 	if (value)
-		memcpy(node->data + trie->data_size, value,
+		memcpy(node->data + lpm_value_offset(trie->data_size), value,
 		       trie->map.value_size);
 
 	return node;
+}
+
+static int trie_check_add_elem(struct lpm_trie *trie)
+{
+	if (trie->n_entries == trie->map.max_entries)
+		return -ENOSPC;
+	trie->n_entries++;
+	return 0;
 }
 
 /* Called from syscall or from eBPF program */
@@ -322,18 +338,11 @@ static int trie_update_elem(struct bpf_map *map,
 
 	/* Allocate and fill a new node */
 
-	if (trie->n_entries == trie->map.max_entries) {
-		ret = -ENOSPC;
-		goto out;
-	}
-
 	new_node = lpm_trie_node_alloc(trie, value);
 	if (!new_node) {
 		ret = -ENOMEM;
 		goto out;
 	}
-
-	trie->n_entries++;
 
 	new_node->prefixlen = key->prefixlen;
 	RCU_INIT_POINTER(new_node->child[0], NULL);
@@ -368,6 +377,9 @@ static int trie_update_elem(struct bpf_map *map,
 			ret = -ENOENT;
 			goto out;
 		}
+		ret = trie_check_add_elem(trie);
+		if (ret)
+			goto out;
 		rcu_assign_pointer(*slot, new_node);
 		goto out;
 	}
@@ -381,10 +393,13 @@ static int trie_update_elem(struct bpf_map *map,
 				ret = -EEXIST;
 				goto out;
 			}
-			trie->n_entries--;
 		} else if (flags == BPF_EXIST) {
 			ret = -ENOENT;
 			goto out;
+		} else {
+			ret = trie_check_add_elem(trie);
+			if (ret)
+				goto out;
 		}
 
 		new_node->child[0] = node->child[0];
@@ -401,6 +416,10 @@ static int trie_update_elem(struct bpf_map *map,
 		goto out;
 	}
 
+	ret = trie_check_add_elem(trie);
+	if (ret)
+		goto out;
+
 	/* If the new node matches the prefix completely, it must be inserted
 	 * as an ancestor. Simply insert it between @node and *@slot.
 	 */
@@ -413,6 +432,7 @@ static int trie_update_elem(struct bpf_map *map,
 
 	im_node = lpm_trie_node_alloc(trie, NULL);
 	if (!im_node) {
+		trie->n_entries--;
 		ret = -ENOMEM;
 		goto out;
 	}
@@ -435,9 +455,6 @@ static int trie_update_elem(struct bpf_map *map,
 
 out:
 	if (ret) {
-		if (new_node)
-			trie->n_entries--;
-
 		kfree(new_node);
 		kfree(im_node);
 	}
@@ -546,7 +563,7 @@ out:
 #define LPM_DATA_SIZE_MAX	256
 #define LPM_DATA_SIZE_MIN	1
 
-#define LPM_VAL_SIZE_MAX	(KMALLOC_MAX_SIZE - LPM_DATA_SIZE_MAX - \
+#define LPM_VAL_SIZE_MAX	(KMALLOC_MAX_SIZE - LPM_DATA_SIZE_MAX - 8 - \
 				 sizeof(struct lpm_trie_node))
 #define LPM_VAL_SIZE_MIN	1
 
@@ -591,7 +608,7 @@ static struct bpf_map *trie_alloc(union bpf_attr *attr)
 	trie->max_prefixlen = trie->data_size * 8;
 
 	cost_per_node = sizeof(struct lpm_trie_node) +
-			attr->value_size + trie->data_size;
+			attr->value_size + lpm_value_offset(trie->data_size);
 	/* A full binary trie may also contain max_entries - 1 intermediate nodes. */
 	cost += (u64) attr->max_entries * cost_per_node * 2;
 
