@@ -309,8 +309,10 @@ static void uc120_watchdog_work(struct work_struct *work)
 
 	mutex_lock(&uc->vbus_lock);
 	if (uc->vbus_enabled) {
-		dev_err(&uc->spi->dev, "watchdog: state machine stuck\n");
-		__uc120_vbus_off(uc);
+		dev_err(&uc->spi->dev, "watchdog: VBUS still on\n");
+		if (__uc120_vbus_off(uc))
+			queue_delayed_work(system_nrt_wq, &uc->watchdog,
+					   msecs_to_jiffies(500));
 	}
 	mutex_unlock(&uc->vbus_lock);
 }

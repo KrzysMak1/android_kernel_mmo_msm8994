@@ -177,6 +177,7 @@ struct uc120_core {
 	int attach_rp;
 	bool present_base;	/* PMIC saw our own boost */
 	bool blocked;		/* no VBUS until the next detach */
+	bool off_failed;	/* the boost would not switch off */
 	int source_faults;
 
 	struct uc120_pd pd;
@@ -196,6 +197,7 @@ int uc120_core_status(struct uc120_core *c, char *buf, int len);
 int uc120_rd(struct uc120_core *c, int reg);
 int uc120_wr(struct uc120_core *c, int reg, u8 val);
 int uc120_xfer(struct uc120_core *c, int len);
+int uc120_rd_role(struct uc120_core *c);	/* fails on a dead PHY */
 int uc120_set_role(struct uc120_core *c, u8 set, u8 clr);
 int uc120_set_ctrl(struct uc120_core *c, u8 set, u8 clr);
 void uc120_poll(struct uc120_core *c);

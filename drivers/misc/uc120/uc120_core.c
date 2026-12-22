@@ -68,7 +68,7 @@ int uc120_wr(struct uc120_core *c, int reg, u8 val)
 }
 
 /* a dead or unpowered PHY answers 00 or ff, both fail this */
-static int uc120_rd_role(struct uc120_core *c)
+int uc120_rd_role(struct uc120_core *c)
 {
 	int v = uc120_rd(c, UC120_ROLE);
 
@@ -245,6 +245,12 @@ static void uc120_detach(struct uc120_core *c)
 {
 	uc120_forget(c);
 	c->blocked = false;
+	/*
+	 * With a boost that would not switch off, keep presenting Rp: a
+	 * charger plugged in now must not drive VBUS against it.
+	 */
+	if (c->off_failed)
+		return;
 	uc120_set_ctrl(c, CTRL_UNATTACHED, CTRL_PD_EN);
 	uc120_set_role(c, 0, ROLE_SOURCE | ROLE_DFP | ROLE_VCONN |
 		       ROLE_VBUS_IN);
@@ -528,7 +534,7 @@ int uc120_core_step(struct uc120_core *c)
 	uc120_host_update(c);
 	if (c->vbus_on) {
 		/* not for a boost that would not switch off */
-		if (!c->blocked)
+		if (!c->off_failed)
 			c->ops->watchdog(c->ctx, true);
 		return 100;
 	}

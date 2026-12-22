@@ -22,11 +22,17 @@ static const char *uc120_vbus_refuse(struct uc120_core *c)
 
 	if (uc120_mode(c) < UC120_MODE_HOST || c->suspended)
 		return "mode";
+	if (c->vbus_on)
+		return "boost still on";
 	if (!c->hw_ok || c->io_err)
 		return "PHY not trusted";
 	if (c->blocked || c->source_faults >= UC120_SOURCE_FAULTS)
 		return "blocked after a fault";
-	if (c->role & ROLE_VBUS_IN)
+	/* a fresh answer: the PHY may have died since the event */
+	v = uc120_rd_role(c);
+	if (v < 0)
+		return "PHY does not answer";
+	if (v & ROLE_VBUS_IN)
 		return "external VBUS reported to the PHY";
 	v = c->ops->usb_present(c->ctx);
 	if (v < 0)
@@ -52,9 +58,10 @@ void uc120_vbus_drop(struct uc120_core *c)
 	if (rc) {
 		/* retried every step, and left to the watchdog */
 		uc120_log(c, "VBUS off failed: %d\n", rc);
-		c->blocked = true;
+		c->off_failed = true;
 		return;
 	}
+	c->off_failed = false;
 	c->vbus_on = false;
 	c->present_base = false;
 	c->ops->watchdog(c->ctx, false);
@@ -86,6 +93,9 @@ static void uc120_source_abort(struct uc120_core *c, const char *why)
 static bool uc120_gone(struct uc120_core *c)
 {
 	uc120_poll(c);
+	/* a dead PHY reads "no events": ask it something with an answer */
+	if (!c->io_err)
+		uc120_rd_role(c);
 	return c->io_err || c->ev_detach || c->ev_attach == TC_UFP_DFP;
 }
 
@@ -180,8 +190,13 @@ void uc120_source_check(struct uc120_core *c)
 
 	if (!c->vbus_on)
 		return;
-	if (c->blocked) {
-		uc120_vbus_drop(c);	/* a failed switch off */
+	if (c->off_failed) {
+		uc120_vbus_drop(c);
+		/* the PHY stayed source meanwhile, see uc120_detach() */
+		if (!c->vbus_on && c->state == ST_DETACHED && c->hw_ok) {
+			uc120_set_ctrl(c, CTRL_UNATTACHED, CTRL_PD_EN);
+			uc120_set_role(c, 0, ROLE_SOURCE | ROLE_DFP);
+		}
 		return;
 	}
 	v = c->ops->usb_present(c->ctx);

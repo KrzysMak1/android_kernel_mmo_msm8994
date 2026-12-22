@@ -91,8 +91,11 @@ void uc120_pd_rx(struct uc120_core *c, int len)
  */
 static bool uc120_pd_alive(struct uc120_core *c)
 {
+	/* a dead PHY reads "no events": ask it something with an answer */
+	if (!c->io_err)
+		uc120_rd_role(c);
 	uc120_source_check(c);
-	if (c->vbus_on && !c->blocked)
+	if (c->vbus_on && !c->off_failed)
 		c->ops->watchdog(c->ctx, true);
 	return !(c->io_err || c->ev_detach || c->pd.hard_reset_rx ||
 		 c->ev_attach == TC_UFP_DFP ||
