@@ -1,0 +1,61 @@
+Talkman #34 legacy ashmem smoke
+===============================
+
+This is a test of the existing ashmem driver and its native and compat ioctl
+entry points. It adds no kernel feature and changes no product configuration.
+The only tested operation uses an owned, one-page region with a valid name and
+size. An existing shared writer initializes it, lowers the protection mask to
+PROT_READ, and updates one byte. A forked child discards its inherited writer,
+maps its own shared read-only view, and checks both bytes.
+
+Provenance
+----------
+Public base: 7aebf7f086b494d268b4b6468c3ea50892eb7296 (#34)
+Base tree:   44a16558c6d84a3202a15c7f360859a8133f8b59
+Public ashmem UAPI blob: 7797439756c134c5a89b64fbcec70efd702688d9
+Test-only generic QEMU Image SHA-256:
+9b7bb1c9424c07010d6f7e3a269160f18c58d59405b3b711fd62af5196fd0f4b
+
+Run on a generic QEMU guest only
+--------------------------------
+Use the retained exact-base virtual Image with ARM64, COMPAT, STAGING,
+ANDROID, ASHMEM, SHMEM, DEVTMPFS and compressed initramfs support. This
+is not the Talkman boot image. Use static AArch64/AArch32 C toolchains
+and the host gen_init_cpio from the kernel build. No phone is needed.
+
+With KERNEL pointing to the exact checkout, OUT to a fresh scratch
+directory, IMAGE to that retained Image, and CC64/CC32/GEN_INIT_CPIO to
+the target compilers and host tool, run from this fixture's directory:
+
+mkdir -p "$OUT/pinned/linux"
+git -C "$KERNEL" show 7aebf7f086b494d268b4b6468c3ea50892eb7296:include/uapi/linux/ashmem.h \
+  > "$OUT/pinned/linux/ashmem.h"
+test "$(git hash-object "$OUT/pinned/linux/ashmem.h")" = 7797439756c134c5a89b64fbcec70efd702688d9
+"$CC64" -static -O2 -Wall -Wextra -Werror -I"$OUT/pinned" -march=armv8-a \
+  talkman_smoke.c -o "$OUT/arm64"
+"$CC32" -static -O2 -Wall -Wextra -Werror -I"$OUT/pinned" \
+  -march=armv7-a -marm -mfloat-abi=hard -mfpu=vfpv3-d16 talkman_smoke.c -o "$OUT/arm"
+file "$OUT/arm64" "$OUT/arm"
+touch -m -d @0 "$OUT/arm64" "$OUT/arm"
+cat > "$OUT/init.list" <<EOF
+dir /dev 0755 0 0
+nod /dev/console 0600 0 0 c 5 1
+nod /dev/kmsg 0600 0 0 c 1 11
+file /init $OUT/arm64 0755 0 0
+file /arm-client $OUT/arm 0755 0 0
+EOF
+"$GEN_INIT_CPIO" -t 0 "$OUT/init.list" | gzip -n > "$OUT/init.cpio.gz"
+qemu-system-aarch64 -accel tcg -machine virt,gic-version=2 -cpu cortex-a53 \
+  -m 256M -smp 2 -nic none -display none -monitor stdio -no-reboot \
+  -serial "file:$OUT/guest.log" -kernel "$IMAGE" -initrd "$OUT/init.cpio.gz" \
+  -append 'console=ttyAMA0 earlyprintk=pl011,0x9000000 keep_bootcon rdinit=/init enforcing=1 panic=3'
+
+Tail guest.log separately; expect ASHMEM ARM64 PASS, ASHMEM ARM32 PASS,
+and ASHMEM ABI PAIR PASS. PID 1 parks so the host can collect output.
+Quit only this QEMU instance after all markers (the recorded runner sent
+QMP quit). This is not a guest clean shutdown.
+
+The fixture uses the kernel's plain /dev/ashmem on generic devtmpfs.
+It does not emulate Android ueventd or test Android labels, Android
+SharedMemory/Bitmap end-to-end, or a physical phone. The normal Android
+R2 ueventd duplicate and file-context mapping are verified in source only.
