@@ -768,6 +768,45 @@ not disable gates, change charging behavior, or infer actual USB
 data from charging or a manifest. No live ADB or hardware test is
 documented here.
 
+### Full-socket identity and stock policy enforcement
+
+[Draft #38](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/38)
+adds genuine optional ARM64/AArch32 `SO_COOKIE` and the same opaque
+identity in existing diagnostic paths for full sockets. The normal
+per-socket socket ID is atomically assigned, reset on a new socket
+or clone, and excludes zero and the diagnostic wildcard. Request/TIME_WAIT
+diagnostics and permissions are unchanged. ARM64 and AArch32 paired
+QEMU passed ordinary own UDP/TCP, repeated/duplicate/concurrent get,
+reopen, fork/inherit/accept, and exact owned TCP diagnostic matches.
+The exact amended kernel with the option disabled returned the original
+unavailable result on both ABIs. The enabled guest also retained the
+ordinary PIDFD/epoll2 and readonly VFAT checks.
+
+The exact public #38 source tree `6caf178ec8a2c89325f6ed56ca973a3083ca8058`
+at `d64881588082650c52c76206b80f88a619863ca9` built full opt-in and
+stock-off mmo products with the same 17 modules and exactly unchanged
+Talkman/Cityman DTBs. The default-disabled configuration exposes no
+new cookie symbols. No image release, Android boot, or physical result.
+
+R2's [ordinary netd tagging path](https://android.googlesource.com/platform/packages/modules/Connectivity/+/refs/tags/android-17.0.0_r2/bpf/netd/BpfHandler.cpp#583)
+needs the cookie to key per-socket accounting. The BPF helper and
+production attach/loader path are separate; #38 does not add helper 46
+or claim that attached filters see an owned socket or that R2 Netd runs.
+
+R2's SELinux toolchain and the vendor kernel have the same maximum
+numerical policy format (30), but the formats and enforcement are not
+therefore equivalent. The R2 platform policy uses netlink extended
+permissions; this old kernel's ioctl-only extended permission
+implementation does not establish those semantics. A genuine
+[modern kernel implementation](https://android.googlesource.com/kernel/common/+/2f3e382098ef130bec6414b2defdd53252d32848/security/selinux/)
+has coordinated capability, parser, class and enforcement handling.
+A parser-only acceptance or fake capability bit would not preserve
+the stock rules. Keep this on hold until faithful full semantics can
+be proved. Positively observed enforcing mode in a bare QEMU guest
+without the Android policy is not a successful load/enforcement of
+the R2 policy. No permissive mode, policy override, skipped verification
+or weakened protection is an acceptance path.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
