@@ -36,6 +36,14 @@ $(TALKMAN_HILL_DTB): $(TALKMAN_COMPAT_DIR)/talkman-camera-duke.dtb $(TALKMAN_COM
 	DTC=$(objtree)/scripts/dtc/dtc sh $(TALKMAN_COMPAT_DIR)/make-talkman-hill-dtb.sh $< $@
 DTB_OBJS := $(TALKMAN_HILL_DTB) $(TALKMAN_COMPAT_DIR)/cityman-preserved.dtb
 endif
+# Talkman USB-C variant: UC120 Type-C PHY added to the Talkman DTB (off by
+# default, needs CONFIG_USB_TYPEC_UC120 to do anything).
+ifeq ($(TALKMAN_USBC),1)
+TALKMAN_USBC_DTB := $(obj)/talkman-usbc.dtb
+$(TALKMAN_USBC_DTB): $(firstword $(DTB_OBJS)) $(TALKMAN_COMPAT_DIR)/make-talkman-usbc-dtb.py FORCE
+	python3 $(TALKMAN_COMPAT_DIR)/make-talkman-usbc-dtb.py $(objtree)/scripts/dtc/dtc $< $@
+DTB_OBJS := $(TALKMAN_USBC_DTB) $(TALKMAN_COMPAT_DIR)/cityman-preserved.dtb
+endif
 quiet_cmd_talkman_compat = CAT     $@
       cmd_talkman_compat = (cd $(TALKMAN_COMPAT_DIR) && sha256sum -c SHA256SUMS) && cat $(obj)/Image.gz $(DTB_OBJS) > $@
 endif
