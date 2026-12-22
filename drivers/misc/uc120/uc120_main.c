@@ -75,6 +75,8 @@ struct uc120 {
 	u8 *tx, *rx;			/* DMA safe */
 };
 
+static unsigned int cal_count;	/* "calibration" given: it wins over DT */
+
 static struct uc120 *uc120_dev;
 
 static void uc120_wake(void)
@@ -105,6 +107,9 @@ module_param_cb(mode, &uc120_mode_ops, &params.mode, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(mode, "0 off, 1 read CC, 2 input current limit, 3 USB host, 4 USB PD");
 module_param_named(monitor_init, params.monitor_init, bool, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(monitor_init, "mode 1 also initialises the PHY (volatile registers)");
+module_param_array_named(calibration, params.cal, byte, &cal_count,
+			 S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(calibration, "10 bytes for this PHY (DPP: MMO/ice5lp_2k_cal.bin, bytes 1-10), used at the next init");
 module_param_named(max_input_ma, params.max_input_ma, uint, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(max_input_ma, "ceiling of the input current limit, at most 1500");
 module_param_named(vconn, params.vconn, bool, S_IRUGO | S_IWUSR);
@@ -519,7 +524,8 @@ static int uc120_probe(struct spi_device *spi)
 	if (rc)
 		return rc;
 
-	if (of_property_read_u8_array(np, "microsoft,calibration", params.cal,
+	if (cal_count != sizeof(params.cal) &&
+	    of_property_read_u8_array(np, "microsoft,calibration", params.cal,
 				      sizeof(params.cal)))
 		memcpy(params.cal, nominal, sizeof(params.cal));
 
