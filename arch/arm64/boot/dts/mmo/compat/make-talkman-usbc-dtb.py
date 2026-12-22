@@ -92,6 +92,9 @@ for name in ("qcom,use-bam", "qcom,shared"):
 for name in ("qcom,gpio-mosi", "qcom,gpio-miso", "qcom,bam-consumer-pipe-index",
              "qcom,bam-producer-pipe-index"):
     spi = spi.replace(once(r"\n\t+%s = <[^>]*>;" % name, spi).group(0), "")
+# Both states keep the SPI function, as the cityman tree does: the driver
+# selects "spi_sleep" after one idle second (runtime suspend), and the vendor
+# sleep groups would turn CS into a floating input towards the FPGA.
 for name in ("pinctrl-0", "pinctrl-1"):
     old = once(r"%s = <[^>]*>;" % name, spi).group(0)
     spi = spi.replace(old, "%s = <%s>;\n%s\tqcom,use-pinctrl;" % (name, pins, ind)
