@@ -221,12 +221,14 @@ static int uc120_wanted_limit(struct uc120_core *c)
 	ma = uc120_rp_ma(c->rp);
 	if (ma > max)
 		ma = max;
-	/* a PD contract can only lower it */
-	if (c->pd.contract && c->pd.sink_ma > 0) {
-		if (ma ? c->pd.sink_ma < ma : c->pd.sink_ma < 500)
-			ma = c->pd.sink_ma;
-	}
-	return ma > max ? max : ma;
+	/*
+	 * A PD contract can only lower it, also where Rp says nothing and the
+	 * charger detection might take more than was agreed.
+	 */
+	if (c->pd.contract && c->pd.sink_ma > 0 &&
+	    c->pd.sink_ma < (ma ? ma : max))
+		ma = c->pd.sink_ma;
+	return ma;
 }
 
 void uc120_apply_limit(struct uc120_core *c)
