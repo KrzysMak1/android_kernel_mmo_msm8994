@@ -1112,6 +1112,42 @@ Tested production tree `f846541fa035ef0932e218c46b98ab069c7adddb`;
 public adds only compile-only layout test/README. No device, Android
 product boot, image publication or merge.
 
+### Additional ordinary compatibility gates after #42
+
+On the exact #42 generic test kernel (not the mmo product), ordinary
+POSIX record locks on an owned synthetic SQLite-range file were checked
+independently of Android: same unprivileged user, parent and child,
+F_GETLK/F_SETLK conflict discovery, release/reacquire and unchanged
+file bytes passed on ARM64 and AArch32. A normal private-directory
+FileObserver-style create/write/rename/delete/watch-removal test
+also passed on both ABIs. These are existing interfaces; neither
+requires a new kernel change. Actual SQLite and Android framework
+execution remain untested.
+
+Stock R2 Perfetto is a separate tracing compatibility issue.
+Its exact [build configuration](https://android.googlesource.com/platform/build/+/db2af4273fbe327f4d082f92e42193fbbedc3d1b/target/product/base_system.mk)
+installs traced/probes and enables tracing by default. The
+[shared-memory allocation path](https://android.googlesource.com/platform/external/perfetto/+/9f9ef477f2ab289a2ac8dfb69dc9d10014c258c7/src/tracing/ipc/posix_shared_memory.cc)
+requires ordinary memfd sizing and seals already present in the
+kernel. Its [memfd helper](https://android.googlesource.com/platform/external/perfetto/+/9f9ef477f2ab289a2ac8dfb69dc9d10014c258c7/src/tracing/ipc/memfd.cc#50)
+rejects pre-3.17 versions before probing the actual syscall. Adding
+another seal would not solve this stock userspace gate. This is a
+source-confirmed compatibility limitation when that normal tracing
+path is reached, not a measured boot failure. No version, service,
+or protection change is made.
+
+The ordinary Bluetooth LED output direction is not yet a completed
+stage. R2 handles current UHID_OUTPUT while the old generic LED path
+emits UHID_OUTPUT_EV. A narrowly scoped possible upstream-inspired
+worker adaptation was reviewed against the old generic driver
+startup/teardown ordering, but an ordinary synthetic LED-only
+generic-guest fixture showed the first state transition and legacy
+output, then the second state change without its corresponding
+output within the normal timeout. No input key reports, live
+devices or host input were involved. The cause was not established;
+no valid paired baseline, implementation or draft for this stage.
+No SET_REPORT or physical Bluetooth support is inferred.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
