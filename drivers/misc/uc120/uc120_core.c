@@ -231,7 +231,7 @@ static int uc120_wanted_limit(struct uc120_core *c)
 
 void uc120_apply_limit(struct uc120_core *c)
 {
-	int ma = uc120_wanted_limit(c), rc;
+	int ma = uc120_wanted_limit(c), back = 0, rc;
 
 	if (ma == c->limit_ma)
 		return;
@@ -239,7 +239,10 @@ void uc120_apply_limit(struct uc120_core *c)
 		rc = c->ops->get_cc_limit(c->ctx);
 		c->limit_prev = rc < 0 ? 0 : rc;
 	}
-	rc = c->ops->set_cc_limit(c->ctx, ma ? ma : c->limit_prev);
+	/* what was there before belongs to a partner: gone, so is its limit */
+	if (!ma && c->ops->usb_present(c->ctx) == 1)
+		back = c->limit_prev;
+	rc = c->ops->set_cc_limit(c->ctx, ma ? ma : back);
 	if (rc) {
 		uc120_log(c, "input current limit not set: %d\n", rc);
 		return;		/* try again at the next step */

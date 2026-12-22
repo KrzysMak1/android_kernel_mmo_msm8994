@@ -387,7 +387,10 @@ static int uc120_op_set_host(void *ctx, bool on)
 	return uc120_usb_set(ctx, POWER_SUPPLY_PROP_USB_OTG, on ? 2 : 0);
 }
 
-/* -1 gives back the value found before the first call */
+/*
+ * -1 gives back the value found before the first call, unless the source of
+ * it is gone: then the "usb" supply is left with no current at all.
+ */
 static int uc120_op_host_charge(void *ctx, int ma)
 {
 	struct uc120 *uc = ctx;
@@ -396,7 +399,7 @@ static int uc120_op_host_charge(void *ctx, int ma)
 	if (ma < 0) {
 		if (uc->saved_ua < 0)
 			return 0;
-		ua = uc->saved_ua;
+		ua = uc120_op_usb_present(uc) == 1 ? uc->saved_ua : 0;
 	} else {
 		if (uc->saved_ua < 0) {
 			rc = uc120_usb_get(uc, POWER_SUPPLY_PROP_CURRENT_MAX);
