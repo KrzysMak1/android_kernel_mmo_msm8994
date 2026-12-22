@@ -773,7 +773,7 @@ documented here.
 [Draft #38](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/38)
 adds genuine optional ARM64/AArch32 `SO_COOKIE` and the same opaque
 identity in existing diagnostic paths for full sockets. The normal
-per-socket socket ID is atomically assigned, reset on a new socket
+per-socket ID is atomically assigned, reset on a new socket
 or clone, and excludes zero and the diagnostic wildcard. Request/TIME_WAIT
 diagnostics and permissions are unchanged. ARM64 and AArch32 paired
 QEMU passed ordinary own UDP/TCP, repeated/duplicate/concurrent get,
@@ -806,6 +806,42 @@ be proved. Positively observed enforcing mode in a bare QEMU guest
 without the Android policy is not a successful load/enforcement of
 the R2 policy. No permissive mode, policy override, skipped verification
 or weakened protection is an acceptance path.
+
+### File-descriptor range handling for an R2 production caller
+
+The ordinary R2
+[CLAT launcher](https://android.googlesource.com/platform/packages/modules/Connectivity/+/refs/tags/android-17.0.0_r2/service/jni/com_android_server_connectivity_ClatCoordinator.cpp#421)
+uses `POSIX_SPAWN_CLOEXEC_DEFAULT` when an IPv6-only network requires
+CLAT. The tagged
+[Bionic spawn implementation](https://android.googlesource.com/platform/bionic/+/refs/tags/android-17.0.0_r2/libc/bionic/spawn.cpp#155)
+has a direct `close_range(..., CLOSE_RANGE_CLOEXEC)` call before the
+normal descriptor actions and no alternate syscall when unavailable.
+This is a demonstrated normal consumer, not a universal boot check.
+
+[Draft #39](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/39)
+implements real opt-in syscall 436 on ARM64 and AArch32, keeping the
+other 441 slots unchanged. The ordinary close, close-on-exec,
+UNSHARE and combined flags were each tested with owned files and
+processes in QEMU. The retained #39 baseline uses the existing full
+fdtable copy during unshare and does not claim modern bounded-tail
+resource behavior. The full #39 enabled product also compiled.
+
+[Draft #40](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/40)
+is a separate checked improvement: when immediate UNSHARE close
+covers the entire source tail, the old table's lock-protected snapshot
+copies only the aligned retained prefix. The allocation-summary bitmap
+is extended with clean padding. Existing dup_fd callers, a finite
+range not covering the tail, and CLOEXEC keep the full operation.
+An actual ordinary owned descriptor reuse test at the bitmap boundary
+passed on both ABIs, along with the general on/off fixture.
+
+The exact public #40 source tree `6115a9aee31eb007b158cd013a8c8b64905af524`
+at `7ad3cef8f528251081ef42214ba77105c7917dc5` built full opt-in
+and stock-off mmo products with the same 17 modules and identical two DTBs.
+Off retains the unavailable syscall alias. The final cumulative QEMU
+image also retained the earlier SO_COOKIE, ordinary pidfd and epoll2,
+and VFAT checks. No real CLAT, Android boot, phone, current modem
+function, or other hardware acceptance is inferred from this.
 
 ## Mandatory hardware parity gate
 
