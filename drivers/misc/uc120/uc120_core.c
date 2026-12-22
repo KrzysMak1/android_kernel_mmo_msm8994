@@ -222,11 +222,14 @@ static int uc120_wanted_limit(struct uc120_core *c)
 	if (ma > max)
 		ma = max;
 	/*
-	 * A PD contract can only lower it, also where Rp says nothing and the
-	 * charger detection might take more than was agreed.
+	 * A PD contract can only lower it. Where Rp says nothing that is
+	 * measured against what charger detection takes, which may be more
+	 * than was agreed and must not be raised to the contract either.
 	 */
+	if (!c->limit_ma)
+		c->draw_prev = c->ops->draw_ma(c->ctx);
 	if (c->pd.contract && c->pd.sink_ma > 0 &&
-	    c->pd.sink_ma < (ma ? ma : max))
+	    c->pd.sink_ma < (ma ? ma : c->draw_prev))
 		ma = c->pd.sink_ma;
 	return ma;
 }

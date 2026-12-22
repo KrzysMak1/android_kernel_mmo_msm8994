@@ -269,6 +269,13 @@ static int uc120_op_set_cc_limit(void *ctx, int ma)
 	return uc120_usb_set(ctx, POWER_SUPPLY_PROP_INPUT_CURRENT_MAX, ma);
 }
 
+static int uc120_op_draw_ma(void *ctx)
+{
+	int ua = uc120_usb_get(ctx, POWER_SUPPLY_PROP_CURRENT_MAX);
+
+	return ua < 0 ? ua : ua / 1000;
+}
+
 /* vbus_lock held */
 static int __uc120_vbus_off(struct uc120 *uc)
 {
@@ -495,6 +502,7 @@ static const struct uc120_ops uc120_ops = {
 	.vbus_uv	= uc120_op_vbus_uv,
 	.get_cc_limit	= uc120_op_get_cc_limit,
 	.set_cc_limit	= uc120_op_set_cc_limit,
+	.draw_ma	= uc120_op_draw_ma,
 	.vbus_set	= uc120_op_vbus_set,
 	.vbus_switch	= uc120_op_vbus_switch,
 	.vconn_supply	= uc120_op_vconn_supply,

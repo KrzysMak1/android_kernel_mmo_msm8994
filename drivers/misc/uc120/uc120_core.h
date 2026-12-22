@@ -120,6 +120,8 @@ struct uc120_ops {
 	/* Type-C input current override of the USB controller, 0 = none */
 	int (*get_cc_limit)(void *ctx);
 	int (*set_cc_limit)(void *ctx, int ma);
+	/* what the charger takes from the port right now, mA */
+	int (*draw_ma)(void *ctx);
 	/* OTG boost */
 	int (*vbus_set)(void *ctx, bool on);
 	/* PMI8994 GPIO 5, as tyc drives it in the DFP role */
@@ -206,6 +208,7 @@ struct uc120_core {
 
 	int limit_ma;		/* our input current override, 0 none */
 	int limit_prev;
+	int draw_prev;		/* drawn without a limit of ours, mA */
 
 	/* source and host */
 	bool vbus_on, vconn_on, switch_on;
