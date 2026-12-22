@@ -1521,6 +1521,62 @@ versioned arguments and process/PID-fd lifetime semantics, not
 advertising a one-shape implementation. No patch or runtime
 experiment in this area.
 
+### Draft #45: actual `MemAvailable` reporting and R2 ordinary API
+
+[Draft #45](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/45),
+`57e67dda7b15f61e1937e657d3aa6d373ac201b6`, is an optional,
+default-off read-only report, based on authentic upstream changes
+[34e431b0](https://github.com/torvalds/linux/commit/34e431b0ae398fc54ea69ff85ec700722c9da773)
+and [84ad5802](https://github.com/torvalds/linux/commit/84ad5802a33a4964a49b8f7d24d80a214a096b19).
+The existing real allocator reserves, file LRUs, slab counts and low marks
+are used; no allocator, reclaim, policy, security, or hardware code changed.
+R2 framework `008444ab4b0b846a884dcbe6de97d8d5cd4e7451` uses that key
+for ordinary ActivityManager.MemoryInfo.availMem; actual R2 libmeminfo source
+leaves zero when it is absent. This is a reporting fix, not a boot or LMKD fix.
+Same genuine API37 Bionic static ARM64/AArch32 UID65534 fixture shows absent
+on pristine #44 runtime-equivalent #43 and candidate OFF, exactly one
+positive, page-aligned kB field after MemFree on ON, other names/order
+identical. Quiet generic result 222996/222948 kB of 238892 kB (separate
+snapshots); clean isolated QEMU exits, all 14 previous normal regression
+tests PASS on ON. Both full stock and opt-in mmo builds passed; only one
+new optional config item, all 17 previous module paths and both ordered FDT
+bytes preserved. No Android product image or phone testing. The full
+`RssAnon/RssFile/RssShmem` split is separately HOLD: mixed old per-mm
+file/shmem accounting requires genuine upstream lifecycle accounting, not
+renamed or fabricated counters. The ordinary R2 memory consumer exists,
+but a partial split is not full compatibility.
+
+### Actual private HAL1 source-object progress, not installed camera
+
+Verified real R2 native_handle.cpp Bionic same-ABI and two-way ARM64↔A32
+private synthetic two-descriptor transfer, ordered own FD lifetimes and
+92-byte explicitly serialized scalar metadata; not real HIDL/ION or
+gralloc, camera or display. Separately all nine actual HAL1 QCamera2
+translation units in the pinned Talkman public device tree
+`baccc18e6f9352a66cc8651234cbcf8fc5bf80ec` compiled as ELF32 ARM with
+real R2 Clang/API37 and vendor-available common-helper. Private source
+only (no public device edit): scoped helper CameraParameters/Size and
+45 equivalent String8 c_str replacements, one empty replacement; five
+other source TUs identical. Real #44 selected generated CAF media/V4L2/ION
+headers byte-identical with dependency manifest, real ARM32 Bionic
+standard headers; raw full old UAPI export ahead of Bionic instead produced
+a real sigaction conflict. This allowlisted context is not full historical
+Soong generated_kernel_headers integration. Authentic 136 CameraParameters
+references satisfied by vendor helper; actual partial `ld.lld -r` with
+all nine objects and helper succeeded, SHA256
+`78918c52992336ba59816ef399884f73cef92b8c739e35c393fc519f956d4b19`;
+167 other unresolved external references remain. No full final HAL shared
+link, provider registration, vendor tags, ION allocation/import, real
+camera or hardware tests. In the actual R2 HAL1 HIDL wrapper, returned
+native handles are duplicated before HAL close/delete, whereas local old
+producer's FD is owned by ION allocation and its envelope is delete-only.
+The selected legacy Clark batch metadata type vs VideoNativeHandleMetadata
+is a separate layout and ownership test gate; not changed or assumed safe.
+FUSE cloned worker FD is optional with real R2 libfuse fallback to original
+session FD; #44 disconnects the whole session on release, so do not import
+only the clone ioctl without its true full upstream 4.2 lifetime/queue
+series. All mandatory same-device gates below remain.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
