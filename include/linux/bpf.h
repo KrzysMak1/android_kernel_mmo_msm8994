@@ -10,6 +10,7 @@
 #include <uapi/linux/bpf.h>
 #include <linux/workqueue.h>
 #include <linux/file.h>
+#include <linux/fs.h>
 #include <linux/percpu.h>
 #include <linux/err.h>
 
@@ -348,6 +349,13 @@ void __bpf_prog_uncharge(struct user_struct *user, u32 pages);
 struct bpf_map *bpf_map_get_with_uref(u32 ufd);
 struct bpf_map *__bpf_map_get(struct fd f);
 struct bpf_map *bpf_map_inc(struct bpf_map *map, bool uref);
+
+static inline bool bpf_map_file_rw(const struct file *file)
+{
+	return (file->f_mode & (FMODE_READ | FMODE_WRITE)) ==
+	       (FMODE_READ | FMODE_WRITE);
+}
+
 void bpf_map_put_with_uref(struct bpf_map *map);
 void bpf_map_put(struct bpf_map *map);
 void bpf_sk_storage_free(struct sock *sk);

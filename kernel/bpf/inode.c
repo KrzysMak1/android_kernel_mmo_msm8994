@@ -66,7 +66,7 @@ static void *bpf_fd_probe_obj(u32 ufd, enum bpf_type *type)
 
 	*type = BPF_TYPE_MAP;
 	raw = bpf_map_get_with_uref(ufd);
-	if (IS_ERR(raw)) {
+	if (IS_ERR(raw) && PTR_ERR(raw) == -EINVAL) {
 		*type = BPF_TYPE_PROG;
 		raw = bpf_prog_get(ufd);
 	}

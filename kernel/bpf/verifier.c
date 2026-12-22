@@ -3532,6 +3532,16 @@ static int replace_map_fd_with_map_ptr(struct bpf_verifier_env *env)
 				return PTR_ERR(map);
 			}
 
+			/* The program keeps only the map, not the access mode
+			 * of this descriptor, so helpers would sidestep it.
+			 */
+			if (!bpf_map_file_rw(f.file)) {
+				verbose("fd %d does not reference a read/write bpf_map\n",
+					insn->imm);
+				fdput(f);
+				return -EPERM;
+			}
+
 			err = check_map_prog_compatibility(map, env->prog);
 			if (err) {
 				fdput(f);

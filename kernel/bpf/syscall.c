@@ -493,6 +493,7 @@ struct bpf_map *bpf_map_inc(struct bpf_map *map, bool uref)
 	return map;
 }
 
+/* Used for pinning: a fresh pin must not widen a restricted descriptor. */
 struct bpf_map *bpf_map_get_with_uref(u32 ufd)
 {
 	struct fd f = fdget(ufd);
@@ -501,6 +502,10 @@ struct bpf_map *bpf_map_get_with_uref(u32 ufd)
 	map = __bpf_map_get(f);
 	if (IS_ERR(map))
 		return map;
+	if (!bpf_map_file_rw(f.file)) {
+		fdput(f);
+		return ERR_PTR(-EPERM);
+	}
 
 	map = bpf_map_inc(map, true);
 	fdput(f);
@@ -541,7 +546,7 @@ static int map_lookup_elem(union bpf_attr *attr)
 	if (IS_ERR(map))
 		return PTR_ERR(map);
 
-	if (!f.file->f_op->aio_read && !f.file->f_op->read) {
+	if (!(f.file->f_mode & FMODE_READ)) {
 		err = -EPERM;
 		goto err_put;
 	}
@@ -622,7 +627,7 @@ static int map_update_elem(union bpf_attr *attr)
 	if (IS_ERR(map))
 		return PTR_ERR(map);
 
-	if (!f.file->f_op->aio_write && !f.file->f_op->write) {
+	if (!(f.file->f_mode & FMODE_WRITE)) {
 		err = -EPERM;
 		goto err_put;
 	}
@@ -707,7 +712,7 @@ static int map_delete_elem(union bpf_attr *attr)
 	if (IS_ERR(map))
 		return PTR_ERR(map);
 
-	if (!f.file->f_op->aio_write && !f.file->f_op->write) {
+	if (!(f.file->f_mode & FMODE_WRITE)) {
 		err = -EPERM;
 		goto err_put;
 	}
@@ -761,7 +766,7 @@ static int map_get_next_key(union bpf_attr *attr)
 	if (IS_ERR(map))
 		return PTR_ERR(map);
 
-	if (!f.file->f_op->aio_read && !f.file->f_op->read) {
+	if (!(f.file->f_mode & FMODE_READ)) {
 		err = -EPERM;
 		goto err_put;
 	}
