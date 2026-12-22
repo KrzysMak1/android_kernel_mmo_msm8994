@@ -111,6 +111,7 @@ enum bpf_cmd {
 	BPF_OBJ_GET,
 	/* Keep the upstream command number; slots 8 through 14 are absent. */
 	BPF_OBJ_GET_INFO_BY_FD = 15,
+	BPF_MAP_FREEZE = 23,
 };
 
 enum bpf_map_type {
@@ -140,6 +141,9 @@ enum bpf_prog_type {
 
 /* Creation flag required by BPF_MAP_TYPE_LPM_TRIE. */
 #define BPF_F_NO_PREALLOC	(1U << 0)
+
+/* Creation flag: reject BPF program writes to an ARRAY map. */
+#define BPF_F_RDONLY_PROG	(1U << 7)
 
 struct bpf_lpm_trie_key {
 	__u32 prefixlen;		/* Bit count in the network-order data below. */

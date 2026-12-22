@@ -658,6 +658,10 @@ static int check_mem_access(struct verifier_env *env, u32 regno, int off,
 	}
 
 	if (state->regs[regno].type == PTR_TO_MAP_VALUE) {
+		if (t == BPF_WRITE && bpf_map_prog_readonly(state->regs[regno].map_ptr)) {
+			verbose("write into program-readonly map forbidden\n");
+			return -EACCES;
+		}
 		err = check_map_access(env, regno, off, size);
 		if (!err && t == BPF_READ && value_regno >= 0)
 			mark_reg_unknown_value(state->regs, value_regno);
@@ -878,6 +882,13 @@ static int check_call(struct verifier_env *env, int func_id)
 	err = check_func_arg(env, BPF_REG_5, fn->arg5_type, &map);
 	if (err)
 		return err;
+
+	if (map && bpf_map_prog_readonly(map) &&
+	    (func_id == BPF_FUNC_map_update_elem ||
+	     func_id == BPF_FUNC_map_delete_elem)) {
+		verbose("mutating helper on program-readonly map forbidden\n");
+		return -EACCES;
+	}
 
 	/* reset caller saved regs */
 	for (i = 0; i < CALLER_SAVED_REGS; i++) {

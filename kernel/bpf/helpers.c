@@ -60,6 +60,8 @@ static u64 bpf_map_update_elem(u64 r1, u64 r2, u64 r3, u64 r4, u64 r5)
 
 	WARN_ON_ONCE(!rcu_read_lock_held());
 
+	if (bpf_map_prog_readonly(map))
+		return -EPERM;
 	return map->ops->map_update_elem(map, key, value, r4);
 }
 
@@ -80,6 +82,8 @@ static u64 bpf_map_delete_elem(u64 r1, u64 r2, u64 r3, u64 r4, u64 r5)
 
 	WARN_ON_ONCE(!rcu_read_lock_held());
 
+	if (bpf_map_prog_readonly(map))
+		return -EPERM;
 	return map->ops->map_delete_elem(map, key);
 }
 
