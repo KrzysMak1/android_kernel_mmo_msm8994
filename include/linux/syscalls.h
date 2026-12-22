@@ -633,6 +633,8 @@ asmlinkage long sys_epoll_pwait(int epfd, struct epoll_event __user *events,
 				const sigset_t __user *sigmask,
 				size_t sigsetsize);
 struct epoll_pwait2_timeout;
+asmlinkage long sys_close_range(unsigned int first, unsigned int last,
+			       unsigned int flags);
 asmlinkage long sys_epoll_pwait2(int epfd, struct epoll_event __user *events,
 				 int maxevents,
 				 const struct epoll_pwait2_timeout __user *timeout,

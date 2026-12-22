@@ -22,6 +22,10 @@
 #include <linux/spinlock.h>
 #include <linux/rcupdate.h>
 #include <linux/workqueue.h>
+#ifdef CONFIG_TALKMAN_CLOSE_RANGE
+#include <linux/bitmap.h>
+#include <uapi/linux/close_range.h>
+#endif
 
 int sysctl_nr_open __read_mostly = 1024*1024;
 int sysctl_nr_open_min = BITS_PER_LONG;
@@ -670,6 +674,51 @@ out_unlock:
 	spin_unlock(&files->file_lock);
 	return -EBADF;
 }
+
+#ifdef CONFIG_TALKMAN_CLOSE_RANGE
+/* Keep using the 3.10 file-table ownership and close primitives. */
+SYSCALL_DEFINE3(close_range, unsigned int, first, unsigned int, last,
+		unsigned int, flags)
+{
+	struct files_struct *files = current->files;
+	struct files_struct *private = NULL;
+	struct fdtable *fdt;
+	int error;
+
+	if (flags & ~(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC))
+		return -EINVAL;
+	if (first > last)
+		return -EINVAL;
+
+	if ((flags & CLOSE_RANGE_UNSHARE) && atomic_read(&files->count) > 1) {
+		/* Copy the complete table; omit the newer tail-copy optimization. */
+		private = dup_fd(files, &error);
+		if (!private)
+			return error;
+		files = private;
+	}
+
+	spin_lock(&files->file_lock);
+	fdt = files_fdtable(files);
+	last = min(last, fdt->max_fds - 1);
+	if ((flags & CLOSE_RANGE_CLOEXEC) && first <= last)
+		bitmap_set(fdt->close_on_exec, first, last - first + 1);
+	spin_unlock(&files->file_lock);
+
+	if (!(flags & CLOSE_RANGE_CLOEXEC)) {
+		while (first <= last) {
+			/* __close_fd() takes file_lock and drops it before filp_close(). */
+			__close_fd(files, first++);
+			cond_resched();
+		}
+	}
+
+	/* Publish the finished table, even when the range hit no open FDs. */
+	if (private)
+		reset_files_struct(private);
+	return 0;
+}
+#endif
 
 void do_close_on_exec(struct files_struct *files)
 {

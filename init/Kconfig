@@ -1518,6 +1518,15 @@ config EPOLL_PWAIT2
 	  AArch32 compatibility tasks. Existing epoll interfaces are kept.
 	  Leave this disabled unless testing a userspace that requires it.
 
+config TALKMAN_CLOSE_RANGE
+	bool "Optional close_range() support (ARM64)"
+	depends on ARM64
+	default n
+	help
+	  Add close_range(), including CLOSE_RANGE_CLOEXEC and
+	  CLOSE_RANGE_UNSHARE, for ARM64 and AArch32 compatibility tasks.
+	  Leave this disabled unless a userspace build requires it.
+
 config SIGNALFD
 	bool "Enable signalfd() system call" if EXPERT
 	select ANON_INODES

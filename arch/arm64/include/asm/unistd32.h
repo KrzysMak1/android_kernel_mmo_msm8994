@@ -796,6 +796,30 @@ __SYSCALL(__NR_memfd_create, sys_memfd_create)
 #define __NR_bpf 386
 __SYSCALL(__NR_bpf, sys_bpf)
 
+#ifdef __ASSEMBLY__
+	/* The compat table is emitted in entry order, not as C initializers. */
+	.rept 37	/* 387 .. 423 */
+	.quad sys_ni_syscall
+	.endr
+#endif
+#define __NR_pidfd_send_signal 424
+__SYSCALL(__NR_pidfd_send_signal, sys_pidfd_send_signal)
+#ifdef __ASSEMBLY__
+	.rept 9		/* 425 .. 433 */
+	.quad sys_ni_syscall
+	.endr
+#endif
+#define __NR_pidfd_open 434
+__SYSCALL(__NR_pidfd_open, sys_pidfd_open)
+
+#define __NR_close_range 436
+#ifdef __ASSEMBLY__
+	.rept __NR_close_range - ((. - compat_sys_call_table) / 8)
+	.quad sys_ni_syscall
+	.endr
+#endif
+__SYSCALL(__NR_close_range, sys_close_range)
+
 #define __NR_epoll_pwait2 441
 #ifdef __ASSEMBLY__
 	/* Preserve absent entries: compat_sys_call_table is emitted in order. */
