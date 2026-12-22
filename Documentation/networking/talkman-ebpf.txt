@@ -565,3 +565,33 @@ mark zero on unmarked packets, a full-width high-bit mark set by the
 authorised owner of a private loopback sender, unchanged classic
 protocol and mark reads, rejection of mark writes/other widths, and
 unchanged SO_MARK permission. It does not configure routes or policies.
+
+Syscall-side map freezing (optional next stage)
+-----------------------------------------------
+BPF_MAP_FREEZE (command 23) takes the map fd as its only argument.
+The existing CAP_SYS_ADMIN gate applies, and the fd must have write
+access. Freeze is permanent for the map object, including existing,
+duplicate and subsequently reopened fds. Lookup and iteration keep
+their existing fd requirements; syscall updates and deletes of the
+frozen object fail with EPERM. A later freeze on an already frozen
+object fails with EPERM. A freeze that races with an admitted syscall
+writer or another freeze can fail with EBUSY, instead of claiming
+success while a syscall mutation is still in flight.
+
+This matches the syscall-side nature of map freeze. Existing BPF
+programs may still write maps where the verifier and helpers already
+permit that. Freeze does not add mmap, global-data relocations,
+program-readonly map flags, or Android loader compatibility.
+
+Android 17 R2 uses the command via libbpf when loading internal
+.rodata or .kconfig maps. Those also need BPF_F_RDONLY_PROG and
+BPF_PSEUDO_MAP_VALUE, which this stage deliberately does not provide.
+
+https://github.com/torvalds/linux/commit/87df15de441bd4add7876ef584da8cabdd9a042a
+https://github.com/gregkh/linux/blob/v6.12.41/kernel/bpf/syscall.c
+https://android.googlesource.com/platform/external/libbpf/+/99f44d5550bd814e0cebc3b7de0f5172e43e0215/src/libbpf.c
+
+Build tools/testing/selftests/bpf/talkman-map-freeze.c for both userspace
+ABIs. It uses private maps, pins and loopback sockets to test the syscall
+ABI and permission check, freeze state shared across descriptors,
+concurrent syscall writers, and unchanged BPF program writes.

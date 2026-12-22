@@ -111,6 +111,7 @@ enum bpf_cmd {
 	BPF_OBJ_GET,
 	/* Keep the upstream command number; slots 8 through 14 are absent. */
 	BPF_OBJ_GET_INFO_BY_FD = 15,
+	BPF_MAP_FREEZE = 23,
 };
 
 enum bpf_map_type {

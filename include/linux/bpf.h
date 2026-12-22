@@ -10,6 +10,7 @@
 #include <uapi/linux/bpf.h>
 #include <linux/workqueue.h>
 #include <linux/file.h>
+#include <linux/spinlock.h>
 
 struct bpf_map;
 
@@ -35,6 +36,10 @@ struct bpf_map {
 	u32 value_size;
 	u32 max_entries;
 	u32 map_flags;
+	/* Serialize syscall write admission and freezing on this object. */
+	spinlock_t write_lock;
+	u32 active_writes;
+	bool frozen;
 	const struct bpf_map_ops *ops;
 	struct work_struct work;
 };
