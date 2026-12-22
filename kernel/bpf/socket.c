@@ -116,17 +116,28 @@ sk_filter_func_proto(enum bpf_func_id func_id)
 static bool sk_filter_is_valid_access(int off, int size, enum bpf_access_type type)
 {
 	return type == BPF_READ && size == sizeof(__u32) &&
-	       off == offsetof(struct __sk_buff, len);
+	       (off == offsetof(struct __sk_buff, len) ||
+		off == offsetof(struct __sk_buff, protocol));
 }
 
 static u32 sk_filter_convert_ctx_access(int dst, int src, int off,
 					struct bpf_insn *insn)
 {
-	BUILD_BUG_ON(FIELD_SIZEOF(struct sk_buff, len) != 4);
-	if (off != offsetof(struct __sk_buff, len))
+	BUILD_BUG_ON(FIELD_SIZEOF(struct sk_buff, len) != sizeof(__u32));
+	BUILD_BUG_ON(FIELD_SIZEOF(struct sk_buff, protocol) != sizeof(__be16));
+
+	switch (off) {
+	case offsetof(struct __sk_buff, len):
+		*insn = BPF_LDX_MEM(BPF_W, dst, src, offsetof(struct sk_buff, len));
+		return 1;
+	case offsetof(struct __sk_buff, protocol):
+		/* Preserve network byte order; LDX_H zero-extends the __be16. */
+		*insn = BPF_LDX_MEM(BPF_H, dst, src,
+				    offsetof(struct sk_buff, protocol));
+		return 1;
+	default:
 		return 0;
-	*insn = BPF_LDX_MEM(BPF_W, dst, src, offsetof(struct sk_buff, len));
-	return 1;
+	}
 }
 
 static const struct bpf_verifier_ops sk_filter_ops = {

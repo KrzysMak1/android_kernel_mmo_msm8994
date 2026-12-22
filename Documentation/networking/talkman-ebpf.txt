@@ -18,9 +18,10 @@ Supported surface
   16,384 entries and 1 MiB of logical key+value payload (not resident bytes
   or a total per-user quota). The later RLIMIT_MEMLOCK accounting is absent.
 * BPF_PROG_TYPE_SOCKET_FILTER with the upstream verifier and interpreter.
-  Helpers: map lookup/update/delete. Direct context reads: only the 32-bit
-  __sk_buff.len field. Packet load instructions use the socket buffer's
-  checked accessors. No direct context writes or packet-writing helper.
+  Core helpers: map lookup/update/delete; other additions are described
+  below. Direct context reads: the 32-bit __sk_buff.len and protocol
+  fields only. Packet load instructions use the socket buffer's checked
+  accessors. No direct context writes or packet-writing helper.
 * No JIT. Instructions live in non-executable pages and must be made read-only
   after verification, before a program fd is returned. The old ARM64
   set_memory_ro implementation requires module-range virtual addresses unless
@@ -520,3 +521,26 @@ and reads the existing overflow UID from procfs. It checks sender
 socket ownership against process credentials, the unassociated UDP
 effect, and unchanged privileged loading. It does not configure user
 namespace mappings or test Android policy or physical networking.
+
+Read-only socket packet protocol (optional next stage)
+-----------------------------------------------------
+Verified socket programs can load the existing 32-bit __sk_buff.protocol
+field. The verifier converts that load to a 16-bit read of the real
+skb protocol. The interpreter zero-extends the result and preserves the
+network byte order. No other context fields or writes are added, and
+existing len reads and classic BPF's host-order SKF_AD_PROTOCOL behavior
+are unchanged.
+
+Android 17 R2 Connectivity compares this field with htons(ETH_P_IP) and
+htons(ETH_P_IPV6) to select its packet parser. This does not add the
+later header-relative copy helper, the Android program contexts or
+loader compatibility.
+
+https://github.com/gregkh/linux/blob/v5.15.180/net/core/filter.c
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/progs/netd.c
+
+Build tools/testing/selftests/bpf/talkman-skb-proto.c for both userspace
+ABIs. It uses private IPv4 loopback and UNIX datagrams, compares full
+register values and length, checks that classic BPF still uses host byte
+order, and checks that other access widths, fields and writes are still
+rejected. It does not test IPv6 runtime or physical networking.
