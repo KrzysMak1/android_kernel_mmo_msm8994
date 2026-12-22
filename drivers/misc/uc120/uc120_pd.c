@@ -85,6 +85,22 @@ void uc120_pd_rx(struct uc120_core *c, int len)
 	c->pd.qt++;
 }
 
+bool uc120_pd_spent(struct uc120_core *c)
+{
+	return c->step_msgs > UC120_PD_STEP_MSGS ||
+	       (u32)(c->ops->now_ms(c->ctx) - c->step_start) >=
+			UC120_PD_STEP_MS;
+}
+
+/* no more messages with this partner; what was agreed stays */
+void uc120_pd_off(struct uc120_core *c)
+{
+	c->pd.on = false;
+	c->pd.dr_ask = false;
+	c->pd.qh = c->pd.qt;
+	uc120_set_ctrl(c, 0, CTRL_PD_EN);
+}
+
 /*
  * Called inside every wait: a negotiation takes seconds, VBUS stays
  * watched meanwhile. False when it is pointless to go on.
@@ -97,7 +113,9 @@ static bool uc120_pd_alive(struct uc120_core *c)
 	uc120_source_check(c);
 	if (c->vbus_on && !c->off_failed)
 		c->ops->watchdog(c->ctx, true);
-	return !(c->io_err || c->ev_detach || c->pd.hard_reset_rx ||
+	return !(c->abort || uc120_mode(c) < UC120_MODE_PD ||
+		 uc120_pd_spent(c) ||
+		 c->io_err || c->ev_detach || c->pd.hard_reset_rx ||
 		 c->ev_attach == TC_UFP_DFP ||
 		 (c->state == ST_SOURCE && !c->vbus_on));
 }
@@ -149,12 +167,33 @@ static int uc120_recv(struct uc120_core *c, struct uc120_msg *m, int ms)
 		if (c->pd.qh != c->pd.qt) {
 			*m = c->pd.q[c->pd.qh % UC120_MSG_Q];
 			c->pd.qh++;
+			c->step_msgs++;
 			return 1;
 		}
 		if ((long)(end - c->ops->now_ms(c->ctx)) <= 0)
 			return 0;
 		c->ops->delay_us(c->ctx, 500);
 		uc120_poll(c);
+	}
+}
+
+/*
+ * The message of that kind within ms altogether, others are skipped: however
+ * much the partner sends, the deadline does not move.
+ */
+static int uc120_wait_msg(struct uc120_core *c, struct uc120_msg *m, int type,
+			  bool data, int ms)
+{
+	unsigned long start = c->ops->now_ms(c->ctx);
+	int left, rc;
+
+	for (;;) {
+		left = ms - (int)(u32)(c->ops->now_ms(c->ctx) - start);
+		if (left <= 0)
+			return 0;
+		rc = uc120_recv(c, m, left);
+		if (rc <= 0 || msg_is(m, type, data))
+			return rc;
 	}
 }
 
@@ -220,9 +259,7 @@ static void uc120_pr_swap_to_sink(struct uc120_core *c, bool asked)
 	c->pd.vbus_grace = (c->ops->now_ms(c->ctx) + PD_GRACE_MS) | 1;
 	if (uc120_send(c, PD_CTRL_PS_RDY, NULL, 0))
 		goto fail;
-	do {
-		rc = uc120_wait_ctrl(c, &m, 600);	/* tPSSourceOn */
-	} while (rc > 0 && !msg_is(&m, PD_CTRL_PS_RDY, false));
+	rc = uc120_wait_msg(c, &m, PD_CTRL_PS_RDY, false, 600); /* tPSSourceOn */
 	if (rc > 0) {
 		uc120_log(c, "power role swap done, now sink\n");
 		goto out;
@@ -276,9 +313,7 @@ static void uc120_sink_request(struct uc120_core *c, struct uc120_msg *caps)
 		uc120_log(c, "PD request %08x not accepted (%d)\n", rdo, rc);
 		return;
 	}
-	do {
-		rc = uc120_wait_ctrl(c, &m, 600);
-	} while (rc > 0 && !msg_is(&m, PD_CTRL_PS_RDY, false));
+	rc = uc120_wait_msg(c, &m, PD_CTRL_PS_RDY, false, 600);
 	if (rc <= 0) {
 		uc120_log(c, "no PS_RDY after the request (%d)\n", rc);
 		return;
@@ -365,14 +400,19 @@ static void uc120_handle_msg(struct uc120_core *c, struct uc120_msg *m)
 static void uc120_ask_pr_swap(struct uc120_core *c)
 {
 	struct uc120_msg m;
+	unsigned long start;
 	u32 pdo;
-	int rc;
+	int left, rc;
 
 	if (!c->p->ask_pr_swap || !uc120_swap_allowed(c) ||
 	    uc120_send(c, PD_CTRL_GET_SRC_CAP, NULL, 0))
 		return;
+	start = c->ops->now_ms(c->ctx);
 	for (;;) {
-		rc = uc120_recv(c, &m, 100);
+		left = 300 - (int)(u32)(c->ops->now_ms(c->ctx) - start);
+		if (left <= 0)
+			return;
+		rc = uc120_recv(c, &m, left);
 		if (rc <= 0 || c->state != ST_SOURCE)
 			return;
 		if (msg_is(&m, PD_DATA_SRC_CAP, true))
@@ -421,13 +461,11 @@ void uc120_pd_source(struct uc120_core *c)
 		uc120_log(c, "no PD partner, USB only\n");
 		return;
 	}
-	do {
-		rc = uc120_recv(c, &m, 500);
-		if (rc <= 0) {
-			uc120_log(c, "no PD request (%d), USB only\n", rc);
-			return;
-		}
-	} while (!msg_is(&m, PD_DATA_REQUEST, true));
+	rc = uc120_wait_msg(c, &m, PD_DATA_REQUEST, true, 500);
+	if (rc <= 0) {
+		uc120_log(c, "no PD request (%d), USB only\n", rc);
+		return;
+	}
 	if (((msg_do(&m, 0) >> 28) & 7) != 1) {
 		uc120_send(c, PD_CTRL_REJECT, NULL, 0);
 		return;

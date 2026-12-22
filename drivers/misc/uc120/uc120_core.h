@@ -76,6 +76,12 @@
 #define UC120_SOURCE_FAULTS	3
 #define UC120_INT_ROUNDS	4
 #define UC120_MSG_Q		8
+/*
+ * PD in one step, under the lock: a partner that has not stopped talking by
+ * then gets no more PD until it is detached.
+ */
+#define UC120_PD_STEP_MS	10000
+#define UC120_PD_STEP_MSGS	32
 #define UC120_DR_SWAP_MS	300
 #define UC120_FRAME		40
 
@@ -166,6 +172,9 @@ struct uc120_core {
 
 	bool active;		/* mode > 0: clock and interrupt on */
 	bool suspended;
+	bool abort;		/* set without the lock: stop waiting */
+	unsigned long step_start;	/* ms ... */
+	int step_msgs;		/* ... and PD messages of this step */
 	bool hw_ok;		/* PHY initialised and answering */
 	bool dumped;
 	bool io_err;		/* SPI failed or PHY stopped making sense */
@@ -234,6 +243,8 @@ void uc120_vbus_drop(struct uc120_core *c);	/* boost off, nothing else */
 
 /* uc120_pd.c */
 void uc120_pd_reset(struct uc120_core *c);
+bool uc120_pd_spent(struct uc120_core *c);	/* this step's budget */
+void uc120_pd_off(struct uc120_core *c);
 void uc120_pd_rx(struct uc120_core *c, int len);
 void uc120_pd_source(struct uc120_core *c);
 void uc120_pd_sink_attach(struct uc120_core *c);

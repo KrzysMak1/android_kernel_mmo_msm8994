@@ -624,6 +624,7 @@ static int uc120_probe(struct spi_device *spi)
 static void uc120_quiesce(struct uc120 *uc, const char *why)
 {
 	uc120_dev = NULL;
+	uc->core.abort = true;
 	kthread_stop(uc->thread);
 	mutex_lock(&uc->lock);
 	uc120_core_stop(&uc->core, why);
@@ -661,7 +662,10 @@ static int uc120_suspend(struct device *dev)
 {
 	struct uc120 *uc = dev_get_drvdata(dev);
 
+	/* a PD negotiation may hold the lock for seconds: cut it short */
+	uc->core.abort = true;
 	mutex_lock(&uc->lock);
+	uc->core.abort = false;
 	uc120_core_suspend(&uc->core);
 	mutex_unlock(&uc->lock);
 	return 0;

@@ -505,6 +505,8 @@ int uc120_core_step(struct uc120_core *c)
 
 	if (c->suspended)
 		return 1000;
+	c->step_start = c->ops->now_ms(c->ctx);
+	c->step_msgs = 0;
 	if (uc120_mode(c) == UC120_MODE_OFF) {
 		uc120_core_stop(c, "mode 0");
 		c->source_faults = 0;
@@ -579,6 +581,10 @@ int uc120_core_step(struct uc120_core *c)
 	}
 	if (!c->io_err)
 		uc120_pd_run(c);
+	if (!c->io_err && c->pd.on && uc120_pd_spent(c)) {
+		uc120_log(c, "PD partner does not stop talking: PD off\n");
+		uc120_pd_off(c);
+	}
 	if (c->io_err)
 		goto fail;
 	uc120_source_presence(c);
