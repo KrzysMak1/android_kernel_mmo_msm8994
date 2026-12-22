@@ -1498,6 +1498,17 @@ config EPOLL
 	  Disabling this option will cause the kernel to be built without
 	  support for epoll family of system calls.
 
+config TALKMAN_WIPEONFORK
+	bool "Experimental Talkman MADV_WIPEONFORK support"
+	depends on ARM64 && MMU
+	default n
+	help
+	  Preserve ordinary private anonymous memory in the parent and
+	  create a zero-filled range in fork children when userspace
+	  requests MADV_WIPEONFORK. MADV_KEEPONFORK restores the normal
+	  inherited contents for subsequent forks. Keep this disabled
+	  for the legacy product until runtime validation is complete.
+
 config SIGNALFD
 	bool "Enable signalfd() system call" if EXPERT
 	select ANON_INODES

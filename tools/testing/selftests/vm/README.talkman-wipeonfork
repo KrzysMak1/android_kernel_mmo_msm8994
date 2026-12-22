@@ -1,0 +1,25 @@
+Talkman WIPEONFORK ordinary VM regression
+=======================================
+
+This GPL-2.0-only standalone fixture runs solely on synthetic, owned,
+non-secret process memory. It checks the fixed AArch64/AArch32 selectors
+for the documented `MADV_WIPEONFORK` and `MADV_KEEPONFORK` interface.
+Use a disposable generic ARM64 Linux guest with compat and 4 KiB pages.
+Do not use a physical device or test an application's confidential data.
+Run the client as UID and GID 65534 in that guest. Compile it twice per
+ABI with `-DEXPECT_WIPE=0` or `-DEXPECT_WIPE=1`, ordinary static Linux
+C toolchains; the fixture declares the official constants when older
+userspace headers do not yet define them. Compile-time checks of the
+actual exported ARM64/ARM headers are separate.
+
+The default-off expectation requires EINVAL for the unavailable advice
+and verifies ordinary fork inheritance. The enabled expectation checks
+an owned three-page interval (marked middle page), independent neighbor
+and parent contents, child and grandchild, ordinary child writes and
+subsequent KEEP inheritance. Also checks existing DONTFORK/DOFORK and
+valid shared anonymous mapping rejection, preserving ordinary sharing.
+No protected state or external process is used. It does not cover
+all mappings, THP/KSM or hardware behavior; the product currently has
+THP/KSM disabled. Actual separate untouched static API37 main programs
+and TinyALSA-source test prove a normal process startup and synthetic
+audio operation, but are not bundled or Android product validation.
