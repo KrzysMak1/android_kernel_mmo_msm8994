@@ -1,0 +1,39 @@
+Talkman: optional ARM64 and AArch32 epoll_pwait2
+================================================
+
+The Linux 3.10.108 kernel already implements epoll_wait and epoll_pwait.
+The Android 17 R2 Bionic epoll_pwait2 and epoll_pwait2_64 wrappers
+invoke Linux syscall 441 without an older epoll fallback. Running
+software that uses the new entry point therefore needs kernel support.
+This patch does not change Android boot gates or claim Android 17 boot,
+device, security-policy, or hardware compatibility.
+
+CONFIG_EPOLL_PWAIT2 is disabled by default; mmo_defconfig is untouched.
+When enabled, both ARM64 and compat ARMv7 EABI use syscall 441.
+Intervening unimplemented slots are still ENOSYS; disabling the option
+leaves this syscall ENOSYS too. The native and compat timeout wire layout
+is identical: signed 64-bit seconds and then signed 64-bit nanoseconds.
+Nanoseconds must be in [0, 1000000000); negative seconds are invalid.
+A null timeout can wait indefinitely and a zero timeout checks without
+waiting. A valid long deadline saturates to the representable hrtimer
+range, never to an immediate timeout. Existing epoll FD, events, and
+temporary signal-mask validation and restoration are retained. The
+backport does not use a whole-kernel time64 conversion.
+
+For a functional check in a disposable ARM64 VM with compat enabled,
+compile tools/testing/selftests/epoll/talkman-epoll-pwait2.c for ARM64
+and ARMv7 EABI (e.g. cc -O2 -Wall -Wextra -o test <source>) and run both
+binaries against the same Image. The fixture uses only its own eventfd,
+epoll descriptor and signals. On an opt-out image, both binaries first
+check legacy epoll behavior and then exit 77 with ENOSYS. On an opt-in
+image, both must exit 0. No Android sepolicy or physical Talkman test is
+implied.
+
+Sources
+-------
+- Android 17 R2 Bionic: https://android.googlesource.com/platform/bionic/+/refs/tags/android-17.0.0_r2/libc/bionic/sys_epoll.cpp#61
+- Willem de Bruijn, Linux epoll_pwait2 implementation:
+  58169a52ebc9a733aeb5bea857bc5daa71a301bb
+- Linux epoll_pwait2 syscall assignment: b0a0c2615f6f
+- Heiko Carstens, Linux compat epoll_pwait2 wire-up correction:
+  450f68e2425e63228d91f346547714076fc5f3e8

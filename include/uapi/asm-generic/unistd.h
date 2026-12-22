@@ -710,8 +710,12 @@ __SYSCALL(__NR_memfd_create, sys_memfd_create)
 #define __NR_bpf 280
 __SYSCALL(__NR_bpf, sys_bpf)
 
+/* Canonical time64 eventpoll slot; intervening entries are unimplemented. */
+#define __NR_epoll_pwait2 441
+__SC_COMP(__NR_epoll_pwait2, sys_epoll_pwait2, compat_sys_epoll_pwait2)
+
 #undef __NR_syscalls
-#define __NR_syscalls 281
+#define __NR_syscalls 442
 
 /*
  * All syscalls below here should go away really,

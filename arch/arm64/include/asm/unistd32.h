@@ -795,3 +795,12 @@ __SYSCALL(__NR_getrandom, sys_getrandom)
 __SYSCALL(__NR_memfd_create, sys_memfd_create)
 #define __NR_bpf 386
 __SYSCALL(__NR_bpf, sys_bpf)
+
+#define __NR_epoll_pwait2 441
+#ifdef __ASSEMBLY__
+	/* Preserve absent entries: compat_sys_call_table is emitted in order. */
+	.rept __NR_epoll_pwait2 - ((. - compat_sys_call_table) / 8)
+	.quad sys_ni_syscall
+	.endr
+#endif
+__SYSCALL(__NR_epoll_pwait2, compat_sys_epoll_pwait2)
