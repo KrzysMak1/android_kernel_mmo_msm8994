@@ -419,6 +419,20 @@ and global LRU on both ABIs, plus ordinary process/memory fds.
 This is isolated regression evidence only, not Android or a
 complete product build with this additional step.
 
+### Combined product through #30
+
+The [exact clean source](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/commit/00a2750210283ea3952f790c50bad1933c1b0787)
+(tree `b6b04bf7a20c25b27cafd62765578e4490242b63`) passed full opt-in
+mmo with all 17 modules. `Image.gz-dtb` was 9,012,228 bytes, SHA-256
+`5f59db0e65fce96693c592db8fa71a3b6d416951e26d4734d5777e91d6418e60`.
+Both respective stock/opt-in configs, the module paths and each
+appended DTB matched the prior checkpoint. The clean distinct
+QEMU Image (SHA-256
+`14e3058752402360f70897ba6fca2a1eb2957fd2a3e4d64b290d2876a3b810a6`)
+passed five independent boots: program-readonly owned arrays,
+syscall map freeze, no-swap tmpfs, native/compat process/memory fds
+and LRU. No Android system boot, swap, or physical hardware run.
+
 ### Default regression through #25
 
 The same #25 source tree was also built in a separate default-off QEMU
