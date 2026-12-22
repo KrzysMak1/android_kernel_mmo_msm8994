@@ -1658,6 +1658,61 @@ need coherent genuine R2 platform vendor toolchain and actual Soong
 variants, not symbol renaming or stub shared libraries. All physical
 camera, provider, ION, gralloc, tag and feature gates remain.
 
+### Additional real platform ABI/CRT and ordinary driver proof after #46
+
+Actual R2 Clang common libc++ header tree
+`82f55e1965a1e7efa0fb4a045f097f0b658d3d71` verified from official
+archive; host config symlink not extracted, authentic platform ARM
+config blob 5f6f8afa… verified and used first, official common headers
+second exactly as R2 Soong. Actual official ARM libc++.so blob
+525119fa… verified. All 47 real C++ objects (22 device TUs + 25 actual
+public support) rebuilt with genuine platform std::__1 and no NDK
+C++ headers, with true API37 NDK C headers (not full platform vendor
+Soong). Combined actual 14 C stack and 2 actual C metadata/libsync
+objects in 63-object private partial ELF32 ARM, SHA256
+`6c08e87c4631d881b802208164576fca6eb2de0cea79dcaffb75bdc2bc1451cd`.
+All expected real standard C++ symbols in official platform libc++,
+Bionic owns __cxa_atexit. Independent actual ELF/source/hash check.
+Real libbase strings, parsebool, posix_strerror_r and exact R2
+libhardware source compiled as four additional objects; actual
+67-object partial SHA256
+`75274e2edabec8edeeea8fc0a3e26723a437d127cc13b52f7ae540437eaefe4f`.
+Actual 206 undefined symbol names classified by real R2 libc/libm/libdl
+maps, official ARM libc++ exports, compiler builtins/CRT, and actual
+libvndksupport map. Zero unmapped strong, three optional weak CallStack
+names. Actual generic libhardware object is not the final vendor
+variant; retains stock generic system path, must not be used as vendor
+loader or to change namespace policy.
+
+Exact genuine R2 public Bionic crtbegin_so, crtend_so and crtbrand
+source and real helper headers privately compiled with official clang,
+actual platform SDK 37 note; combined with same 67 objects and real
+compiler_rt archive in partial ELF32 ARM SHA256
+`4dc2ffddfc445985e832071221dc781b7d3b861207963ea4db489fc9b2d087ad`.
+Real hidden DSO-local __dso_handle and destructor callback present,
+ARM helper refs resolved, 189 remaining undefined, zero unknown strong
+source ownership. Actual Runtime SDK snapshot ARM CRT is API36/clang20
+and SDK .so binaries are linker-only stubs, not used as implementations.
+No full final shared DSO or real stock platform vendor build, actual
+loader/namespace behavior, camera provider/codec or hardware. Next
+actual product gate needs genuine source-built R2 platform libraries
+and proper separate Talkman vendor Soong modules, not flattened partial
+ELF or SDK stubs.
+
+Exact #46 generic ON real API37 TinyALSA v2 PCM_MMAP synthetic ALSA
+Dummy (both ABI): 2048 silent frames playback and 1024 synthetic capture,
+real mapped-data path and monotonic hw pointer/timestamps; separately
+actual tinyalsa Master Volume stereo control set left 37 and restore
+0/0, other channel unchanged, both ABI. No physical audio, microphone
+or actual audio HAL. Exact #46 test-only generic adds only STAGING and
+ASHMEM positive config; real raw ashmem ordinary own 4096-byte buffer
+through two MAP_SHARED views passes both ABI, including ordinary close
+and remaining maps. Exact stock R2 HandleAshmemUevent source supplies
+the genuine expected stock device naming through normal ueventd provider;
+no manual alias, no actual assembled ueventd/libcutils test. Existing
+product ASHMEM already enabled. No new kernel patch for these confirmed
+ordinary capabilities.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
