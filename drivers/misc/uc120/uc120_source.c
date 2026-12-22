@@ -203,34 +203,65 @@ void uc120_source_check(struct uc120_core *c)
 	uc120_host_stop(c);
 }
 
+static void uc120_host_charge(struct uc120_core *c);
+
 /* data role: host while DFP, on our VBUS or on the partner's (DR_Swap) */
 void uc120_host_update(struct uc120_core *c)
 {
 	bool want = uc120_mode(c) >= UC120_MODE_HOST && !c->suspended &&
+		    !c->pd.swapping &&
 		    c->pd.dfp &&
 		    ((c->state == ST_SOURCE && c->vbus_on) ||
 		     c->state == ST_SINK);
 	int rc;
 
-	if (want == c->host_on)
-		return;
+	if (c->pd.swapping)
+		return;		/* the xHCI and its devices stay up */
 	if (!want) {
 		uc120_host_stop(c);
 		return;
 	}
-	rc = c->ops->set_host(c->ctx, true);
-	if (rc) {
-		uc120_log(c, "USB host not started: %d\n", rc);
-		return;
+	if (!c->host_on) {
+		rc = c->ops->set_host(c->ctx, true);
+		if (rc) {
+			uc120_log(c, "USB host not started: %d\n", rc);
+			return;
+		}
+		c->host_on = true;
+		uc120_log(c, "USB host\n");
 	}
-	c->host_on = true;
-	uc120_log(c, "USB host\n");
+	uc120_host_charge(c);
+}
+
+/*
+ * Host on the partner's VBUS (DR_Swap or PR_Swap with a powered dock): the
+ * USB controller runs no charger detection as host, so nobody else tells
+ * the charger what it may draw. The contract current, or the USB default.
+ */
+static void uc120_host_charge(struct uc120_core *c)
+{
+	int ma = -1;
+
+	if (c->state == ST_SINK) {
+		ma = c->pd.contract ? c->pd.sink_ma : 500;
+		if (ma > uc120_max_ma(c))
+			ma = uc120_max_ma(c);
+	}
+	if (ma == c->host_ma)
+		return;
+	if (c->ops->host_charge(c->ctx, ma))
+		return;
+	c->host_ma = ma;
+	uc120_log(c, ma < 0 ? "charge current as before\n" :
+		  "charging up to %d mA as host\n", ma);
 }
 
 void uc120_host_stop(struct uc120_core *c)
 {
 	int rc;
 
+	if (c->host_ma >= 0 && !c->ops->host_charge(c->ctx, -1))
+		c->host_ma = -1;
 	if (!c->host_on)
 		return;
 	rc = c->ops->set_host(c->ctx, false);
@@ -239,6 +270,5 @@ void uc120_host_stop(struct uc120_core *c)
 		return;
 	}
 	c->host_on = false;
-	c->host_ma = -1;
 	uc120_log(c, "USB host off\n");
 }

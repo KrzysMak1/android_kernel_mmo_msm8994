@@ -107,7 +107,7 @@ struct uc120_ops {
 	int (*vconn_supply)(void *ctx, bool on);
 	/* USB host role; VBUS is never driven by the controller */
 	int (*set_host)(void *ctx, bool on);
-	/* charge current while host on the partner's VBUS */
+	/* charge current while host on the partner's VBUS, -1: as before */
 	int (*host_charge)(void *ctx, int ma);
 	/* VBUS goes off unless this is called again within a few seconds */
 	void (*watchdog)(void *ctx, bool on);

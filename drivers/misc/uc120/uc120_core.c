@@ -254,6 +254,7 @@ static void uc120_detach(struct uc120_core *c)
 static void uc120_attach_sink(struct uc120_core *c)
 {
 	uc120_source_off(c);
+	uc120_pd_reset(c);	/* data role UFP until a DR_Swap */
 	c->state = ST_SINK;
 	uc120_set_ctrl(c, 0, CTRL_UNATTACHED);
 	uc120_log(c, "source attached on CC%d, Rp %d%s\n", c->orient, c->rp,
@@ -467,6 +468,10 @@ int uc120_core_step(struct uc120_core *c)
 		uc120_host_stop(c);
 		uc120_pd_reset(c);
 		uc120_set_ctrl(c, 0, CTRL_PD_EN);
+		if (c->state == ST_SOURCE)
+			c->pd.dfp = true;
+		else
+			uc120_set_role(c, 0, ROLE_DFP);
 	}
 	if (!c->dumped) {
 		uc120_dump(c, "as found");

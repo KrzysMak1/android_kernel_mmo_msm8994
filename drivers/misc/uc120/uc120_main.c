@@ -69,6 +69,7 @@ struct uc120 {
 	struct regulator *vbus, *vconn;
 	bool vbus_enabled, vconn_enabled;
 	int switch_gpio;		/* -1: not requested yet */
+	int saved_ua;			/* usb CURRENT_MAX before host_charge */
 	struct delayed_work watchdog;
 
 	u8 *tx, *rx;			/* DMA safe */
@@ -375,9 +376,31 @@ static int uc120_op_set_host(void *ctx, bool on)
 	return uc120_usb_set(ctx, POWER_SUPPLY_PROP_USB_OTG, on ? 2 : 0);
 }
 
+/* -1 gives back the value found before the first call */
 static int uc120_op_host_charge(void *ctx, int ma)
 {
-	return uc120_usb_set(ctx, POWER_SUPPLY_PROP_CURRENT_MAX, ma * 1000);
+	struct uc120 *uc = ctx;
+	int ua, rc;
+
+	if (ma < 0) {
+		if (uc->saved_ua < 0)
+			return 0;
+		ua = uc->saved_ua;
+	} else {
+		if (uc->saved_ua < 0) {
+			rc = uc120_usb_get(uc, POWER_SUPPLY_PROP_CURRENT_MAX);
+			if (rc < 0)
+				return rc;
+			uc->saved_ua = rc;
+		}
+		ua = ma * 1000;
+	}
+	rc = uc120_usb_set(uc, POWER_SUPPLY_PROP_ONLINE, ua > 0);
+	if (!rc)
+		rc = uc120_usb_set(uc, POWER_SUPPLY_PROP_CURRENT_MAX, ua);
+	if (!rc && ma < 0)
+		uc->saved_ua = -1;
+	return rc;
 }
 
 static void uc120_op_sleep_ms(void *ctx, int ms)
@@ -481,6 +504,7 @@ static int uc120_probe(struct spi_device *spi)
 		return -ENOMEM;
 	uc->spi = spi;
 	uc->switch_gpio = -1;
+	uc->saved_ua = -1;
 	mutex_init(&uc->lock);
 	mutex_init(&uc->vbus_lock);
 	init_waitqueue_head(&uc->wq);
