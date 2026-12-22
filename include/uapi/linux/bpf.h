@@ -142,6 +142,9 @@ enum bpf_prog_type {
 /* Creation flag required by BPF_MAP_TYPE_LPM_TRIE. */
 #define BPF_F_NO_PREALLOC	(1U << 0)
 
+/* Creation flag: reject BPF program writes to an ARRAY map. */
+#define BPF_F_RDONLY_PROG	(1U << 7)
+
 struct bpf_lpm_trie_key {
 	__u32 prefixlen;		/* Bit count in the network-order data below. */
 	__u8 data[0];

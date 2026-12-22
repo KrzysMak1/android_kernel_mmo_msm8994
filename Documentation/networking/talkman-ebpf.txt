@@ -595,3 +595,29 @@ Build tools/testing/selftests/bpf/talkman-map-freeze.c for both userspace
 ABIs. It uses private maps, pins and loopback sockets to test the syscall
 ABI and permission check, freeze state shared across descriptors,
 concurrent syscall writers, and unchanged BPF program writes.
+
+Program-readonly arrays (optional next stage)
+---------------------------------------------
+An ordinary BPF_MAP_TYPE_ARRAY may be created with BPF_F_RDONLY_PROG
+(bit 7). The verifier rejects direct stores and atomic writes through
+value pointers and rejects the mutating map helpers for this array.
+The runtime update/delete helpers also refuse these arrays. Existing
+program lookup and reads still work. The flag is immutable for the
+object (not a property of the file descriptor), and does not change
+syscall permissions: a write-open fd can still initialize the data
+unless the map has independently been frozen. No additional flags,
+map types or pointer/relocation modes are accepted.
+
+Android 17 R2 libbpf sets this flag when creating internal .rodata and
+.kconfig arrays and later freezes them on the syscall side. These maps
+also need BPF_PSEUDO_MAP_VALUE relocations, which are not provided here.
+This stage makes no verifier optimizations based on array contents and
+does not make the stock Android loader run on this kernel.
+
+https://github.com/torvalds/linux/commit/591fe9888d7809d9ee5c828020b6c6ae27c37229
+https://android.googlesource.com/platform/external/libbpf/+/99f44d5550bd814e0cebc3b7de0f5172e43e0215/src/libbpf.c
+
+Build tools/testing/selftests/bpf/talkman-rdonly-prog.c for both userspace
+ABIs. It uses private arrays and loopback sockets to test lookup reads
+through a register and stack spill, denied stores/atomic and helper writes,
+permitted ordinary array behavior and orthogonal syscall freeze.

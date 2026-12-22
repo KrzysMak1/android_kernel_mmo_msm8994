@@ -44,6 +44,11 @@ struct bpf_map {
 	struct work_struct work;
 };
 
+static inline bool bpf_map_prog_readonly(const struct bpf_map *map)
+{
+	return map->map_flags & BPF_F_RDONLY_PROG;
+}
+
 struct bpf_map_type_list {
 	struct list_head list_node;
 	const struct bpf_map_ops *ops;

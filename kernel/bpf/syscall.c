@@ -155,6 +155,9 @@ static int map_create(union bpf_attr *attr)
 	if (attr->map_type == BPF_MAP_TYPE_LPM_TRIE) {
 		if (attr->map_flags != BPF_F_NO_PREALLOC)
 			return -EINVAL;
+	} else if (attr->map_type == BPF_MAP_TYPE_ARRAY) {
+		if (attr->map_flags & ~BPF_F_RDONLY_PROG)
+			return -EINVAL;
 	} else if (attr->map_flags) {
 		return -EINVAL;
 	}
