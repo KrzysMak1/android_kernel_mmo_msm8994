@@ -458,6 +458,8 @@ int uc120_core_step(struct uc120_core *c)
 	/* the mode may have been lowered under a partner */
 	if (uc120_mode(c) < UC120_MODE_HOST &&
 	    (c->vbus_on || c->state == ST_SOURCE || c->host_on)) {
+		if (c->state == ST_SOURCE)
+			uc120_detach(c);
 		uc120_source_off(c);
 		uc120_host_stop(c);
 	}
@@ -520,7 +522,9 @@ int uc120_core_step(struct uc120_core *c)
 	uc120_apply_limit(c);
 	uc120_host_update(c);
 	if (c->vbus_on) {
-		c->ops->watchdog(c->ctx, true);
+		/* not for a boost that would not switch off */
+		if (!c->blocked)
+			c->ops->watchdog(c->ctx, true);
 		return 100;
 	}
 	return c->state == ST_DETACHED ? 1000 : 500;

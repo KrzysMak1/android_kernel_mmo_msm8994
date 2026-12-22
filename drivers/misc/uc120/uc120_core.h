@@ -209,7 +209,6 @@ void uc120_source_attach(struct uc120_core *c, bool cable);
 void uc120_source_off(struct uc120_core *c);
 void uc120_source_check(struct uc120_core *c);
 void uc120_host_update(struct uc120_core *c);
-void uc120_host_partner(struct uc120_core *c);	/* host on their VBUS */
 void uc120_host_stop(struct uc120_core *c);
 void uc120_vbus_drop(struct uc120_core *c);	/* boost off, nothing else */
 
