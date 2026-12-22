@@ -1422,6 +1422,45 @@ No replacement camera HAL, placeholder, renumber or policy change
 is proposed. Preserve exact existing camera quality/calibration
 and actual hardware test gates.
 
+### Real vendor camera-helper eligibility and classic memfd
+
+The exact R2 already vendor-available static
+[android.hardware.camera.common-helper](https://android.googlesource.com/platform/hardware/interfaces/+/ad6c3f901a7d9bcd7129c59c6b2bd59348c8e356/camera/common/default/Android.bp)
+contains genuine C++ CameraMetadata and CameraParameters implementations
+in a helper namespace, not a drop-in framework libcamera_client.
+Private ordinary API37 Bionic static test uses those two exact source
+files, real R2 String8/String16/SharedBuffer/Unicode/VectorImpl sources,
+the independently verified actual R2 C metadata and log writer
+closure, and genuine static NDK libc++/libc++abi. Normal section
+linking retains actual helper operations; no VendorTagDescriptor
+methods are exercised or retained in tested ELF symbol tables.
+Both static ARM64 and AArch32 executables pass on the same #43 ON
+generic kernel: ordinary typed public timestamp/request-id, append,
+release and actual C validation, and real legacy CameraParameters
+picture-size/JPEG quality flatten/unflatten roundtrip. Independent
+evidence review confirmed actual source, ELF/link map, initramfs and
+guest results. No real HAL, vendor-tag data, full helper/Soong,
+provider registration, buffer import, camera/image or device claim.
+This is a plausible real vendor boundary to investigate in a separate
+A32 QCamera2 build, not a replacement or vendor namespace workaround.
+
+Actual static API37 Bionic classical shared file test independently
+passed both ABIs on #43 ON: genuine memfd, size and known bytes,
+F_SEAL_SHRINK/GROW/SEAL, normal forbidden resize returns EPERM,
+unchanged size and own shared mapping after fork. This neither
+implements additional seals nor resolves the independent stock R2
+Perfetto version gate.
+
+The actual retained #43 Talkman SD controller is enabled and four-bit,
+vendor fstab registers the matching coldboot MMC path, and MMC block
+exports the genuine perdev_minors parameter used by pinned vold.
+R2 ordinary FAT32 path needs assembled executables sgdisk, blkid,
+fsck_msdos and newfs_msdos; both FAT tools are required for its normal
+filesystem support check. Whole-volume probing is conditional on
+successful partition scanning, not a response to failure. Historical
+board evidence is cold card detection, not live hotplug or a
+measured R2 physical FAT32 mount. No card/host storage operated on.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
