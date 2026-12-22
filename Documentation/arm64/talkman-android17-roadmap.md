@@ -843,6 +843,26 @@ image also retained the earlier SO_COOKIE, ordinary pidfd and epoll2,
 and VFAT checks. No real CLAT, Android boot, phone, current modem
 function, or other hardware acceptance is inferred from this.
 
+### Defensive seccomp baseline (not Android's policy)
+
+The mmo product already enables `CONFIG_SECCOMP_FILTER`, with real native
+and AArch32 compat entries and classic BPF. Stock R2's normal
+[Zygote/Bionic seccomp installation](https://android.googlesource.com/platform/bionic/+/refs/tags/android-17.0.0_r2/libc/seccomp/seccomp_policy.cpp)
+uses the filter setting interface. No production change was needed
+for a basic, independent conformance smoke check.
+
+Using the exact #40 production source in a disposable ARM64 QEMU guest,
+fresh unprivileged ARM64 and AArch32 processes separately installed
+an additive own-process filter via prctl and via the seccomp TSYNC interface.
+The fixture verified the no-new-privileges and filter-mode transitions,
+the expected denial of one harmless synthetic syscall, and successful
+execution of an allowed control syscall. In the TSYNC case two existing
+owned sibling threads also observed the filter and joined normally.
+Both stages passed for each ABI in independent runs. No stock Android
+filter was loaded, no Zygote/Bionic application runtime or CTS was
+run, and the separate SELinux policy-semantic and hardware gates above
+remain open.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
