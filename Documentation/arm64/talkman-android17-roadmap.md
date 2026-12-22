@@ -1384,6 +1384,13 @@ firmware packaging recipe alone do not prove compatibility. No
 firmware, private blobs, physical tag/HCE or NFC operation tested.
 No new mandatory kernel ABI established by these checks.
 
+An additional genuine API37 static C++ test with official Bionic and
+verified static libc++/libc++abi passed on both ABIs on the same #43
+generic opt-in Image: ordinary std::thread creation, mutex/condition
+predicate-based exchange of known nonsecret values, thread-local
+storage and join. This is native C++ runtime behavior, not ART,
+vendor camera scheduling, performance or Android boot.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
