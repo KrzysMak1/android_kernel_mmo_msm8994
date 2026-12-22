@@ -38,7 +38,7 @@ work on top (commits after `0e1474a94d7`).
 | Hill three-LED flash driver (optional build) | torch works; the photo flash with the Windows profile completes without I2C errors but gives **no light** yet. The newest fault handling is tested offline only |
 | USB OTG, Display Dock | not working |
 | Security | the worst generic holes known to us are patched; the old Qualcomm drivers (GPU, ION, Wi-Fi, camera) still have many known CVEs |
-| Android 13 and later | not possible, there is no eBPF in 3.10 |
+| Android 13 and later | not with this branch (no eBPF). Android 17 is being tried on `lineage-24.0-experimental`; not booted on a Lumia 950 yet |
 
 The status of the whole ROM is in the
 [device repository](https://github.com/KrzysMak1/android_device_msft_talkman#status-at-a-glance).
@@ -77,6 +77,7 @@ command is given as a starting point.
 |---|---|
 | `TALKMAN_COMPAT_DTBS=1` | use the device trees from `compat/`; needed for a phone that boots |
 | `TALKMAN_HILL_FLASH=1` | add the three-LED flash driver; without it the driver is not compiled at all |
+| `TALKMAN_O2=1` | compile with `-O2` instead of `-Os`; the image grows by about 9 % (0.8 MB). Experimental: compiled, never booted |
 
 > **Flash driver safety.** The LEDs can overheat or drain the battery quickly. Do not raise the
 > current limits and do not bypass the check of the phone's own flash calibration.

@@ -575,7 +575,10 @@ all: vmlinux
 
 KBUILD_CFLAGS	+= $(call cc-disable-warning,maybe-uninitialized,)
 
-ifdef CONFIG_CC_OPTIMIZE_FOR_SIZE
+# TALKMAN_O2=1 (off by default) builds with -O2 although the config says -Os.
+ifeq ($(TALKMAN_O2),1)
+KBUILD_CFLAGS	+= -O2
+else ifdef CONFIG_CC_OPTIMIZE_FOR_SIZE
 KBUILD_CFLAGS	+= -Os
 else
 KBUILD_CFLAGS	+= -O2
