@@ -669,6 +669,55 @@ unavailable as intended. A separate disposable opt-in #34 VM passed
 the normal ext4 ordered fsync/rename/clean-reopen round trip. None of
 these replaces the same-phone baseline and hardware matrix below.
 
+### Existing ashmem and 32-bit camera-metadata path
+
+The public Talkman mmo product already compiles `CONFIG_ASHMEM=y` and
+the device product selects the documented legacy memory path.
+[R2 ueventd](https://android.googlesource.com/platform/system/core/+/refs/tags/android-17.0.0_r2/init/devices.cpp#689)
+already presents the existing ashmem device under the per-boot name
+and through normal labeling. No kernel alias or policy change is
+needed for that source path; it has not been run on an R2 handset.
+
+[Draft #36](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/36)
+adds only an ashmem regression test. Exact cumulative #34 source in a
+temporary QEMU configuration, with genuine devtmpfs/ashmem, accepted
+owned name/size, shared writer, and reduction to a shared read-only
+consumer for ARM64 and AArch32. The original mapping retained its
+normal behavior, and the newly mapped reader got the expected bytes.
+The checker exited QEMU after PASS; this is not Android init, ueventd,
+labeling, framework, or a hardware test. An alternative memfd path
+is not substituted or inferred from this result.
+
+The unmodified public R2
+[camera metadata implementation](https://android.googlesource.com/platform/system/media/+/db3f396719824a3a68b3722767f1d6682b5355d5/camera/src/camera_metadata.c)
+passed typed lookup, clone and lifetime checks under both native ARM64
+and AArch32 in separate userspace programs on the exact cumulative
+#34 QEMU guest. Each ABI also read and validated a synthetic 120-byte
+packet created by the other. The fixture used static test libc and
+did not load any Android HAL or proprietary component. This does not
+resolve vendor linkage, CameraProvider registration, calibration,
+autofocus or an image comparison on the same handset.
+
+### Modem contract remains independent of kernel compilation
+
+The [public Talkman modem declaration](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/manifest.xml#L141-L155)
+uses `android.hardware.radio@1.1::IRadio/slot1` and the selected
+[public Lineage ril implementation](https://github.com/LineageOS/android_hardware_ril/blob/decca067c5bc0e2eb0c824837506168151d98c10/libril/ril_service.cpp#L110)
+implements that interface. The standard [R2 telephony client](https://android.googlesource.com/platform/frameworks/opt/telephony/+/refs/tags/android-17.0.0_r2/src/java/com/android/internal/telephony/RIL.java#696)
+tries HIDL 1.6, 1.5 and 1.4, not 1.1, and its normal
+[SIM status call](https://android.googlesource.com/platform/frameworks/opt/telephony/+/refs/tags/android-17.0.0_r2/src/java/com/android/internal/telephony/RIL.java#1387)
+requires at least 1.4. The generic
+[R2 ril server](https://android.googlesource.com/platform/hardware/ril/+/712e0f3c87f1d42236ae629e86081433d8d1d8a4/libril/ril_service.cpp#110)
+also implements only 1.1; rebuilding it does not address the mismatch.
+The stock
+[R2 AIDL compatibility service](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-17.0.0_r2/radio/aidl/compat/service/service.cpp#53)
+requires a real HIDL Radio 1.5 service (plus RadioConfig 1.1); it is not
+a 1.1 translator. The public source pairing therefore cannot restore
+SIM/cellular service as-is. The exact assembled vendor image is still
+unverified. Do not renumber the manifest, substitute a service stub,
+or infer calls, data, SMS, or emergency-call behavior. A real supported
+provider and same-handset validation are required.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
