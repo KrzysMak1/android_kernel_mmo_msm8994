@@ -1079,6 +1079,39 @@ Actual stock Android R2 vendor transport, physical pairing, full
 SET_REPORT and normal controller/keyboard LED output remain separate
 requirements. No boot, device testing, flash or image release.
 
+### Ordinary block-loop ABI maintenance through draft #42
+
+[Draft #42](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/42)
+commit `637eac91d9d65fa6d00dced658544578cbb0e22c`, public tree
+`7f6c19c8fc6dd33cafaf23cd1f7eca547b25d077` stacks on #41.
+It corrects a genuine existing exported UAPI defect: the header now
+uses the actual already implemented canonical LOOP_SET_BLOCK_SIZE
+selector and forwards the ordinary scalar in AArch32, following
+[upstream compat correction](https://github.com/torvalds/linux/commit/9fea4b395260175de4016b42982f45a3e6e03d0b).
+Native handler/access/validation functions stay byte-source identical.
+No new ioctl, incorrect-number alias or protected storage change.
+Checked R2 ordinary Toybox attach does not require the corrected
+call, so this is not presented as a mandatory Android 17 boot feature.
+
+Before correction isolated generic guest native logical-sector
+selection passed; AArch32 returned the expected ENOTTY then checked
+known scratch-file bytes. After correction both ABIs selected/read
+back the normal logical sector and known scratch bytes on their own
+guest tmpfs-backed test file. No NIC, host devices/disks or passthrough.
+Header static assertions RED/GREEN on both ABIs and independent code
+and evidence review passed. Same generic candidate also repeats
+ordinary #41 UHID input, #40 close_range and FileObserver regressions
+on both ABIs. These do not imply physical storage or hardware tests.
+
+Both full mmo product builds passed, exact #41 configuration bytes
+unchanged, 17 module paths, both original ordered DTB digests matched.
+Stock Image SHA-256
+`e88e2cb0a7bbc2091e823d5599f078a288cd2a93e09a5e126c2966b4e0da6c98`;
+opt-in `f10a342b457e4eb21bd6636d8f712f4c3f2f741e530b1812faf8652116f61031`.
+Tested production tree `f846541fa035ef0932e218c46b98ab069c7adddb`;
+public adds only compile-only layout test/README. No device, Android
+product boot, image publication or merge.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
