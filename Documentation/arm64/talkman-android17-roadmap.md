@@ -933,6 +933,43 @@ protections. Thermal registration and correct temperature telemetry are
 independent release gates; an old HAL module on a file list does not prove
 working or trustworthy thermal reporting.
 
+### Additional physical-function gates on the retained board configuration
+
+The exact #40 Talkman FDTs still select the PMI8994 RGB and timed-output
+vibration drivers. Stock R2's
+[LightsService](https://android.googlesource.com/platform/frameworks/base/+/008444ab4b0b846a884dcbe6de97d8d5cd4e7451/services/core/java/com/android/server/lights/LightsService.java#L892)
+and [Vibrator manager](https://android.googlesource.com/platform/frameworks/base/+/008444ab4b0b846a884dcbe6de97d8d5cd4e7451/services/core/java/com/android/server/vibrator/VintfHalVibratorManager.java#L55)
+consume AIDL there, not the public Talkman HIDL Light 2.0/Vibrator 1.0.
+The generic upstream Lineage legacy AIDL alternatives do not demonstrate
+retention of Talkman's sharing/priority/blink and vibration effects.
+Keep the existing backlight behavior, shared RGB states and existing
+vibration behavior in the normal replacement provider. No new kernel
+ABI was identified as necessary for those physical backends.
+
+For battery telemetry, #40 retains the original charger/fuel-gauge
+readout paths. The old public Health 2.1 implementation additionally
+maps gauge-only fields that generic autodiscovery does not supply.
+Android 17's source can still consume a genuine legacy Health provider;
+the assembled product's provider and VINTF contract are separate.
+No live readings, charging behavior or thermal control were tested.
+
+For normal AVC, stock R2 retains
+[IOmxStore discovery](https://android.googlesource.com/platform/frameworks/av/+/refs/tags/android-17.0.0_r2/media/libstagefright/OmxInfoBuilder.cpp#95)
+and the normal vendor service source; both exact #40 products retain
+the VIDC driver and Talkman FDT node for the original V4L2 backend.
+[MediaCodecList](https://android.googlesource.com/platform/frameworks/av/+/refs/tags/android-17.0.0_r2/media/libstagefright/MediaCodecList.cpp#100)
+can still select OMX decode while filtering its surface-encoder roles
+if a Codec2 input surface actually exists. A decoder probe, software
+fallback, or OMX manifest does not prove original camera recording.
+
+Ordinary R2 zram startup has no newer mandatory kernel entry identified:
+the existing public startup path and #40 basic device/sysfs interface
+are present. Optional modern maintenance/telemetry differs. No R2 swap
+run was performed. Two synthetic readonly ext4 mount/read fixtures based
+on the exact stock R2 ext4 feature profile passed on the #40 generic
+opt-in kernel with both whole-disk digests unchanged; neither fixture
+was an actual Android product partition.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
