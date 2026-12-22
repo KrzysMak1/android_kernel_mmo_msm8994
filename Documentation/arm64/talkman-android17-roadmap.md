@@ -863,6 +863,40 @@ filter was loaded, no Zygote/Bionic application runtime or CTS was
 run, and the separate SELinux policy-semantic and hardware gates above
 remain open.
 
+### Legacy boot data and the real USB donor boundary
+
+For ordinary hardware naming and eMMC discovery, R2 still accepts the
+published Talkman kernel command line. Standard
+[early fstab boot-key reading](https://android.googlesource.com/platform/system/core/+/refs/tags/android-17.0.0_r2/fs_mgr/libfstab/boot_config.cpp#170)
+and [fstab path selection](https://android.googlesource.com/platform/system/core/+/refs/tags/android-17.0.0_r2/fs_mgr/libfstab/fstab.cpp#473)
+have a legacy command-line/ordinary path route; no bootconfig kernel
+backport is justified by these hardware keys. The regular
+[R2 mkbootimg](https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/tags/android-17.0.0_r2/mkbootimg.py)
+still supports the published legacy-format parameters. No actual
+assembled image, eMMC discovery, load, or physical bootloader was tested.
+
+A concrete build-assembly question remains: public Talkman
+[rootdir/Android.mk](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/rootdir/Android.mk#149)
+stages its named ueventd configuration at the vendor root. The normal
+[R2 system ueventd configuration](https://android.googlesource.com/platform/system/core/+/refs/tags/android-17.0.0_r2/rootdir/ueventd.rc#1)
+imports vendor/ODM files inside `etc`, not that legacy root filename.
+The alternate placement was not found in the checked public build graph.
+This is a product assembly/provenance check, not a Linux kernel patch.
+Do not infer rule pickup from a matching filename, move unverified old
+rules into use, or weaken any access rules. Verify the normally consumed
+path and module provenance from the actual product metadata.
+
+The official Qualcomm Bullhead/Angler Oreo 3.10 sources use synchronous
+FunctionFS endpoints, as Talkman does. The adjacent official
+[Marlin 3.18 CAF reference](https://android.googlesource.com/kernel/msm/+/99dda03231329a921625d48ef24f77aacd19ba9e/drivers/usb/gadget/function/f_fs.c)
+has real asynchronous endpoint operations, even for its legacy Android
+composite use. It is not a drop-in for this 3.10 tree, whose Android
+gadget directly embeds FunctionFS. Request/file/address-space ownership,
+deferred completion, cancellation, controller alignment and normal
+disable/rebind need complete target-equivalent proof together. A dummy
+standalone g_ffs test alone is not the selected board driver. This
+remains held; no USB behavior, authentication or security policy changed.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
