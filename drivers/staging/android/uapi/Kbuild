@@ -1,2 +1,5 @@
+# Keep staging UAPI headers under the caller's INSTALL_HDR_PATH.
+destination-y := include/linux/staging/android/uapi
+
 header-y += ion.h
 header-y += msm_ion.h
