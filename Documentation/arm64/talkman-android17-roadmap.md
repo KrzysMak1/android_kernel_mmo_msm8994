@@ -1148,6 +1148,58 @@ devices or host input were involved. The cause was not established;
 no valid paired baseline, implementation or draft for this stage.
 No SET_REPORT or physical Bluetooth support is inferred.
 
+### Existing audio and display behavior after #42
+
+The exact #42 clean public tree was built as a separate generic
+ALSA Dummy guest using the previous VM config plus normal sound-test
+dependencies, not a product configuration. The unchanged standalone
+[draft #35 fixture](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/35)
+using the exact public R2 Bionic ALSA header passed both AArch64 and
+AArch32 again: 11 controls, ordinary 48 kHz stereo S16_LE playback
+and synthetic capture, 240 frames in each direction per ABI, then
+QMP exit 0. No audio backend or physical device was attached. Image
+SHA-256 `163552580619dc09479a83c0f782c0327b09d77d6dee1a83e0a917eb8ac643a8`.
+No captured audio quality/content, actual TinyALSA library,
+Qualcomm codec/DSP, Android service or call-audio claim.
+
+In pinned R2, the ordinary [audio HAL discovery code](https://android.googlesource.com/platform/frameworks/av/+/refs/tags/android-17.0.0_r2/media/libaudiohal/FactoryHal.cpp)
+still considers paired HIDL 6.0 Core and Effects after AIDL and newer
+HIDL versions. This makes the historical pair a genuine candidate,
+not a verified R2 product selection. The reference AIDL generic ALSA
+backend is distinct from the existing Qualcomm route/mixer/
+calibration/DSP graph. Its public TinyALSA PCM path uses ordinary
+kernel interfaces already available here. Actual linked R2 library
+and provider remain independent work.
+
+Exact stock and opt-in #42 both contain the byte-identical actual
+Talkman DSI preferred Duke nodes (first appended FDT
+`598bd41d7f31f1d21ca2b7a37de476e33fb2e1fc0d8b8a8b7bf3f10f9aa59812`).
+Each DSI half selects 720 x 2560 at the configured 60 Hz with DCS
+backlight, limits 0..255 and default logical brightness max 255.
+Touch coordinates are 0..1439 by 0..2559. These are artifact
+properties, not an actual screen or touch measurement. The exact
+historical [Light.cpp](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/lights/Light.cpp#L110)
+backlight logic was replayed on an in-memory host sink without live
+I/O: all 256 gray values, weighted primary colors, alpha, RGB
+notification independence and error/missing-node handling passed
+ASan/UBSan; five prior RGB behavior tests also passed. The exact
+existing MDSS arithmetic independently preserves 0..255 with these
+selected-FDT values; no calibration, display power or panel operation
+was tested. Independent review verified the exact sources, artifacts
+and evidence.
+
+Stock R2 Composer HIDL 2.1 ordinary mode/vsync compatibility remains,
+but Composer brightness requires a newer interface and the fallback
+to R2 LightsService expects a declared AIDL ILights/default. A
+historical HIDL Light2.0 provider alone is not that service. The
+stable AIDL V2 ordinary getLights/setLightState interface is a real
+potential adapter boundary, provided the actual existing combined
+backlight/RGB behavior, node handling and correct platform integration
+are preserved. No placeholder, new provider, or policy change.
+Exact R2 libsync retains a legacy fence fallback verified earlier;
+normal touchscreen uses CLOCK_MONOTONIC already supported. Actual
+SurfaceFlinger, HALs, on-device rendering and hardware remain untested.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
