@@ -148,6 +148,18 @@ config INPUT_EVDEV
 	  To compile this driver as a module, choose M here: the
 	  module will be called evdev.
 
+config TALKMAN_EVDEV_BOOTTIME
+	bool "Optional evdev CLOCK_BOOTTIME timestamp support (Talkman)"
+	depends on ARM64 && INPUT_EVDEV=y
+	default n
+	help
+	  Allow ordinary evdev clients to request suspend-aware event
+	  timestamps. Keep the existing default MONOTONIC and existing
+	  REALTIME/MONOTONIC switching behavior. Clock transitions involving
+	  BOOTTIME discard pending old-domain events and report SYN_DROPPED
+	  in the next complete packet. Keep disabled for the legacy product
+	  until runtime validation is complete.
+
 config INPUT_EVBUG
 	tristate "Event debugging"
 	help

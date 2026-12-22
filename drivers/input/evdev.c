@@ -27,6 +27,9 @@
 #include <linux/device.h>
 #include <linux/cdev.h>
 #include <linux/wakelock.h>
+#ifdef CONFIG_TALKMAN_EVDEV_BOOTTIME
+#include <linux/time.h>
+#endif
 #include "input-compat.h"
 
 struct evdev {
@@ -89,20 +92,84 @@ static void __pass_event(struct evdev_client *client,
 	}
 }
 
+#ifdef CONFIG_TALKMAN_EVDEV_BOOTTIME
+/* The existing timekeeper reads all offsets under its sequence counter. */
+static ktime_t evdev_mono_to_boot(ktime_t mono)
+{
+	struct timespec xtim, wtom, sleep;
+
+	get_xtime_and_monotonic_and_sleep_offset(&xtim, &wtom, &sleep);
+	return ktime_add(mono, timespec_to_ktime(sleep));
+}
+
+static int evdev_set_clock_id(struct evdev_client *client, unsigned int id)
+{
+	struct input_event event;
+	bool flush;
+
+	if (id != CLOCK_MONOTONIC && id != CLOCK_REALTIME &&
+	    id != CLOCK_BOOTTIME)
+		return -EINVAL;
+
+	spin_lock_irq(&client->buffer_lock);
+	if (client->clkid == id)
+		goto out;
+
+	flush = (client->clkid == CLOCK_BOOTTIME || id == CLOCK_BOOTTIME) &&
+		client->head != client->tail;
+	client->clkid = id;
+	if (flush) {
+		bool complete = client->packet_head != client->tail;
+		ktime_t now;
+
+		/* Discard unread events in the previous clock domain. */
+		client->tail = client->packet_head = client->head;
+		if (complete && client->use_wake_lock)
+			wake_unlock(&client->wake_lock);
+
+		now = ktime_get();
+		if (id == CLOCK_REALTIME)
+			now = ktime_sub(now, ktime_get_monotonic_offset());
+		else if (id == CLOCK_BOOTTIME)
+			now = evdev_mono_to_boot(now);
+		event.time = ktime_to_timeval(now);
+		event.type = EV_SYN;
+		event.code = SYN_DROPPED;
+		event.value = 0;
+		/* The marker is readable with the next complete SYN_REPORT. */
+		__pass_event(client, &event);
+	}
+out:
+	spin_unlock_irq(&client->buffer_lock);
+	return 0;
+}
+#endif
+
 static void evdev_pass_values(struct evdev_client *client,
 			const struct input_value *vals, unsigned int count,
-			ktime_t mono, ktime_t real)
+			ktime_t mono, ktime_t real
+#ifdef CONFIG_TALKMAN_EVDEV_BOOTTIME
+			, ktime_t boot
+#endif
+			)
 {
 	struct evdev *evdev = client->evdev;
 	const struct input_value *v;
 	struct input_event event;
 	bool wakeup = false;
 
+#ifndef CONFIG_TALKMAN_EVDEV_BOOTTIME
 	event.time = ktime_to_timeval(client->clkid == CLOCK_MONOTONIC ?
 				      mono : real);
+#endif
 
 	/* Interrupts are disabled, just acquire the lock. */
 	spin_lock(&client->buffer_lock);
+#ifdef CONFIG_TALKMAN_EVDEV_BOOTTIME
+	event.time = ktime_to_timeval(client->clkid == CLOCK_MONOTONIC ?
+				      mono : client->clkid == CLOCK_REALTIME ?
+				      real : boot);
+#endif
 
 	for (v = vals; v != vals + count; v++) {
 		event.type = v->type;
@@ -128,20 +195,34 @@ static void evdev_events(struct input_handle *handle,
 	struct evdev *evdev = handle->private;
 	struct evdev_client *client;
 	ktime_t time_mono, time_real;
+#ifdef CONFIG_TALKMAN_EVDEV_BOOTTIME
+	ktime_t time_boot;
+#endif
 
 	time_mono = ktime_get();
 	time_real = ktime_sub(time_mono, ktime_get_monotonic_offset());
+#ifdef CONFIG_TALKMAN_EVDEV_BOOTTIME
+	time_boot = evdev_mono_to_boot(time_mono);
+#endif
 
 	rcu_read_lock();
 
 	client = rcu_dereference(evdev->grab);
 
 	if (client)
-		evdev_pass_values(client, vals, count, time_mono, time_real);
+		evdev_pass_values(client, vals, count, time_mono, time_real
+#ifdef CONFIG_TALKMAN_EVDEV_BOOTTIME
+				  , time_boot
+#endif
+				  );
 	else
 		list_for_each_entry_rcu(client, &evdev->client_list, node)
 			evdev_pass_values(client, vals, count,
-					  time_mono, time_real);
+					  time_mono, time_real
+#ifdef CONFIG_TALKMAN_EVDEV_BOOTTIME
+					  , time_boot
+#endif
+					  );
 
 	rcu_read_unlock();
 }
@@ -792,10 +873,14 @@ static long evdev_do_ioctl(struct file *file, unsigned int cmd,
 	case EVIOCSCLOCKID:
 		if (copy_from_user(&i, p, sizeof(unsigned int)))
 			return -EFAULT;
+#ifdef CONFIG_TALKMAN_EVDEV_BOOTTIME
+		return evdev_set_clock_id(client, i);
+#else
 		if (i != CLOCK_MONOTONIC && i != CLOCK_REALTIME)
 			return -EINVAL;
 		client->clkid = i;
 		return 0;
+#endif
 
 	case EVIOCGKEYCODE:
 		return evdev_handle_get_keycode(dev, p);

@@ -1,0 +1,33 @@
+Talkman experimental evdev CLOCK_BOOTTIME selection
+===================================================
+
+CONFIG_TALKMAN_EVDEV_BOOTTIME is default n, for ARM64 built-in evdev only.
+This adds the conventional CLOCK_BOOTTIME selector for ordinary event
+clients, using the existing seqlock-protected kernel sleep offset added
+to the same monotonic batch sample. No new timekeeper export, no global
+clock or physical suspend changes, no change to default MONOTONIC, existing
+REALTIME/MONOTONIC switching or user event record layouts. Only transitions
+involving BOOTTIME discard unread old-domain data. Same-clock or empty
+queue requests do not create a marker. A pending queue reset creates one
+SYN_DROPPED as part of the next readable SYN_REPORT packet. A previously
+dequeued event in an overlapping read cannot be recalled.
+
+Upstream authors and lineage:
+ aac8bcf1ed3e2e97da0ec7e859d20fe3fa76bd97 (BOOTTIME)
+ 9a6b51976ea3a326b6de534beec3fd87275f4ef6 (seqcount conversion)
+ 0c3e99437a66e4c869c60c2398449e6d98f3a988 (flush prior clock queue)
+ b881d53770e68f3f9b6097a61dd1685180393f20 (empty queue)
+ bf5f18d708802737fa0db6306f6b9148f85b2efd (same clock)
+
+Standalone test only inside a generic isolated ARM64 guest with COMPAT,
+UHID and input evdev; no real keyboard, Bluetooth or host device. Use
+actual API37 Bionic static ARM64 and AArch32 talkman-boottime.c clients
+as /a64 and /a32. The separate static musl PID1 test helper mounts guest
+devtmpfs, runs both clients, then pauses. Compare exact final fixture on
+pristine, OFF, ON. Own one-button virtual joystick only, both old clocks,
+unknown clock rejection, per-client isolation, old-to-old pending queue
+unchanged, both BOOT transition directions with pending queue, same/empty
+clock selection, expected own scan events and complete lifecycle. No real
+suspend; actual nonzero suspension duration and existing wake-lock behavior
+are not established by this test. No physical sensor, Android framework
+or Lumia runtime result is implied.
