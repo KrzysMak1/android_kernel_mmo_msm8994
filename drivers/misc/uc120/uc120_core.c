@@ -6,8 +6,8 @@
  *  - anything unknown (SPI error, a PHY that answers nonsense, a property
  *    that cannot be read) ends with VBUS and VCONN off and the input
  *    current as without this driver;
- *  - the input current is only ever set from an Rp that advertises it, and
- *    never above UC120_INPUT_MA_MAX;
+ *  - the input current is only ever set from an Rp that advertises it, read
+ *    with the calibration of this PHY, and never above UC120_INPUT_MA_MAX;
  *  - no write reaches the FPGA configuration memory: only run time
  *    registers, lost at power off.
  *
@@ -210,6 +210,13 @@ static int uc120_wanted_limit(struct uc120_core *c)
 	    c->state != ST_SINK || c->host_on ||
 	    c->ops->usb_present(c->ctx) != 1)
 		return 0;
+	/* with guessed thresholds the Rp read may be the wrong one */
+	if (!c->calibrated) {
+		if (!c->cal_warned)
+			uc120_log(c, "no calibration of this PHY: input current left alone (parameter \"calibration\")\n");
+		c->cal_warned = true;
+		return 0;
+	}
 	max = uc120_max_ma(c);
 	ma = uc120_rp_ma(c->rp);
 	if (ma > max)
@@ -406,6 +413,8 @@ static int uc120_hw_init(struct uc120_core *c)
 	int i, v;
 
 	c->io_err = false;
+	c->calibrated = c->p->cal_count == sizeof(c->p->cal);
+	c->cal_warned = false;
 	uc120_wr(c, UC120_CTRL, CTRL_BASE);
 	uc120_wr(c, UC120_ROLE, ROLE_RESET | ROLE_FIXED);
 	uc120_wr(c, UC120_CFG13, 0x02);
@@ -647,9 +656,10 @@ void uc120_core_init(struct uc120_core *c, const struct uc120_ops *ops,
 int uc120_core_status(struct uc120_core *c, char *buf, int len)
 {
 	return scnprintf(buf, len,
-		"mode=%u phy=%s state=%s cc=CC%d rp=%d role=%02x ctrl=%02x vbus=%d vconn=%d host=%d limit_ma=%d pd=%d contract=%d sink_ma=%d data=%s faults=%d blocked=%d\n",
+		"mode=%u phy=%s cal=%d state=%s cc=CC%d rp=%d role=%02x ctrl=%02x vbus=%d vconn=%d host=%d limit_ma=%d pd=%d contract=%d sink_ma=%d data=%s faults=%d blocked=%d\n",
 		c->p->mode, !c->active ? "off" : c->hw_ok ? "ok" : "no-init",
-		state_names[c->state], c->orient, c->rp, c->role, c->ctrl,
+		c->calibrated, state_names[c->state], c->orient, c->rp,
+		c->role, c->ctrl,
 		c->vbus_on, c->vconn_on, c->host_on, c->limit_ma, c->pd.on,
 		c->pd.contract, c->pd.sink_ma, c->pd.dfp ? "dfp" : "ufp",
 		c->source_faults, c->blocked);

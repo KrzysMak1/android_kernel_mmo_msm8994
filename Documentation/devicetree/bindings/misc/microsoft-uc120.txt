@@ -14,7 +14,9 @@ Optional properties:
 - vconn-supply: 5 V behind VCONN, used only with the "vconn" parameter
 - microsoft,vbus-switch-gpio: pin Windows drives high while source, used
   only with the "vbus_switch" parameter
-- microsoft,calibration: 10 bytes written to the PHY registers at init
+- microsoft,calibration: 10 bytes written to the PHY registers at init,
+  measured for this unit. Without them (here or in the "calibration"
+  parameter) nominal values are written and the input current is left alone.
 
 Example (Lumia 950):
 

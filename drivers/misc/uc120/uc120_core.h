@@ -99,6 +99,7 @@ struct uc120_params {
 	unsigned int max_input_ma;
 	unsigned int source_recheck_s;	/* 0: no periodic check */
 	u8 cal[10];
+	unsigned int cal_count;		/* 10: cal is that of this PHY */
 };
 
 /*
@@ -190,6 +191,8 @@ struct uc120_core {
 	u8 ctrl, role;
 	u8 seen_conn;			/* read only monitor */
 	bool refresh;			/* resumed: read Rp again */
+	bool calibrated;	/* the PHY was set up with its own values */
+	bool cal_warned;
 	enum uc120_state state;
 	int rp;			/* 0 unknown, 1 default, 2 1.5 A, 3 3 A */
 	int orient;		/* 1 = CC1, 2 = CC2 */
