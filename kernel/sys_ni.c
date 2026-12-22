@@ -220,3 +220,4 @@ cond_syscall(sys_bpf);
 
 cond_syscall(sys_pidfd_send_signal);
 cond_syscall(sys_pidfd_open);
+cond_syscall(sys_close_range);
