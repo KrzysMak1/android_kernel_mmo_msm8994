@@ -1430,6 +1430,15 @@ config EPOLL
 	  Disabling this option will cause the kernel to be built without
 	  support for epoll family of system calls.
 
+config EPOLL_PWAIT2
+	bool "Optional time64 epoll_pwait2() support (ARM64)"
+	depends on ARM64 && EPOLL
+	default n
+	help
+	  Add the standard epoll_pwait2() syscall for ARM64 and for
+	  AArch32 compatibility tasks. Existing epoll interfaces are kept.
+	  Leave this disabled unless testing a userspace that requires it.
+
 config SIGNALFD
 	bool "Enable signalfd() system call" if EXPERT
 	select ANON_INODES

@@ -811,3 +811,12 @@ __SYSCALL(__NR_pidfd_send_signal, sys_pidfd_send_signal)
 #endif
 #define __NR_pidfd_open 434
 __SYSCALL(__NR_pidfd_open, sys_pidfd_open)
+
+#define __NR_epoll_pwait2 441
+#ifdef __ASSEMBLY__
+	/* Preserve absent entries: compat_sys_call_table is emitted in order. */
+	.rept __NR_epoll_pwait2 - ((. - compat_sys_call_table) / 8)
+	.quad sys_ni_syscall
+	.endr
+#endif
+__SYSCALL(__NR_epoll_pwait2, compat_sys_epoll_pwait2)
