@@ -74,6 +74,15 @@ config UHID
 	To compile this driver as a module, choose M here: the
 	module will be called uhid.
 
+config TALKMAN_UHID_CREATE2_INPUT2
+	bool "Talkman support for UHID_CREATE2 and UHID_INPUT2"
+	depends on ARM64 && UHID = y
+	default n
+	---help---
+	  Accept inline UHID device descriptors and compact input reports,
+	  as used by the Android Bluetooth HID host. The existing legacy
+	  event types and character device remain unchanged.
+
 config HID_GENERIC
 	tristate "Generic HID driver"
 	depends on HID

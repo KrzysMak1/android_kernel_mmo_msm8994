@@ -27,6 +27,9 @@
 
 #define UHID_NAME	"uhid"
 #define UHID_BUFSIZE	32
+/* Largest event in the original protocol, including the type field. */
+#define UHID_LEGACY_EVENT_SIZE	(sizeof(__u32) + \
+				 sizeof(struct uhid_feature_answer_req))
 
 struct uhid_device {
 	struct mutex devlock;
@@ -432,6 +435,71 @@ err_free:
 	return ret;
 }
 
+#ifdef CONFIG_TALKMAN_UHID_CREATE2_INPUT2
+static int uhid_dev_create2(struct uhid_device *uhid,
+			    const struct uhid_event *ev)
+{
+	struct hid_device *hid;
+	int ret;
+
+	if (uhid->running)
+		return -EALREADY;
+
+	uhid->rd_size = ev->u.create2.rd_size;
+	if (uhid->rd_size <= 0 || uhid->rd_size > HID_MAX_DESCRIPTOR_SIZE)
+		return -EINVAL;
+
+	uhid->rd_data = kmalloc(uhid->rd_size, GFP_KERNEL);
+	if (!uhid->rd_data)
+		return -ENOMEM;
+
+	memcpy(uhid->rd_data, ev->u.create2.rd_data, uhid->rd_size);
+
+	hid = hid_allocate_device();
+	if (IS_ERR(hid)) {
+		ret = PTR_ERR(hid);
+		goto err_free;
+	}
+
+	strncpy(hid->name, ev->u.create2.name, 127);
+	hid->name[127] = 0;
+	strncpy(hid->phys, ev->u.create2.phys, 63);
+	hid->phys[63] = 0;
+	strncpy(hid->uniq, ev->u.create2.uniq, 63);
+	hid->uniq[63] = 0;
+
+	hid->ll_driver = &uhid_hid_driver;
+	hid->hid_get_raw_report = uhid_hid_get_raw;
+	hid->hid_output_raw_report = uhid_hid_output_raw;
+	hid->bus = ev->u.create2.bus;
+	hid->vendor = ev->u.create2.vendor;
+	hid->product = ev->u.create2.product;
+	hid->version = ev->u.create2.version;
+	hid->country = ev->u.create2.country;
+	hid->driver_data = uhid;
+	hid->dev.parent = uhid_misc.this_device;
+
+	uhid->hid = hid;
+	uhid->running = true;
+
+	ret = hid_add_device(hid);
+	if (ret) {
+		hid_err(hid, "Cannot register HID device\n");
+		goto err_hid;
+	}
+
+	return 0;
+
+err_hid:
+	hid_destroy_device(hid);
+	uhid->hid = NULL;
+	uhid->running = false;
+err_free:
+	kfree(uhid->rd_data);
+	return ret;
+}
+#endif
+
 static int uhid_dev_destroy(struct uhid_device *uhid)
 {
 	if (!uhid->running)
@@ -459,6 +527,19 @@ static int uhid_dev_input(struct uhid_device *uhid, struct uhid_event *ev)
 
 	return 0;
 }
+
+#ifdef CONFIG_TALKMAN_UHID_CREATE2_INPUT2
+static int uhid_dev_input2(struct uhid_device *uhid, struct uhid_event *ev)
+{
+	if (!uhid->running)
+		return -EINVAL;
+
+	hid_input_report(uhid->hid, HID_INPUT_REPORT, ev->u.input2.data,
+			 min_t(size_t, ev->u.input2.size, UHID_DATA_MAX), 0);
+
+	return 0;
+}
+#endif
 
 static int uhid_dev_feature_answer(struct uhid_device *uhid,
 				   struct uhid_event *ev)
@@ -553,7 +634,8 @@ try_again:
 		mutex_unlock(&uhid->devlock);
 		goto try_again;
 	} else {
-		len = min(count, sizeof(**uhid->outq));
+		/* No new kernel-to-userspace event types are added here. */
+		len = min(count, UHID_LEGACY_EVENT_SIZE);
 		if (copy_to_user(buffer, uhid->outq[uhid->tail], len)) {
 			ret = -EFAULT;
 		} else {
@@ -586,22 +668,45 @@ static ssize_t uhid_char_write(struct file *file, const char __user *buffer,
 		return ret;
 
 	memset(&uhid->input_buf, 0, sizeof(uhid->input_buf));
-	len = min(count, sizeof(uhid->input_buf));
+	len = min(count, UHID_LEGACY_EVENT_SIZE);
 
 	ret = uhid_event_from_user(buffer, len, &uhid->input_buf);
 	if (ret)
 		goto unlock;
 
+#ifdef CONFIG_TALKMAN_UHID_CREATE2_INPUT2
+	/* Only the captured inline CREATE2 event needs the larger envelope. */
+	if (uhid->input_buf.type == UHID_CREATE2 && count > len) {
+		size_t extra = min(count, sizeof(uhid->input_buf)) - len;
+
+		if (copy_from_user((u8 *)&uhid->input_buf + len,
+				   buffer + len, extra)) {
+			ret = -EFAULT;
+			goto unlock;
+		}
+	}
+#endif
+
 	switch (uhid->input_buf.type) {
 	case UHID_CREATE:
 		ret = uhid_dev_create(uhid, &uhid->input_buf);
 		break;
+#ifdef CONFIG_TALKMAN_UHID_CREATE2_INPUT2
+	case UHID_CREATE2:
+		ret = uhid_dev_create2(uhid, &uhid->input_buf);
+		break;
+#endif
 	case UHID_DESTROY:
 		ret = uhid_dev_destroy(uhid);
 		break;
 	case UHID_INPUT:
 		ret = uhid_dev_input(uhid, &uhid->input_buf);
 		break;
+#ifdef CONFIG_TALKMAN_UHID_CREATE2_INPUT2
+	case UHID_INPUT2:
+		ret = uhid_dev_input2(uhid, &uhid->input_buf);
+		break;
+#endif
 	case UHID_FEATURE_ANSWER:
 		ret = uhid_dev_feature_answer(uhid, &uhid->input_buf);
 		break;
