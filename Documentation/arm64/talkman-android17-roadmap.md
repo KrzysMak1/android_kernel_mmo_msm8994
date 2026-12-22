@@ -381,6 +381,18 @@ A second boot mounted the disk with host-enforced read-only
 access, read back the exact renamed file and unmounted cleanly.
 No crash replay, device write, encrypted storage, pressure, or
 future mapping-exit/reclaim behavior was tested.
+
+### Storage userspace boundary
+
+The public Talkman [runtime fstab](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/rootdir/etc/fstab.talkman#L13-L27)
+contains an old encrypted-data option on the non-voldmanaged data
+row. The pinned [AOSP 17 r2 libfstab runtime parser](https://android.googlesource.com/platform/system/fs/fs_mgr/+/refs/tags/android-17.0.0_r2/libfstab/fstab.cpp#374)
+rejects that legacy option outside the recovery context. The bare
+filesystem passes above do not establish that the current fstab
+can be used unchanged by Android 17, nor that the encryption
+backend is supported. Preserve user data and require an
+authenticated supported encrypted-storage path; no fstab,
+encryption flag, policy, keys or device data were changed.
 [PR #25](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/25)
 adds the genuine network-order socket protocol field, as a single
 read-only 32-bit UAPI access backed by a zero-extended kernel scalar.
