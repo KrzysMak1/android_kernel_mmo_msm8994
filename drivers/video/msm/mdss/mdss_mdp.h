@@ -572,6 +572,8 @@ struct mdss_overlay_private {
 
 	int ad_state;
 	int dyn_pu_state;
+	/* Talkman: send one full frame after a PCC change (partial update). */
+	bool talkman_pcc_full_frame;
 
 	bool handoff;
 	u32 splash_mem_addr;

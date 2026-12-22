@@ -20,6 +20,8 @@
 #include <asm/cacheflush.h>
 #include <linux/atomic.h>
 #include <linux/fdtable.h>
+#include <linux/cred.h>
+#include <linux/delay.h>
 #include <linux/file.h>
 #include <linux/freezer.h>
 #include <linux/fs.h>
@@ -50,6 +52,11 @@
 #define BINDER_MIN_ALLOC (1 * PAGE_SIZE)
 
 static HLIST_HEAD(binder_devices);
+/* Freeze ioctls are serialized, even across Binder devices. */
+static DEFINE_MUTEX(binder_freeze_ioctl_lock);
+/* Serialize freeze scans with open, before taking a binder_main_lock. */
+static DEFINE_MUTEX(binder_freeze_lock);
+#define BINDER_SYSTEM_UID 1000
 
 static struct dentry *binder_debugfs_dir_entry_root;
 static struct dentry *binder_debugfs_dir_entry_proc;
@@ -167,7 +174,7 @@ enum binder_stat_types {
 };
 
 struct binder_stats {
-	int br[_IOC_NR(BR_FAILED_REPLY) + 1];
+	int br[_IOC_NR(BR_FROZEN_REPLY) + 1];
 	int bc[_IOC_NR(BC_REPLY_SG) + 1];
 };
 
@@ -340,6 +347,7 @@ struct binder_proc {
 	struct rb_root refs_by_desc;
 	struct rb_root refs_by_node;
 	int pid;
+	struct pid *tgid;
 	struct vm_area_struct *vma;
 	struct mm_struct *vma_vm_mm;
 	struct task_struct *tsk;
@@ -366,6 +374,10 @@ struct binder_proc {
 	int requested_threads_started;
 	int ready_threads;
 	long default_priority;
+	/* Protected by context->binder_main_lock. */
+	bool is_frozen;
+	bool sync_recv;
+	bool async_recv;
 	struct dentry *debugfs_entry;
 	struct binder_context *context;
 };
@@ -376,7 +388,8 @@ enum {
 	BINDER_LOOPER_STATE_EXITED      = 0x04,
 	BINDER_LOOPER_STATE_INVALID     = 0x08,
 	BINDER_LOOPER_STATE_WAITING     = 0x10,
-	BINDER_LOOPER_STATE_NEED_RETURN = 0x20
+	BINDER_LOOPER_STATE_NEED_RETURN = 0x20,
+	BINDER_LOOPER_STATE_POLL        = 0x40,
 };
 
 struct binder_thread {
@@ -2109,6 +2122,15 @@ static void binder_transaction(struct binder_proc *proc,
 	}
 	e->to_proc = target_proc->pid;
 
+	if (target_proc->is_frozen && !reply) {
+		if (!(tr->flags & TF_ONE_WAY)) {
+			target_proc->sync_recv = true;
+			return_error = BR_FROZEN_REPLY;
+			goto err_frozen;
+		}
+		target_proc->async_recv = true;
+	}
+
 	/* TODO: reuse incoming transaction for reply */
 	t = kzalloc_preempt_disabled(sizeof(*t));
 	if (t == NULL) {
@@ -2418,6 +2440,7 @@ err_alloc_tcomplete_failed:
 	kfree(t);
 	binder_stats_deleted(BINDER_STAT_TRANSACTION);
 err_alloc_t_failed:
+err_frozen:
 err_bad_call_stack:
 err_empty_call_stack:
 err_dead_binder:
@@ -3306,6 +3329,26 @@ static int binder_free_thread(struct binder_proc *proc,
 		} else
 			BUG();
 	}
+	/*
+	 * CVE-2019-2215 (upstream "ANDROID: binder: remove waitqueue when
+	 * thread exits."): if this thread used poll, remove its waitqueue
+	 * from any epoll data structures holding it, with POLLFREE.
+	 * waitqueue_active() is safe here because we hold the binder lock.
+	 */
+	if ((thread->looper & BINDER_LOOPER_STATE_POLL) &&
+	    waitqueue_active(&thread->wait)) {
+		wake_up_poll(&thread->wait, POLLHUP | POLLFREE);
+	}
+
+	/*
+	 * Avoid races between wake_up_poll() above and ep_remove_wait_queue()
+	 * called for other reasons (e.g. the epoll fd being closed);
+	 * ep_remove_wait_queue() holds an RCU read lock, so it is done after
+	 * synchronize_rcu().
+	 */
+	if (thread->looper & BINDER_LOOPER_STATE_POLL)
+		synchronize_rcu();
+
 	if (send_reply)
 		binder_send_failed_reply(send_reply, BR_DEAD_REPLY);
 	binder_release_work(&thread->todo);
@@ -3324,6 +3367,12 @@ static unsigned int binder_poll(struct file *filp,
 	binder_lock(proc->context, __func__);
 
 	thread = binder_get_thread(proc);
+	if (!thread) {
+		binder_unlock(proc->context, __func__);
+		return POLLERR;
+	}
+
+	thread->looper |= BINDER_LOOPER_STATE_POLL;
 
 	wait_for_proc_work = thread->transaction_stack == NULL &&
 		list_empty(&thread->todo) && thread->return_error == BR_OK;
@@ -3452,6 +3501,153 @@ out:
 	return ret;
 }
 
+/* Called with the owning context locked. Buffers cover all incoming queues,
+ * including a node's deferred oneway transactions. The stacks also cover
+ * outgoing transactions and incoming calls whose buffer has been freed.
+ */
+static bool binder_proc_has_pending_txns(struct binder_proc *proc)
+{
+	struct rb_node *n;
+
+	for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
+		struct binder_thread *thread = rb_entry(n, struct binder_thread,
+						       rb_node);
+
+		if (thread->transaction_stack)
+			return true;
+	}
+	for (n = rb_first(&proc->allocated_buffers); n; n = rb_next(n)) {
+		struct binder_buffer *buffer = rb_entry(n, struct binder_buffer,
+						       rb_node);
+
+		if (buffer->transaction)
+			return true;
+	}
+	return false;
+}
+
+static bool binder_update_freeze(struct pid *pid, int enable,
+				 struct binder_frozen_status_info *status)
+{
+	struct binder_device *device;
+	bool found = false;
+
+	mutex_lock(&binder_freeze_lock);
+	hlist_for_each_entry(device, &binder_devices, hlist) {
+		struct binder_context *context = &device->context;
+		struct binder_proc *proc;
+
+		binder_lock(context, __func__);
+		hlist_for_each_entry(proc, &context->binder_procs, proc_node) {
+			if (proc->tgid != pid)
+				continue;
+
+			found = true;
+			if (status) {
+				status->sync_recv |= proc->sync_recv;
+				if (binder_proc_has_pending_txns(proc))
+					status->sync_recv |= 2;
+				status->async_recv |= proc->async_recv;
+			} else {
+				proc->sync_recv = false;
+				proc->async_recv = false;
+				proc->is_frozen = enable;
+			}
+		}
+		binder_unlock(context, __func__);
+	}
+	mutex_unlock(&binder_freeze_lock);
+	return found;
+}
+
+static int binder_ioctl_freeze(struct binder_freeze_info *info)
+{
+	struct binder_frozen_status_info status;
+	unsigned long deadline;
+	struct pid *pid;
+	int ret = -EINVAL;
+
+	pid = find_get_pid(info->pid);
+	if (!pid)
+		return -EINVAL;
+
+	if (!binder_update_freeze(pid, info->enable, NULL))
+		goto out;
+	ret = 0;
+	if (!info->enable)
+		goto out;
+
+	deadline = jiffies + msecs_to_jiffies(info->timeout_ms);
+	for (;;) {
+		status.sync_recv = 0;
+		status.async_recv = 0;
+		if (!binder_update_freeze(pid, 0, &status)) {
+			ret = -EINVAL;
+			break;
+		}
+		if (!(status.sync_recv & 2))
+			goto out;
+		if (time_after_eq(jiffies, deadline)) {
+			ret = -EAGAIN;
+			break;
+		}
+
+		/* Existing work can complete while no context lock is held. */
+		msleep_interruptible(5);
+		if (signal_pending(current)) {
+			ret = -EINTR;
+			break;
+		}
+	}
+
+	binder_update_freeze(pid, 0, NULL);
+out:
+	put_pid(pid);
+	return ret;
+}
+
+static int binder_ioctl_freezer(unsigned int cmd, void __user *ubuf)
+{
+	int ret;
+
+	/* The device nodes are world-accessible on Android. */
+	if (!uid_eq(current_euid(), make_kuid(&init_user_ns, BINDER_SYSTEM_UID)) &&
+	    !capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	ret = mutex_lock_interruptible(&binder_freeze_ioctl_lock);
+	if (ret)
+		return ret;
+
+	if (cmd == BINDER_FREEZE) {
+		struct binder_freeze_info info;
+
+		ret = -EFAULT;
+		if (!copy_from_user(&info, ubuf, sizeof(info)))
+			ret = binder_ioctl_freeze(&info);
+	} else {
+		struct binder_frozen_status_info status;
+		struct pid *pid;
+
+		ret = -EFAULT;
+		if (copy_from_user(&status, ubuf, sizeof(status)))
+			goto unlock;
+		status.sync_recv = 0;
+		status.async_recv = 0;
+		pid = find_get_pid(status.pid);
+		ret = -EINVAL;
+		if (!pid)
+			goto unlock;
+		if (binder_update_freeze(pid, 0, &status))
+			ret = copy_to_user(ubuf, &status, sizeof(status)) ? -EFAULT : 0;
+		put_pid(pid);
+	}
+
+unlock:
+	mutex_unlock(&binder_freeze_ioctl_lock);
+	return ret;
+}
+
 static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	int ret;
@@ -3469,6 +3665,11 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	ret = wait_event_interruptible(binder_user_error_wait, binder_stop_on_user_error < 2);
 	if (ret)
 		goto err_unlocked;
+
+	if (cmd == BINDER_FREEZE || cmd == BINDER_GET_FROZEN_INFO) {
+		ret = binder_ioctl_freezer(cmd, ubuf);
+		goto err_unlocked;
+	}
 
 	binder_lock(context, __func__);
 	thread = binder_get_thread(proc);
@@ -3693,6 +3894,7 @@ static int binder_open(struct inode *nodp, struct file *filp)
 {
 	struct binder_proc *proc;
 	struct binder_device *binder_dev;
+	struct binder_device *device;
 
 	binder_debug(BINDER_DEBUG_OPEN_CLOSE, "binder_open: %d:%d\n",
 		     current->group_leader->pid, current->pid);
@@ -3702,6 +3904,7 @@ static int binder_open(struct inode *nodp, struct file *filp)
 		return -ENOMEM;
 	get_task_struct(current->group_leader);
 	proc->tsk = current->group_leader;
+	proc->tgid = get_task_pid(proc->tsk, PIDTYPE_PID);
 	INIT_LIST_HEAD(&proc->todo);
 	init_waitqueue_head(&proc->wait);
 	proc->default_priority = task_nice(current);
@@ -3709,6 +3912,23 @@ static int binder_open(struct inode *nodp, struct file *filp)
 				  miscdev);
 	proc->context = &binder_dev->context;
 	INIT_LIST_HEAD(&proc->buffers);
+
+	mutex_lock(&binder_freeze_lock);
+	hlist_for_each_entry(device, &binder_devices, hlist) {
+		struct binder_context *context = &device->context;
+		struct binder_proc *other;
+
+		binder_lock(context, __func__);
+		hlist_for_each_entry(other, &context->binder_procs, proc_node) {
+			if (other->tgid == proc->tgid && other->is_frozen) {
+				proc->is_frozen = true;
+				break;
+			}
+		}
+		binder_unlock(context, __func__);
+		if (proc->is_frozen)
+			break;
+	}
 
 	binder_lock(proc->context, __func__);
 
@@ -3719,6 +3939,7 @@ static int binder_open(struct inode *nodp, struct file *filp)
 	filp->private_data = proc;
 
 	binder_unlock(proc->context, __func__);
+	mutex_unlock(&binder_freeze_lock);
 
 	if (binder_debugfs_dir_entry_proc) {
 		char strbuf[11];
@@ -3932,6 +4153,7 @@ static void binder_deferred_release(struct binder_proc *proc)
 		vfree(proc->buffer);
 	}
 
+	put_pid(proc->tgid);
 	put_task_struct(proc->tsk);
 
 	binder_debug(BINDER_DEBUG_OPEN_CLOSE,
@@ -4199,7 +4421,8 @@ static const char * const binder_return_strings[] = {
 	"BR_FINISHED",
 	"BR_DEAD_BINDER",
 	"BR_CLEAR_DEATH_NOTIFICATION_DONE",
-	"BR_FAILED_REPLY"
+	"BR_FAILED_REPLY",
+	"BR_FROZEN_REPLY",
 };
 
 static const char * const binder_command_strings[] = {

@@ -67,6 +67,10 @@ extern void tcp_time_wait(struct sock *sk, int state, int timeo);
 /* Minimal accepted MSS. It is (60+60+8) - (20+20). */
 #define TCP_MIN_MSS		88U
 
+/* CVE-2019-11477: minimal sender MSS and resulting minimal GSO size. */
+#define TCP_MIN_SND_MSS		48
+#define TCP_MIN_GSO_SIZE	(TCP_MIN_SND_MSS - MAX_TCP_OPTION_SPACE)
+
 /* The least MTU to use for probing */
 #define TCP_BASE_MSS		512
 

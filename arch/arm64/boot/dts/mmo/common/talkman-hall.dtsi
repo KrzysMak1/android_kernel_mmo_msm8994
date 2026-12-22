@@ -1,0 +1,23 @@
+/* Lumia 950: both active-low polarities verified with a physical magnet. */
+/ {
+	talkman-hall-switches {
+		compatible = "gpio-keys";
+		input-name = "Talkman Hall switches";
+		status = "okay";
+		front-lid {
+			label = "Lumia Hall front-lid";
+			gpios = <&msm_gpio 42 1>;
+			linux,input-type = <5>; /* EV_SW */
+			linux,code = <0>; /* SW_LID */
+			debounce-interval = <30>;
+			gpio-key,wakeup;
+		};
+		rear-cover {
+			label = "Lumia Hall rear-cover";
+			gpios = <&msm_gpio 75 1>;
+			linux,input-type = <5>; /* EV_SW */
+			linux,code = <16>; /* SW_MACHINE_COVER, reserved in old SW_MAX */
+			debounce-interval = <30>;
+		};
+	};
+};

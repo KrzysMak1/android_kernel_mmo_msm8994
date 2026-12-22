@@ -1022,6 +1022,20 @@ static void msm_vfe44_cfg_fetch_engine(struct vfe_device *vfe_dev,
 	return;
 }
 
+/*
+ * Front camera (Ducati SMIA 0x2140) appends 8 dummy pixels (SMIA frame
+ * format descriptor code 2) to every CSI line, so the CAMIF sees
+ * 2592+8 / 1296+8 pixels per line while pixels_per_line is programmed to
+ * the visible width.  CAMIF then flags a line-length error on every frame
+ * (camif status 0xa28 = 2600).  Opt-in (default 0): widen the expected line
+ * length by this many pixels for the two front geometries only; the
+ * first/last pixel window (visible area) is left untouched.
+ */
+static int camif_front_line_pad;
+module_param(camif_front_line_pad, int, 0644);
+MODULE_PARM_DESC(camif_front_line_pad,
+	"extra pixels per CAMIF line for 2592/1296 wide inputs (front SMIA dummy, 8)");
+
 static void msm_vfe44_cfg_camif(struct vfe_device *vfe_dev,
 	struct msm_vfe_pix_cfg *pix_cfg)
 {
@@ -1055,8 +1069,16 @@ static void msm_vfe44_cfg_camif(struct vfe_device *vfe_dev,
 	subsample_period = camif_cfg->subsample_cfg.irq_subsample_period;
 	subsample_pattern = camif_cfg->subsample_cfg.irq_subsample_pattern;
 
-	msm_camera_io_w(camif_cfg->lines_per_frame << 16 |
-		camif_cfg->pixels_per_line, vfe_dev->vfe_base + 0x300);
+	{
+		uint32_t ppl = camif_cfg->pixels_per_line;
+
+		if (camif_front_line_pad > 0 && camif_front_line_pad <= 16 &&
+		    (ppl == 2592 || ppl == 1296) &&
+		    last_pixel + 1 == ppl && first_pixel == 0)
+			ppl += camif_front_line_pad;
+		msm_camera_io_w(camif_cfg->lines_per_frame << 16 | ppl,
+			vfe_dev->vfe_base + 0x300);
+	}
 
 	msm_camera_io_w(first_pixel << 16 | last_pixel,
 	vfe_dev->vfe_base + 0x304);

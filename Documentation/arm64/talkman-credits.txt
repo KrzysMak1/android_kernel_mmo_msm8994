@@ -1,0 +1,30 @@
+Talkman (Microsoft Lumia 950, RM-1104/RM-1118) -- credits for borrowed code
+===========================================================================
+
+Camera flash "Hill" (3-LED, CCI master 0, 8-bit 0x60, ID 0x16)
+-------------------------------------------------------------
+Compiled only when the kernel is built with TALKMAN_HILL_FLASH=1.
+
+- Himanshu Raj (hraj9258, github.com/hraj9258/android_kernel_mmo_msm8994,
+  branch talkman-cam-clean, commit bb9466cbe5d10c71171ac884356499c0c7cebf81,
+  GPL-2.0 only): the Hill register map recovered from qccamflash8992.sys, the
+  generic I2C flash binding of msm_flash.c (qcom,flash-slave-addr and the
+  flat register/value setting arrays), the four fixes of its I2C path, the
+  flash_high_timeout_ms watchdog, the Windows heat-load budget, the frame sync
+  hooks (msm_flash_sync.h), hill.c with the /sys/class/leds/flash-torch class
+  device, and the device tree layout of msm8992-talkman-camera.dtsi used by
+  arch/arm64/boot/dts/mmo/compat/make-talkman-hill-dtb.sh.
+  Files here: sensor/flash/msm_flash_hill.[ch], sensor/flash/hill.c,
+  camera_v2/msm_flash_sync.h.
+- Lorenzo Giannoccaro (giannoccarol,
+  github.com/giannoccarol/android_kernel_mmo_msm8994, branch
+  lineage-23-cityman): the part ID check before any write
+  (b33387258375a7df02b726e9c10ff4d3f95c2463) and the credits header of hill.c
+  (3efa8fbada481eaad36808374a65dae25260c3b5), both GPL-2.0 only.
+- Own additions of this port (marked "TALKMAN E6" in the sources): bench stage
+  gate (hill_stage), dt-only mode, torch software auto-off, off on release,
+  hill_identify, level cap of the LED class torch, lowest-level operating
+  points in make-talkman-hill-dtb.sh.  NOT 1:1 with Windows.
+- Not copied: libflash_hill / flash_lib_hill.c of hraj9258 (no license stated
+  in the repository); the userspace library of this port is written from
+  scratch (device/msft/talkman/camera/sensors/hill_flash, Apache-2.0).

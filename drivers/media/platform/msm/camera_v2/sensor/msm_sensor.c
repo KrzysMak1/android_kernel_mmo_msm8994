@@ -17,9 +17,470 @@
 #include "msm_camera_i2c_mux.h"
 #include <linux/regulator/rpm-smd-regulator.h>
 #include <linux/regulator/consumer.h>
+#include <linux/delay.h>
 
 #undef CDBG
 #define CDBG(fmt, args...) pr_debug(fmt, ##args)
+
+void msm_csid_dump_all(const char *why);
+void msm_csiphy_dump_all(const char *why);
+
+/* 32-bit mm-camera sometimes ships addr+data only (4 bytes). Kernel
+ * msm_camera_i2c_reg_array also has delay (8 bytes). */
+struct msm_camera_i2c_reg_array_u32 {
+	uint16_t reg_addr;
+	uint16_t reg_data;
+} __packed;
+
+static int msm_sensor_copy_i2c_reg_array(
+	struct msm_camera_i2c_reg_array **dst, const void __user *src,
+	uint16_t size)
+{
+	struct msm_camera_i2c_reg_array *k;
+	struct msm_camera_i2c_reg_array_u32 *u;
+	uint16_t i;
+
+	if (!dst || !src || !size)
+		return -EINVAL;
+	k = kzalloc(size * sizeof(*k), GFP_KERNEL);
+	if (!k)
+		return -ENOMEM;
+	if (!copy_from_user(k, src, size * sizeof(*k))) {
+		*dst = k;
+		return 0;
+	}
+	u = kzalloc(size * sizeof(*u), GFP_KERNEL);
+	if (!u) {
+		kfree(k);
+		return -ENOMEM;
+	}
+	if (copy_from_user(u, src, size * sizeof(*u))) {
+		kfree(u);
+		kfree(k);
+		return -EFAULT;
+	}
+	for (i = 0; i < size; i++) {
+		k[i].reg_addr = u[i].reg_addr;
+		k[i].reg_data = u[i].reg_data;
+		k[i].delay = 0;
+	}
+	kfree(u);
+	*dst = k;
+	return 0;
+}
+
+static void msm_sensor_misc_regulator(struct msm_sensor_ctrl_t *sctrl,
+	uint32_t enable);
+
+static int msm_sensor_ensure_power_up(struct msm_sensor_ctrl_t *s_ctrl)
+{
+	int32_t rc;
+
+	if (s_ctrl->sensor_state == MSM_SENSOR_POWER_UP)
+		return 0;
+	pr_info("%s: %s sensor_state=%d, power-up before I2C\n",
+		__func__, s_ctrl->sensordata->sensor_name,
+		s_ctrl->sensor_state);
+	if (!s_ctrl->func_tbl || !s_ctrl->func_tbl->sensor_power_up)
+		return -EFAULT;
+	if (s_ctrl->sensordata->misc_regulator)
+		msm_sensor_misc_regulator(s_ctrl, 1);
+	rc = s_ctrl->func_tbl->sensor_power_up(s_ctrl);
+	if (rc < 0) {
+		pr_err("%s: %s power-up failed rc %d\n",
+			__func__, s_ctrl->sensordata->sensor_name, rc);
+		return rc;
+	}
+	s_ctrl->sensor_state = MSM_SENSOR_POWER_UP;
+	return 0;
+}
+
+/* R02 proposal. Register samples come from the powered rear sensor and are
+ * refreshed only on successful native camera writes. All transfers run
+ * under that sensor's msm_sensor_mutex. */
+static bool talkman_sensor_temp;
+module_param_named(talkman_sensor_temp, talkman_sensor_temp, bool, 0644);
+static int talkman_sensor_temperature = -128;
+static unsigned long talkman_sensor_temp_next;
+static bool talkman_sensor_temp_active;
+
+/* N6/N6b optional kernel-side CCI group-hold release stamp (default off).
+ * Records exact kernel ktime_get_ns() at SMIA++ 0x0104=0 completion to
+ * eliminate userspace scheduling jitter around the N+2 SOF latch edge, and
+ * exports both cameras' latest record read-only via module parameter
+ * /sys/module/msm_sensor/parameters/talkman_cci_ack_last. */
+static bool talkman_cci_ack_stamp;
+module_param_named(talkman_cci_ack_stamp, talkman_cci_ack_stamp, bool, 0644);
+struct talkman_cci_ack_rec {
+	u64 mono_ns;
+	u32 seq;
+	u16 ag;
+	u16 dg;
+	u16 lines;
+	u8 shift;
+	u8 valid;
+};
+static DEFINE_SPINLOCK(talkman_cci_ack_lock);
+static struct talkman_cci_ack_rec talkman_cci_ack_last[2];
+
+static void talkman_cci_ack_after_write(struct msm_sensor_ctrl_t *s_ctrl,
+	const struct msm_camera_i2c_reg_array *regs, uint16_t size, int rc)
+{
+	u16 i, ag = 0, dg = 0, lines = 0;
+	u8 shift = 0, hold_rel = 0;
+	unsigned long flags;
+	u64 now_ns;
+	int cam;
+
+	if (rc < 0 || !READ_ONCE(talkman_cci_ack_stamp) || !regs || size < 6)
+		return;
+	cam = (s_ctrl && s_ctrl->sensordata && s_ctrl->sensordata->sensor_info &&
+	       s_ctrl->sensordata->sensor_info->position == FRONT_CAMERA_B) ? 1 : 0;
+	for (i = 0; i < size; i++) {
+		switch (regs[i].reg_addr) {
+		case 0x0104: if (regs[i].reg_data == 0) hold_rel = 1; break;
+		case 0x0202: lines = (lines & 0x00ff) | ((regs[i].reg_data & 0xff) << 8); break;
+		case 0x0203: lines = (lines & 0xff00) | (regs[i].reg_data & 0xff); break;
+		case 0x0204: ag = (ag & 0x00ff) | ((regs[i].reg_data & 0xff) << 8); break;
+		case 0x0205: ag = (ag & 0xff00) | (regs[i].reg_data & 0xff); break;
+		case 0x020e: dg = (dg & 0x00ff) | ((regs[i].reg_data & 0xff) << 8); break;
+		case 0x020f: dg = (dg & 0xff00) | (regs[i].reg_data & 0xff); break;
+		case 0x3028: if (!cam) shift = regs[i].reg_data & 0x07; break;
+		}
+	}
+	if (!hold_rel || !lines)
+		return;
+	now_ns = (u64)ktime_to_ns(ktime_get());
+	spin_lock_irqsave(&talkman_cci_ack_lock, flags);
+	talkman_cci_ack_last[cam].mono_ns = now_ns;
+	talkman_cci_ack_last[cam].ag = ag;
+	talkman_cci_ack_last[cam].dg = dg;
+	talkman_cci_ack_last[cam].lines = lines;
+	talkman_cci_ack_last[cam].shift = shift;
+	talkman_cci_ack_last[cam].seq++;
+	talkman_cci_ack_last[cam].valid = 1;
+	spin_unlock_irqrestore(&talkman_cci_ack_lock, flags);
+}
+
+static int talkman_cci_ack_last_get(char *buf, const struct kernel_param *kp)
+{
+	struct talkman_cci_ack_rec snap[2];
+	unsigned long flags;
+
+	if (!READ_ONCE(talkman_cci_ack_stamp))
+		return scnprintf(buf, PAGE_SIZE, "disabled\n");
+	spin_lock_irqsave(&talkman_cci_ack_lock, flags);
+	snap[0] = talkman_cci_ack_last[0];
+	snap[1] = talkman_cci_ack_last[1];
+	spin_unlock_irqrestore(&talkman_cci_ack_lock, flags);
+	return scnprintf(buf, PAGE_SIZE,
+		"0 %u %u %llu %u %u %u %u\n1 %u %u %llu %u %u %u %u\n",
+		snap[0].valid, snap[0].seq, (unsigned long long)snap[0].mono_ns,
+		snap[0].ag, snap[0].dg, snap[0].lines, snap[0].shift,
+		snap[1].valid, snap[1].seq, (unsigned long long)snap[1].mono_ns,
+		snap[1].ag, snap[1].dg, snap[1].lines, snap[1].shift);
+}
+
+static const struct kernel_param_ops talkman_cci_ack_last_ops = {
+	.get = talkman_cci_ack_last_get,
+};
+module_param_cb(talkman_cci_ack_last, &talkman_cci_ack_last_ops, NULL, 0444);
+
+static int talkman_sensor_temp_get(char *buf, const struct kernel_param *kp)
+{
+	int value = -128;
+
+	if (READ_ONCE(talkman_sensor_temp) &&
+	    READ_ONCE(talkman_sensor_temp_active) &&
+	    time_before(jiffies, READ_ONCE(talkman_sensor_temp_next) + HZ))
+		value = READ_ONCE(talkman_sensor_temperature);
+	return scnprintf(buf, PAGE_SIZE, "%d", value);
+}
+
+static const struct kernel_param_ops talkman_sensor_temp_ops = {
+	.get = talkman_sensor_temp_get,
+};
+module_param_cb(talkman_sensor_temperature, &talkman_sensor_temp_ops, NULL,
+	0444);
+
+static bool talkman_sensor_temp_target(const struct msm_sensor_ctrl_t *s_ctrl)
+{
+	return s_ctrl->sensordata && s_ctrl->sensordata->sensor_name &&
+		s_ctrl->sensordata->slave_info &&
+		s_ctrl->sensordata->slave_info->sensor_id == 0x0230 &&
+		s_ctrl->sensordata->slave_info->sensor_slave_addr == 0x20 &&
+		!strcmp(s_ctrl->sensordata->sensor_name, "mot_imx230");
+}
+
+static void talkman_sensor_temp_clear(void)
+{
+	WRITE_ONCE(talkman_sensor_temp_active, false);
+	WRITE_ONCE(talkman_sensor_temperature, -128);
+}
+
+static bool talkman_sensor_temp_observe(struct msm_sensor_ctrl_t *s_ctrl)
+{
+	return (READ_ONCE(talkman_sensor_temp) ||
+		READ_ONCE(talkman_sensor_temp_active)) &&
+		talkman_sensor_temp_target(s_ctrl);
+}
+
+static void talkman_sensor_temp_update(struct msm_sensor_ctrl_t *s_ctrl,
+	int stream, int rc)
+{
+	struct msm_camera_i2c_client *c = s_ctrl->sensor_i2c_client;
+	uint16_t raw = 0;
+
+	if (rc < 0 || !c || !c->i2c_func_tbl ||
+	    c->addr_type != MSM_CAMERA_I2C_WORD_ADDR ||
+	    s_ctrl->sensor_state != MSM_SENSOR_POWER_UP) {
+		talkman_sensor_temp_clear();
+		return;
+	}
+	if (stream == 1 && READ_ONCE(talkman_sensor_temp)) {
+		talkman_sensor_temp_clear();
+		rc = c->i2c_func_tbl->i2c_write(c, 0x0138, 1,
+			MSM_CAMERA_I2C_BYTE_DATA);
+		if (!rc) {
+			WRITE_ONCE(talkman_sensor_temp_next, jiffies + HZ / 10);
+			WRITE_ONCE(talkman_sensor_temp_active, true);
+		}
+		pr_info("TALKMAN_SENSOR_TEMP stream=1 enable_rc=%d\n", rc);
+		return;
+	}
+	if (stream == 0 || !READ_ONCE(talkman_sensor_temp)) {
+		if (READ_ONCE(talkman_sensor_temp_active))
+			c->i2c_func_tbl->i2c_write(c, 0x0138, 0,
+				MSM_CAMERA_I2C_BYTE_DATA);
+		talkman_sensor_temp_clear();
+		return;
+	}
+	if (!READ_ONCE(talkman_sensor_temp_active) ||
+	    time_before(jiffies, READ_ONCE(talkman_sensor_temp_next)))
+		return;
+	rc = c->i2c_func_tbl->i2c_read(c, 0x013a, &raw,
+		MSM_CAMERA_I2C_BYTE_DATA);
+	WRITE_ONCE(talkman_sensor_temperature, rc < 0 ? -128 : (s8)raw);
+	WRITE_ONCE(talkman_sensor_temp_next, jiffies + HZ);
+	pr_info("TALKMAN_SENSOR_TEMP sample=%d read_rc=%d\n",
+		READ_ONCE(talkman_sensor_temperature), rc);
+}
+
+static void talkman_sensor_temp_after_write(struct msm_sensor_ctrl_t *s_ctrl,
+	const struct msm_camera_i2c_reg_array *regs, uint16_t count, int rc)
+{
+	int stream = -1;
+	unsigned int i;
+
+	if (!talkman_sensor_temp_observe(s_ctrl))
+		return;
+	for (i = 0; i < count; ++i)
+		if (regs[i].reg_addr == 0x0100)
+			stream = regs[i].reg_data & 1;
+	talkman_sensor_temp_update(s_ctrl, stream, rc);
+}
+
+static void talkman_sensor_temp_after_seq(struct msm_sensor_ctrl_t *s_ctrl,
+	const struct msm_camera_i2c_seq_reg_array *regs, uint16_t count, int rc)
+{
+	int stream = -1;
+	unsigned int i, offset;
+
+	if (!talkman_sensor_temp_observe(s_ctrl))
+		return;
+	for (i = 0; i < count; ++i) {
+		if (regs[i].reg_addr > 0x0100)
+			continue;
+		offset = 0x0100 - regs[i].reg_addr;
+		if (offset < sizeof(regs[i].reg_data) &&
+		    offset < regs[i].reg_data_size)
+			stream = regs[i].reg_data[offset] & 1;
+	}
+	talkman_sensor_temp_update(s_ctrl, stream, rc);
+}
+
+/* Synchronous register/clock tracing is opt-in: it changes capture timing. */
+static bool talkman_sensor_trace;
+module_param_named(talkman_sensor_trace, talkman_sensor_trace, bool, 0644);
+MODULE_PARM_DESC(talkman_sensor_trace, "Enable synchronous sensor stream diagnostics");
+
+static bool talkman_pdaf_trace;
+module_param_named(talkman_pdaf_trace, talkman_pdaf_trace, bool, 0644);
+MODULE_PARM_DESC(talkman_pdaf_trace, "Log IMX230 PDAF mode table writes");
+
+static void msm_sensor_log_pdaf_write(struct msm_sensor_ctrl_t *s_ctrl,
+	const struct msm_camera_i2c_reg_setting *setting, int rc)
+{
+	const struct msm_camera_i2c_reg_array *regs = setting->reg_setting;
+	int i, grid = -1, bottom = -1;
+
+	if (!talkman_pdaf_trace ||
+	    strcmp(s_ctrl->sensordata->sensor_name, "mot_imx230") ||
+	    setting->addr_type != MSM_CAMERA_I2C_WORD_ADDR ||
+	    setting->data_type != MSM_CAMERA_I2C_BYTE_DATA)
+		return;
+
+	for (i = 0; i < setting->size; i++) {
+		if (regs[i].reg_addr == 0x3121)
+			grid = regs[i].reg_data;
+		if (regs[i].reg_addr == 0x3123)
+			bottom = regs[i].reg_data;
+	}
+	if (grid >= 0 || bottom >= 0)
+		pr_info("PDAF2_I2C entries=%u reg3121=%d reg3123=%d rc=%d\n",
+			setting->size, grid, bottom, rc);
+}
+
+#ifdef CONFIG_COMPAT
+static void msm_sensor_log_i2c_setting32(const char *tag, int state,
+	uint32_t setting, const uint32_t *raw,
+	const struct msm_camera_i2c_reg_setting32 *s32)
+{
+	if (!talkman_sensor_trace)
+		return;
+	pr_info("%s: %s state=%d setting=0x%x raw %08x %08x %08x %08x %08x ptr=0x%x size=%u addr_t=%d data_t=%d delay=%u\n",
+		__func__, tag, state, setting,
+		raw[0], raw[1], raw[2], raw[3], raw[4],
+		s32->reg_setting, s32->size, s32->addr_type,
+		s32->data_type, s32->delay);
+}
+#endif
+
+static void msm_sensor_log_i2c_regs(const char *tag,
+	const struct msm_camera_i2c_reg_array *r, uint16_t size)
+{
+	int i, n;
+
+	if (!talkman_sensor_trace || !r || !size)
+		return;
+	n = size < 8 ? size : 8;
+	for (i = 0; i < n; i++)
+		pr_info("%s: %s [%d/%u] addr=0x%04x data=0x%04x delay=%u\n",
+			__func__, tag, i, size, r[i].reg_addr, r[i].reg_data,
+			r[i].delay);
+}
+
+/* Optional readback at a successful start, with no writes or retries. */
+static bool talkman_winmodes_trace;
+module_param_named(talkman_winmodes_trace, talkman_winmodes_trace, bool, 0644);
+MODULE_PARM_DESC(talkman_winmodes_trace, "Read IMX230 frame timing and SMIA limits on stream start");
+
+/*
+ * SMIA++ identity reads from the Windows ARM32 rear SMIApp
+ * (0x417A6C–0x417AD6). Use the powered client selected by msm_sensor.
+ * The name is a diagnostic DCC candidate, with no revision override.
+ */
+static void msm_sensor_winmodes_identity(struct msm_camera_i2c_client *client,
+	const char *sensor_name)
+{
+	uint16_t model = 0, revision = 0, manufacturer = 0;
+	int model_rc, revision_rc, manufacturer_rc;
+
+	model_rc = client->i2c_func_tbl->i2c_read(client, 0x0000, &model,
+						MSM_CAMERA_I2C_WORD_DATA);
+	revision_rc = client->i2c_func_tbl->i2c_read(client, 0x0002, &revision,
+						   MSM_CAMERA_I2C_BYTE_DATA);
+	manufacturer_rc = client->i2c_func_tbl->i2c_read(client, 0x0003,
+						&manufacturer, MSM_CAMERA_I2C_BYTE_DATA);
+	if (model_rc || revision_rc || manufacturer_rc || !model ||
+	    model == 0xffff || !manufacturer || manufacturer >= 0xff ||
+	    revision >= 0xff) {
+		pr_info("WINMODES_ID sensor=%s status=unavailable rc=%d/%d/%d\n",
+			sensor_name, model_rc, revision_rc, manufacturer_rc);
+		return;
+	}
+	pr_info("WINMODES_ID sensor=%s dcc=%02X%04X%02X\n", sensor_name,
+		manufacturer, model, revision);
+}
+
+static void msm_sensor_winmodes_probe(struct msm_sensor_ctrl_t *s_ctrl,
+	const struct msm_camera_i2c_reg_array *regs, uint16_t size, int rc)
+{
+	static const uint16_t address[] = {
+		0x0340, 0x0342, 0x034c, 0x034e, 0x0112, 0x0900,
+		0x1138, 0x1140, 0x1144, 0x114a, 0x1700,
+	};
+	uint16_t value[ARRAY_SIZE(address)] = { 0 };
+	struct msm_camera_i2c_client *client;
+	unsigned int valid = 0, i;
+	const char *name;
+	bool rear;
+
+	if (!talkman_winmodes_trace || rc || !regs || !s_ctrl ||
+	    !s_ctrl->sensordata || !s_ctrl->sensordata->slave_info ||
+	    !s_ctrl->sensordata->sensor_name)
+		return;
+	name = s_ctrl->sensordata->sensor_name;
+	rear = !strcmp(name, "mot_imx230") &&
+		s_ctrl->sensordata->slave_info->sensor_id == 0x0230;
+	if (!rear && (strcmp(name, "ducati") ||
+	    s_ctrl->sensordata->slave_info->sensor_id != 0x2140))
+		return;
+	for (i = 0; i < size; i++)
+		if (regs[i].reg_addr == 0x0100 && regs[i].reg_data == 1)
+			break;
+	if (i == size)
+		return;
+	client = s_ctrl->sensor_i2c_client;
+	if (!client || !client->i2c_func_tbl || !client->i2c_func_tbl->i2c_read)
+		return;
+	msm_sensor_winmodes_identity(client, name);
+	if (!rear)
+		return;
+	for (i = 0; i < ARRAY_SIZE(address); i++)
+		if (!client->i2c_func_tbl->i2c_read(client, address[i], &value[i],
+		    MSM_CAMERA_I2C_WORD_DATA))
+			valid |= 1U << i;
+	pr_info("WINMODES_I2C valid=0x%x fll=%u ll=%u width=%u height=%u fmt=0x%04x bin=0x%04x clk_tree_vt=0x%04x min_fll=%u min_ll=%u min_blank=%u min_binned_fll=%u\n",
+		valid, value[0], value[1], value[2], value[3], value[4],
+		value[5], value[6], value[7], value[8], value[9], value[10]);
+}
+
+static void msm_sensor_stream_on_probe(struct msm_sensor_ctrl_t *s_ctrl,
+	const struct msm_camera_i2c_reg_array *r, uint16_t size, int rc_write)
+{
+	int i, saw = 0;
+	uint16_t mode = 0xffff, model = 0xffff, lanes = 0xffff;
+
+	msm_sensor_winmodes_probe(s_ctrl, r, size, rc_write);
+	if (!talkman_sensor_trace || !r || !size)
+		return;
+	if (size == 1)
+		saw = 1;
+	for (i = 0; i < size; i++) {
+		if (r[i].reg_addr == 0x0100)
+			saw = 1;
+	}
+	if (!saw)
+		return;
+
+	pr_info("%s: stream-on I2C write rc=%d size=%u first=0x%04x=0x%04x (vs CSID CFG earlier)\n",
+		__func__, rc_write, size, r[0].reg_addr, r[0].reg_data);
+	msm_cam_dump_mclk0_pad("stream_on_i2c", 1);
+
+	if (s_ctrl && s_ctrl->sensor_i2c_client &&
+	    s_ctrl->sensor_i2c_client->i2c_func_tbl &&
+	    s_ctrl->sensor_i2c_client->i2c_func_tbl->i2c_read) {
+		s_ctrl->sensor_i2c_client->i2c_func_tbl->i2c_read(
+			s_ctrl->sensor_i2c_client, 0x0100, &mode,
+			MSM_CAMERA_I2C_BYTE_DATA);
+		s_ctrl->sensor_i2c_client->i2c_func_tbl->i2c_read(
+			s_ctrl->sensor_i2c_client, 0x0000, &model,
+			MSM_CAMERA_I2C_WORD_DATA);
+		s_ctrl->sensor_i2c_client->i2c_func_tbl->i2c_read(
+			s_ctrl->sensor_i2c_client, 0x0114, &lanes,
+			MSM_CAMERA_I2C_BYTE_DATA);
+		pr_info("%s: readback 0x0100(MODE)=0x%x 0x0000(model)=0x%x 0x0114(lanes)=0x%x\n",
+			__func__, mode, model, lanes);
+		/* IMX230 CSI_LANE_MODE: 0x1 = 2 lanes, 0x3 = 4 lanes */
+		if (lanes != 0x3)
+			pr_info("%s: 0x0114=0x%x is not 4-lane (0x3); CSI0 lane map comes from DT qcom,csi-lane-assign\n",
+				__func__, lanes);
+	}
+	/* Keep diagnostics from delaying the single-shot stream handoff. */
+	msm_csid_dump_all("after_stream_on");
+	msm_csiphy_dump_all("after_stream_on");
+}
 
 static struct v4l2_file_operations msm_sensor_v4l2_subdev_fops;
 static void msm_sensor_adjust_mclk(struct msm_camera_power_ctrl_t *ctrl)
@@ -578,6 +1039,8 @@ static void msm_sensor_stop_stream(struct msm_sensor_ctrl_t *s_ctrl)
 	int32_t rc = 0;
 
 	mutex_lock(s_ctrl->msm_sensor_mutex);
+	if (talkman_sensor_temp_target(s_ctrl))
+		talkman_sensor_temp_clear();
 	if (s_ctrl->sensor_state == MSM_SENSOR_POWER_UP) {
 		s_ctrl->sensor_i2c_client->i2c_func_tbl->i2c_write_table(
 			s_ctrl->sensor_i2c_client, &s_ctrl->stop_setting);
@@ -672,6 +1135,10 @@ static int msm_sensor_config32(struct msm_sensor_ctrl_t *s_ctrl,
 	mutex_lock(s_ctrl->msm_sensor_mutex);
 	CDBG("%s:%d %s cfgtype = %d\n", __func__, __LINE__,
 		s_ctrl->sensordata->sensor_name, cdata->cfgtype);
+	if (talkman_sensor_trace)
+		pr_info("%s: %s cfgtype=%d state=%d\n", __func__,
+			s_ctrl->sensordata->sensor_name, cdata->cfgtype,
+			s_ctrl->sensor_state);
 	switch (cdata->cfgtype) {
 	case CFG_GET_SENSOR_INFO:
 		memcpy(cdata->cfg.sensor_info.sensor_name,
@@ -725,13 +1192,11 @@ static int msm_sensor_config32(struct msm_sensor_ctrl_t *s_ctrl,
 		struct msm_camera_i2c_reg_setting32 conf_array32;
 		struct msm_camera_i2c_reg_setting conf_array;
 		struct msm_camera_i2c_reg_array *reg_setting = NULL;
+		uint32_t raw[5] = {0, 0, 0, 0, 0};
 
-		if (s_ctrl->sensor_state != MSM_SENSOR_POWER_UP) {
-			pr_err("%s:%d failed: invalid state %d\n", __func__,
-				__LINE__, s_ctrl->sensor_state);
-			rc = -EFAULT;
+		rc = msm_sensor_ensure_power_up(s_ctrl);
+		if (rc < 0)
 			break;
-		}
 
 		if (copy_from_user(&conf_array32,
 			(void *)compat_ptr(cdata->cfg.setting),
@@ -740,6 +1205,9 @@ static int msm_sensor_config32(struct msm_sensor_ctrl_t *s_ctrl,
 			rc = -EFAULT;
 			break;
 		}
+		if (copy_from_user(raw, (void *)compat_ptr(cdata->cfg.setting),
+			sizeof(raw)))
+			memset(raw, 0, sizeof(raw));
 
 		conf_array.addr_type = conf_array32.addr_type;
 		conf_array.data_type = conf_array32.data_type;
@@ -747,35 +1215,60 @@ static int msm_sensor_config32(struct msm_sensor_ctrl_t *s_ctrl,
 		conf_array.size = conf_array32.size;
 		conf_array.reg_setting = compat_ptr(conf_array32.reg_setting);
 
-		if (!conf_array.size ||
+		msm_sensor_log_i2c_setting32("WRITE_I2C_ARRAY",
+			s_ctrl->sensor_state, cdata->cfg.setting,
+			raw, &conf_array32);
+
+		if (!conf_array.reg_setting || !conf_array.size ||
 			conf_array.size > I2C_REG_DATA_MAX) {
-			pr_err("%s:%d failed\n", __func__, __LINE__);
-			rc = -EFAULT;
+			/* 0x9004 is IMX230 stream-on in mot_imx230.so.
+			 * Seeing it as size with a NULL pointer means the
+			 * 32-bit daemon passed a pointer 4 bytes into an
+			 * 8-byte msm_camera_i2c_reg_array, not the setting
+			 * struct. Do not fake success. */
+			pr_err("%s: WRITE_I2C_ARRAY garbage or missing table\n",
+				__func__);
+			rc = -EINVAL;
 			break;
 		}
 
-		reg_setting = kzalloc(conf_array.size *
-			(sizeof(struct msm_camera_i2c_reg_array)), GFP_KERNEL);
-		if (!reg_setting) {
-			pr_err("%s:%d failed\n", __func__, __LINE__);
-			rc = -ENOMEM;
+		rc = msm_sensor_copy_i2c_reg_array(&reg_setting,
+			(void __user *)conf_array.reg_setting, conf_array.size);
+		if (rc < 0) {
+			pr_err("%s:%d failed rc %d size %u ptr %pK\n", __func__,
+				__LINE__, rc, conf_array.size,
+				conf_array.reg_setting);
 			break;
 		}
-		if (copy_from_user(reg_setting,
-			(void *)(conf_array.reg_setting),
-			conf_array.size *
-			sizeof(struct msm_camera_i2c_reg_array))) {
-			pr_err("%s:%d failed\n", __func__, __LINE__);
+
+		/* Do not let the compat shim enable a second sampler while
+		 * the legacy kernel sampler owns the temperature register. */
+		if (conf_array.size == 1 && reg_setting[0].reg_addr == 0x0138 &&
+		    reg_setting[0].reg_data == 1 &&
+		    READ_ONCE(talkman_sensor_temp) &&
+		    talkman_sensor_temp_target(s_ctrl)) {
 			kfree(reg_setting);
-			rc = -EFAULT;
+			rc = -EBUSY;
 			break;
 		}
 
 		conf_array.reg_setting = reg_setting;
 
+		msm_sensor_log_i2c_regs("WRITE_I2C_ARRAY",
+			reg_setting, conf_array.size);
 		rc = s_ctrl->sensor_i2c_client->i2c_func_tbl->
 			i2c_write_table(s_ctrl->sensor_i2c_client,
 			&conf_array);
+		if (talkman_sensor_trace)
+			pr_info("%s: WRITE_I2C_ARRAY size=%u rc=%d\n",
+				__func__, conf_array.size, rc);
+		msm_sensor_log_pdaf_write(s_ctrl, &conf_array, rc);
+		msm_sensor_stream_on_probe(s_ctrl, reg_setting,
+			conf_array.size, rc);
+		talkman_sensor_temp_after_write(s_ctrl, reg_setting,
+			conf_array.size, rc);
+		talkman_cci_ack_after_write(s_ctrl, reg_setting,
+			conf_array.size, rc);
 		kfree(reg_setting);
 		break;
 	}
@@ -795,10 +1288,33 @@ static int msm_sensor_config32(struct msm_sensor_ctrl_t *s_ctrl,
 			rc = -EFAULT;
 			break;
 		}
+		if (read_config.reg_addr == 0x013a &&
+		    talkman_sensor_temp_target(s_ctrl)) {
+			if (READ_ONCE(talkman_sensor_temp)) {
+				rc = -EBUSY;
+				break;
+			}
+			/* A late thermal read must never power the sensor back up. */
+			if (s_ctrl->sensor_state != MSM_SENSOR_POWER_UP) {
+				rc = -EHOSTDOWN;
+				break;
+			}
+		} else {
+			/* Clark reads revision before CFG_POWER_UP. */
+			rc = msm_sensor_ensure_power_up(s_ctrl);
+			if (rc < 0)
+				break;
+		}
 		read_slave_addr = read_config.slave_addr;
-		CDBG("%s:CFG_SLAVE_READ_I2C:", __func__);
-		CDBG("%s:slave_addr=0x%x reg_addr=0x%x, data_type=%d\n",
-			__func__, read_config.slave_addr,
+		/* Talkman IMX230 ACKed write 0x20. Clark revision
+		 * path still passes 0x34 in this ioctl. Prefer DT/probe. */
+		if (s_ctrl->sensordata && s_ctrl->sensordata->slave_info &&
+		    s_ctrl->sensordata->slave_info->sensor_slave_addr)
+			read_slave_addr =
+				s_ctrl->sensordata->slave_info->
+				sensor_slave_addr;
+		pr_info("%s: CFG_SLAVE_READ_I2C usr=0x%x use=0x%x reg=0x%x dt=%d\n",
+			__func__, read_config.slave_addr, read_slave_addr,
 			read_config.reg_addr, read_config.data_type);
 		if (s_ctrl->sensor_i2c_client->cci_client) {
 			orig_slave_addr =
@@ -815,15 +1331,20 @@ static int msm_sensor_config32(struct msm_sensor_ctrl_t *s_ctrl,
 			rc = -EFAULT;
 			break;
 		}
-		CDBG("%s:orig_slave_addr=0x%x, new_slave_addr=0x%x",
-				__func__, orig_slave_addr,
-				read_slave_addr >> 1);
 		rc = s_ctrl->sensor_i2c_client->i2c_func_tbl->i2c_read(
 				s_ctrl->sensor_i2c_client,
 				read_config.reg_addr,
 				&local_data, read_config.data_type);
+		if (s_ctrl->sensor_i2c_client->cci_client)
+			s_ctrl->sensor_i2c_client->cci_client->sid =
+				orig_slave_addr;
+		else if (s_ctrl->sensor_i2c_client->client)
+			s_ctrl->sensor_i2c_client->client->addr =
+				orig_slave_addr;
 		if (rc < 0) {
-			pr_err("%s:%d: i2c_read failed\n", __func__, __LINE__);
+			pr_err("%s:%d: i2c_read failed use=0x%x reg=0x%x\n",
+				__func__, __LINE__, read_slave_addr,
+				read_config.reg_addr);
 			break;
 		}
 		read_config_ptr->data = local_data;
@@ -879,14 +1400,38 @@ static int msm_sensor_config32(struct msm_sensor_ctrl_t *s_ctrl,
 		}
 
 		conf_array.reg_setting = reg_setting;
+		if (talkman_sensor_trace)
+			pr_info("%s: SEQ_ARRAY size=%u addr[0]=0x%04x len=%u data=%02x %02x %02x %02x delay=%u\n",
+				__func__, conf_array.size,
+				reg_setting[0].reg_addr, reg_setting[0].reg_data_size,
+				reg_setting[0].reg_data[0], reg_setting[0].reg_data[1],
+				reg_setting[0].reg_data[2], reg_setting[0].reg_data[3],
+				conf_array.delay);
 		rc = s_ctrl->sensor_i2c_client->i2c_func_tbl->
 			i2c_write_seq_table(s_ctrl->sensor_i2c_client,
 			&conf_array);
+		if (talkman_sensor_trace)
+			pr_info("%s: SEQ_ARRAY rc=%d\n", __func__, rc);
+		if (reg_setting[0].reg_addr == 0x0100) {
+			struct msm_camera_i2c_reg_array tmp = {
+				.reg_addr = 0x0100,
+				.reg_data = reg_setting[0].reg_data[0],
+			};
+
+			msm_sensor_stream_on_probe(s_ctrl, &tmp, 1, rc);
+		}
+		talkman_sensor_temp_after_seq(s_ctrl, reg_setting, conf_array.size, rc);
 		kfree(reg_setting);
 		break;
 	}
 
 	case CFG_POWER_UP:
+		if (s_ctrl->sensor_state == MSM_SENSOR_POWER_UP) {
+			pr_info("%s: %s already POWER_UP\n", __func__,
+				s_ctrl->sensordata->sensor_name);
+			rc = 0;
+			break;
+		}
 		if (s_ctrl->sensor_state != MSM_SENSOR_POWER_DOWN) {
 			pr_err("%s:%d failed: invalid state %d\n", __func__,
 				__LINE__, s_ctrl->sensor_state);
@@ -906,17 +1451,20 @@ static int msm_sensor_config32(struct msm_sensor_ctrl_t *s_ctrl,
 			s_ctrl->sensor_state = MSM_SENSOR_POWER_UP;
 			CDBG("%s:%d sensor state %d\n", __func__, __LINE__,
 				s_ctrl->sensor_state);
+			msm_cam_dump_mclk0_pad("cfg_power_up", 1);
 		} else {
 			rc = -EFAULT;
 		}
 		break;
 	case CFG_POWER_DOWN:
+		if (talkman_sensor_temp_target(s_ctrl))
+			talkman_sensor_temp_clear();
 		kfree(s_ctrl->stop_setting.reg_setting);
 		s_ctrl->stop_setting.reg_setting = NULL;
 		if (s_ctrl->sensor_state != MSM_SENSOR_POWER_UP) {
-			pr_err("%s:%d failed: invalid state %d\n", __func__,
+			pr_err("%s:%d power down skipped, state %d\n", __func__,
 				__LINE__, s_ctrl->sensor_state);
-			rc = -EFAULT;
+			rc = 0;
 			break;
 		}
 		if (s_ctrl->func_tbl->sensor_power_down) {
@@ -941,6 +1489,8 @@ static int msm_sensor_config32(struct msm_sensor_ctrl_t *s_ctrl,
 		struct msm_camera_i2c_reg_setting *stop_setting =
 			&s_ctrl->stop_setting;
 		struct msm_camera_i2c_reg_array *reg_setting = NULL;
+		uint32_t raw[5] = {0, 0, 0, 0, 0};
+
 		if (copy_from_user(&stop_setting32,
 				(void *)compat_ptr((cdata->cfg.setting)),
 			sizeof(struct msm_camera_i2c_reg_setting32))) {
@@ -948,36 +1498,41 @@ static int msm_sensor_config32(struct msm_sensor_ctrl_t *s_ctrl,
 			rc = -EFAULT;
 			break;
 		}
+		if (copy_from_user(raw, (void *)compat_ptr(cdata->cfg.setting),
+			sizeof(raw)))
+			memset(raw, 0, sizeof(raw));
+		msm_sensor_log_i2c_setting32("STOP_STREAM",
+			s_ctrl->sensor_state, cdata->cfg.setting,
+			raw, &stop_setting32);
 
 		stop_setting->addr_type = stop_setting32.addr_type;
 		stop_setting->data_type = stop_setting32.data_type;
 		stop_setting->delay = stop_setting32.delay;
 		stop_setting->size = stop_setting32.size;
-
 		reg_setting = compat_ptr(stop_setting32.reg_setting);
 
 		if (!stop_setting->size) {
-			pr_err("%s:%d failed\n", __func__, __LINE__);
-			rc = -EFAULT;
+			stop_setting->reg_setting = NULL;
+			rc = 0;
 			break;
 		}
-		stop_setting->reg_setting = kzalloc(stop_setting->size *
-			(sizeof(struct msm_camera_i2c_reg_array)), GFP_KERNEL);
-		if (!stop_setting->reg_setting) {
-			pr_err("%s:%d failed\n", __func__, __LINE__);
-			rc = -ENOMEM;
-			break;
-		}
-		if (copy_from_user(stop_setting->reg_setting,
-			(void *)reg_setting,
-			stop_setting->size *
-			sizeof(struct msm_camera_i2c_reg_array))) {
-			pr_err("%s:%d failed\n", __func__, __LINE__);
-			kfree(stop_setting->reg_setting);
+		if (!reg_setting || stop_setting->size > I2C_REG_DATA_MAX) {
+			pr_err("%s: STOP_STREAM garbage size %u ptr %pK (0x9004 is IMX230 reg, not a table length)\n",
+				__func__, stop_setting->size, reg_setting);
 			stop_setting->reg_setting = NULL;
 			stop_setting->size = 0;
-			rc = -EFAULT;
+			rc = -EINVAL;
 			break;
+		}
+		rc = msm_sensor_copy_i2c_reg_array(&stop_setting->reg_setting,
+			(void __user *)reg_setting, stop_setting->size);
+		if (rc < 0) {
+			pr_err("%s:%d stop stream copy failed size %u ptr %pK rc %d\n",
+				__func__, __LINE__, stop_setting->size,
+				reg_setting, rc);
+			stop_setting->reg_setting = NULL;
+			stop_setting->size = 0;
+			/* Missing table is a userspace bug; do not fake 0. */
 		}
 		break;
 	}
@@ -1093,8 +1648,18 @@ int msm_sensor_config(struct msm_sensor_ctrl_t *s_ctrl, void __user *argp)
 		}
 
 		conf_array.reg_setting = reg_setting;
+		msm_sensor_log_i2c_regs("WRITE_I2C_ARRAY",
+			reg_setting, conf_array.size);
 		rc = s_ctrl->sensor_i2c_client->i2c_func_tbl->i2c_write_table(
 			s_ctrl->sensor_i2c_client, &conf_array);
+		if (talkman_sensor_trace)
+			pr_info("%s: WRITE_I2C_ARRAY size=%u rc=%d\n",
+				__func__, conf_array.size, rc);
+		msm_sensor_log_pdaf_write(s_ctrl, &conf_array, rc);
+		msm_sensor_stream_on_probe(s_ctrl, reg_setting,
+			conf_array.size, rc);
+		talkman_sensor_temp_after_write(s_ctrl, reg_setting,
+			conf_array.size, rc);
 		kfree(reg_setting);
 		break;
 	}
@@ -1269,14 +1834,38 @@ int msm_sensor_config(struct msm_sensor_ctrl_t *s_ctrl, void __user *argp)
 		}
 
 		conf_array.reg_setting = reg_setting;
+		if (talkman_sensor_trace)
+			pr_info("%s: SEQ_ARRAY size=%u addr[0]=0x%04x len=%u data=%02x %02x %02x %02x delay=%u\n",
+				__func__, conf_array.size,
+				reg_setting[0].reg_addr, reg_setting[0].reg_data_size,
+				reg_setting[0].reg_data[0], reg_setting[0].reg_data[1],
+				reg_setting[0].reg_data[2], reg_setting[0].reg_data[3],
+				conf_array.delay);
 		rc = s_ctrl->sensor_i2c_client->i2c_func_tbl->
 			i2c_write_seq_table(s_ctrl->sensor_i2c_client,
 			&conf_array);
+		if (talkman_sensor_trace)
+			pr_info("%s: SEQ_ARRAY rc=%d\n", __func__, rc);
+		if (reg_setting[0].reg_addr == 0x0100) {
+			struct msm_camera_i2c_reg_array tmp = {
+				.reg_addr = 0x0100,
+				.reg_data = reg_setting[0].reg_data[0],
+			};
+
+			msm_sensor_stream_on_probe(s_ctrl, &tmp, 1, rc);
+		}
+		talkman_sensor_temp_after_seq(s_ctrl, reg_setting, conf_array.size, rc);
 		kfree(reg_setting);
 		break;
 	}
 
 	case CFG_POWER_UP:
+		if (s_ctrl->sensor_state == MSM_SENSOR_POWER_UP) {
+			pr_info("%s: %s already POWER_UP\n", __func__,
+				s_ctrl->sensordata->sensor_name);
+			rc = 0;
+			break;
+		}
 		if (s_ctrl->sensor_state != MSM_SENSOR_POWER_DOWN) {
 			pr_err("%s:%d failed: invalid state %d\n", __func__,
 				__LINE__, s_ctrl->sensor_state);
@@ -1296,12 +1885,15 @@ int msm_sensor_config(struct msm_sensor_ctrl_t *s_ctrl, void __user *argp)
 			s_ctrl->sensor_state = MSM_SENSOR_POWER_UP;
 			CDBG("%s:%d sensor state %d\n", __func__, __LINE__,
 				s_ctrl->sensor_state);
+			msm_cam_dump_mclk0_pad("cfg_power_up", 1);
 		} else {
 			rc = -EFAULT;
 		}
 		break;
 
 	case CFG_POWER_DOWN:
+		if (talkman_sensor_temp_target(s_ctrl))
+			talkman_sensor_temp_clear();
 		kfree(s_ctrl->stop_setting.reg_setting);
 		s_ctrl->stop_setting.reg_setting = NULL;
 		if (s_ctrl->sensor_state != MSM_SENSOR_POWER_UP) {

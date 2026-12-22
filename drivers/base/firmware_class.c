@@ -294,6 +294,14 @@ static void fw_free_buf(struct firmware_buf *buf)
 static char fw_path_para[256];
 static const char * const fw_path[] = {
 	fw_path_para,
+	/*
+	 * Talkman: cmdline firmware_class.path=/vendor/firmware is ADSP,
+	 * Venus, and WLAN. MBA/MPSS stay on the GPT modem VFAT mounted at
+	 * /firmware (image/mba.b00, image/modem.mdt). Without this entry
+	 * request_firmware("modem.mdt") / mba.b00 never looks there, MSS
+	 * stays OFFLINE, and loc_eng / rild have no QMI (0 sats).
+	 */
+	"/firmware/image",
 	"/lib/firmware/updates/" UTS_RELEASE,
 	"/lib/firmware/updates",
 	"/lib/firmware/" UTS_RELEASE,
@@ -1710,7 +1718,7 @@ static void __device_uncache_fw_images(void)
  * then the device driver can load its firmwares easily at
  * time when system is not ready to complete loading firmware.
  */
-static void device_cache_fw_images(void)
+static void __maybe_unused device_cache_fw_images(void)
 {
 	struct firmware_cache *fwc = &fw_cache;
 	int old_timeout;
@@ -1779,7 +1787,13 @@ static int fw_pm_notify(struct notifier_block *notify_block,
 	switch (mode) {
 	case PM_HIBERNATION_PREPARE:
 	case PM_SUSPEND_PREPARE:
-		device_cache_fw_images();
+		/*
+		 * Skip device_cache_fw_images(). On talkman that call
+		 * never returns and the PMIC cuts power, which looks
+		 * like a silent reboot on lock / screen-off. The cache
+		 * is only an optimization so drivers can request
+		 * firmware while userspace is still frozen on resume.
+		 */
 		break;
 
 	case PM_POST_SUSPEND:

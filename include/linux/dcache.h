@@ -298,6 +298,19 @@ extern void dentry_update_name_case(struct dentry *, struct qstr *);
 
 /* used for rename() and baskets */
 extern void d_move(struct dentry *, struct dentry *);
+
+/*
+ * CVE-2017-7533: a stable copy of a dentry name for fsnotify, so a concurrent
+ * rename cannot free or grow the name while it is being reported (upstream
+ * 49d31c2f389a "dentry name snapshots", in the form used by the 3.2/3.16
+ * stable backports, which copies external names instead of refcounting them).
+ */
+struct name_snapshot {
+	const char *name;
+	char inline_name[DNAME_INLINE_LEN];
+};
+void take_dentry_name_snapshot(struct name_snapshot *, struct dentry *);
+void release_dentry_name_snapshot(struct name_snapshot *);
 extern struct dentry *d_ancestor(struct dentry *, struct dentry *);
 
 /* appendix may either be NULL or be used for transname suffixes */

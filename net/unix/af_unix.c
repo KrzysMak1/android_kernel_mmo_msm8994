@@ -1475,6 +1475,22 @@ static void unix_detach_fds(struct scm_cookie *scm, struct sk_buff *skb)
 		unix_notinflight(scm->fp->user, scm->fp->fp[i]);
 }
 
+/*
+ * CVE-2021-0920 (upstream cbcf01128d0a "af_unix: fix garbage collect vs
+ * MSG_PEEK"). MSG_PEEK duplicates in-flight file references without the
+ * garbage collector noticing. Cycling unix_gc_lock after the dup orders it
+ * against a concurrent unix_gc(): either the collector already finished its
+ * candidate selection (and will see the new reference on its next pass), or
+ * it has not started yet and will see the new reference now.
+ */
+static void unix_peek_fds(struct scm_cookie *scm, struct sk_buff *skb)
+{
+	scm->fp = scm_fp_dup(UNIXCB(skb).fp);
+
+	spin_lock(&unix_gc_lock);
+	spin_unlock(&unix_gc_lock);
+}
+
 static void unix_destruct_scm(struct sk_buff *skb)
 {
 	struct scm_cookie scm;
@@ -2030,7 +2046,7 @@ static int unix_dgram_recvmsg(struct kiocb *iocb, struct socket *sock,
 		sk_peek_offset_fwd(sk, size);
 
 		if (UNIXCB(skb).fp)
-			siocb->scm->fp = scm_fp_dup(UNIXCB(skb).fp);
+			unix_peek_fds(siocb->scm, skb);
 	}
 	err = (flags & MSG_TRUNC) ? skb->len - skip : size;
 
@@ -2224,7 +2240,7 @@ again:
 			/* It is questionable, see note in unix_dgram_recvmsg.
 			 */
 			if (UNIXCB(skb).fp)
-				siocb->scm->fp = scm_fp_dup(UNIXCB(skb).fp);
+				unix_peek_fds(siocb->scm, skb);
 
 			if (skip) {
 				sk_peek_offset_fwd(sk, chunk);

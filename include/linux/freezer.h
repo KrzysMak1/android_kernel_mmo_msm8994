@@ -80,6 +80,10 @@ static inline bool cgroup_freezing(struct task_struct *task)
 {
 	return false;
 }
+static inline bool cgroup_freezer_killable(struct task_struct *task)
+{
+	return false;
+}
 #endif /* !CONFIG_CGROUP_FREEZER */
 
 /*

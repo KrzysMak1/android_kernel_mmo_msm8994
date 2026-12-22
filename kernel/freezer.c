@@ -45,10 +45,19 @@ bool freezing_slow_path(struct task_struct *p)
 	if (test_thread_flag(TIF_MEMDIE))
 		return false;
 
-	if (cgroup_freezer_killable(p) && fatal_signal_pending(p))
-		return false;
+	if (pm_nosig_freezing)
+		return true;
 
-	if (pm_nosig_freezing || cgroup_freezing(p))
+	/*
+	 * Talkman: Android's cached-apps freezer uses the cgroup v1 freezer and
+	 * kills frozen apps without thawing them first. A user task that is
+	 * frozen only by its killable cgroup and has a fatal signal pending must
+	 * leave the refrigerator so it can die and release its memory.
+	 * System-wide (PM) freezing below is unchanged.
+	 */
+	if (cgroup_freezing(p) &&
+	    ((p->flags & PF_KTHREAD) || !cgroup_freezer_killable(p) ||
+	     !fatal_signal_pending(p)))
 		return true;
 
 	if (pm_freezing && !(p->flags & PF_KTHREAD))
@@ -69,12 +78,12 @@ bool __refrigerator(bool check_kthr_stop)
 	pr_debug("%s entered refrigerator\n", current->comm);
 
 	for (;;) {
-		bool killable = cgroup_freezer_killable(current);
-
-		if (killable)
-			set_current_state(TASK_INTERRUPTIBLE);
-		else
+		/* Cgroup-frozen user tasks sleep killable (see freezing_slow_path). */
+		if ((current->flags & PF_KTHREAD) || pm_freezing ||
+		    pm_nosig_freezing || !cgroup_freezer_killable(current))
 			set_current_state(TASK_UNINTERRUPTIBLE);
+		else
+			set_current_state(TASK_KILLABLE);
 
 		spin_lock_irq(&freezer_lock);
 		current->flags |= PF_FROZEN;
@@ -86,15 +95,6 @@ bool __refrigerator(bool check_kthr_stop)
 		if (!(current->flags & PF_FROZEN))
 			break;
 		was_frozen = true;
-
-		/*
-		 * Now we're sure that there is no pending fatal signal.
-		 * Clear TIF_SIGPENDING to not get out of schedule()
-		 * immediately (if there is a non-fatal signal pending), and
-		 * put the task into sleep.
-		 */
-		if (killable)
-			clear_thread_flag(TIF_SIGPENDING);
 
 		schedule();
 	}

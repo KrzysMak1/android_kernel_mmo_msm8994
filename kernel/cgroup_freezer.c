@@ -108,6 +108,14 @@ freezer_css_alloc(struct cgroup_subsys_state *parent_css)
 	if (!freezer)
 		return ERR_PTR(-ENOMEM);
 
+	/*
+	 * Talkman: frozen user tasks can be killed by default, as Android's
+	 * cached-apps freezer expects. Children inherit this in css_online and
+	 * can opt out through freezer.killable.
+	 */
+	if (!parent_css)
+		freezer->state |= CGROUP_FREEZER_KILLABLE;
+
 	return &freezer->css;
 }
 
@@ -486,9 +494,11 @@ static int freezer_killable_write(struct cgroup_subsys_state *css, struct cftype
 {
 	struct freezer *freezer = css_freezer(css);
 
-	if (val > 1)
+	/* The root value is a read-only capability flag for userspace. */
+	if (val > 1 || !css->parent)
 		return -EINVAL;
 
+	mutex_lock(&freezer_mutex);
 	if (val == !!(freezer->state & CGROUP_FREEZER_KILLABLE))
 		goto out;
 
@@ -497,7 +507,6 @@ static int freezer_killable_write(struct cgroup_subsys_state *css, struct cftype
 	else
 		freezer->state &= ~CGROUP_FREEZER_KILLABLE;
 
-
 	/*
 	 * Let __refrigerator spin once for each task to set it into the
 	 * appropriate state.
@@ -505,6 +514,7 @@ static int freezer_killable_write(struct cgroup_subsys_state *css, struct cftype
 	unfreeze_cgroup(freezer);
 
 out:
+	mutex_unlock(&freezer_mutex);
 	return 0;
 }
 
@@ -527,7 +537,6 @@ static struct cftype files[] = {
 	},
 	{
 		.name = "killable",
-		.flags = CFTYPE_NOT_ON_ROOT,
 		.write_u64 = freezer_killable_write,
 		.read_u64 = freezer_killable_read,
 	},

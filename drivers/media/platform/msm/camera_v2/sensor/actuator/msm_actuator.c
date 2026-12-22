@@ -1147,6 +1147,8 @@ static int32_t msm_actuator_bivcm_set_position(
 	return rc;
 }
 
+#include "talkman_eaca_actuator.inc"
+
 static int32_t msm_actuator_set_param(struct msm_actuator_ctrl_t *a_ctrl,
 	struct msm_actuator_set_info_t *set_info) {
 	struct reg_settings_t *init_settings = NULL;
@@ -1166,6 +1168,11 @@ static int32_t msm_actuator_set_param(struct msm_actuator_ctrl_t *a_ctrl,
 	if (rc < 0) {
 		pr_err("Actuator function table not found\n");
 		return rc;
+	}
+	if (talkman_eaca_node(a_ctrl)) {
+		if (set_info->actuator_params.act_type != ACTUATOR_BIVCM)
+			return -EINVAL;
+		a_ctrl->func_tbl = &talkman_eaca_func_tbl;
 	}
 	if (set_info->af_tuning_params.total_steps
 		>  MAX_ACTUATOR_AF_TOTAL_STEPS) {
@@ -1483,6 +1490,98 @@ static long msm_actuator_subdev_ioctl(struct v4l2_subdev *sd,
 }
 
 #ifdef CONFIG_COMPAT
+
+/* Clark's 32-bit camera daemon has an extended actuator set-info wire ABI.
+ * Decode it only on the explicitly marked EACA node. Never change the ABI
+ * of existing actuator nodes or infer it from a user-controlled library name.
+ */
+struct talkman_clark_actuator_params32 {
+	u32 act_type;
+	u8 reg_tbl_size;
+	u8 reserved;
+	u16 data_size;
+	u16 init_setting_size;
+	u16 powerdown_setting_size;
+	u32 i2c_addr;
+	u32 i2c_addr_type;
+	u32 i2c_data_type;
+	compat_uptr_t reg_tbl_params;
+	compat_uptr_t init_settings;
+	compat_uptr_t powerdown_settings;
+	struct park_lens_data_t park_lens;
+};
+
+struct talkman_clark_set_info32 {
+	struct talkman_clark_actuator_params32 actuator_params;
+	struct msm_actuator_tuning_params_t32 af_tuning_params;
+	s16 min_code;
+	s16 max_code;
+};
+
+static bool talkman_clark_actuator_abi(struct v4l2_subdev *sd)
+{
+	struct msm_actuator_ctrl_t *a_ctrl = v4l2_get_subdevdata(sd);
+
+	return a_ctrl && a_ctrl->pdev &&
+		of_property_read_bool(a_ctrl->pdev->dev.of_node,
+			"microsoft,talkman-eaca-actuator");
+}
+
+static int talkman_clark_actuator_set_info32(
+	const struct msm_actuator_cfg_data32 *input,
+	struct msm_actuator_cfg_data *output)
+{
+	const struct talkman_clark_set_info32 *wire =
+		(const void *)&input->cfg.set_info;
+	struct msm_actuator_set_info_t *out = &output->cfg.set_info;
+
+	BUILD_BUG_ON(offsetof(struct talkman_clark_set_info32,
+		af_tuning_params) != 0x34);
+	BUILD_BUG_ON(offsetof(struct talkman_clark_actuator_params32,
+		powerdown_settings) != 0x20);
+	BUILD_BUG_ON(offsetof(struct talkman_clark_actuator_params32,
+		park_lens) != 0x24);
+	BUILD_BUG_ON(offsetof(struct talkman_clark_set_info32,
+		min_code) != 0x44);
+	BUILD_BUG_ON(sizeof(*wire) > sizeof(input->cfg));
+
+	/* This first decoder intentionally accepts no power-down sequence.
+	 * The EACA DCC mixed deinit block has not been validated on hardware.
+	 */
+	if (wire->actuator_params.powerdown_setting_size)
+		return -EOPNOTSUPP;
+	if (wire->actuator_params.act_type != ACTUATOR_BIVCM ||
+	    wire->actuator_params.i2c_addr != 0x7c ||
+	    wire->actuator_params.i2c_addr_type != MSM_ACTUATOR_WORD_ADDR ||
+	    wire->actuator_params.i2c_data_type != MSM_ACTUATOR_WORD_DATA ||
+	    wire->actuator_params.data_size != 16)
+		return -EINVAL;
+
+	memset(output, 0, sizeof(*output));
+	output->cfgtype = input->cfgtype;
+	output->is_af_supported = input->is_af_supported;
+	out->actuator_params.act_type = wire->actuator_params.act_type;
+	out->actuator_params.reg_tbl_size = wire->actuator_params.reg_tbl_size;
+	out->actuator_params.data_size = wire->actuator_params.data_size;
+	out->actuator_params.init_setting_size =
+		wire->actuator_params.init_setting_size;
+	out->actuator_params.i2c_addr = wire->actuator_params.i2c_addr;
+	out->actuator_params.i2c_addr_type = wire->actuator_params.i2c_addr_type;
+	out->actuator_params.i2c_data_type = wire->actuator_params.i2c_data_type;
+	out->actuator_params.reg_tbl_params =
+		compat_ptr(wire->actuator_params.reg_tbl_params);
+	out->actuator_params.init_settings =
+		compat_ptr(wire->actuator_params.init_settings);
+	out->actuator_params.park_lens = wire->actuator_params.park_lens;
+	out->af_tuning_params.initial_code = wire->af_tuning_params.initial_code;
+	out->af_tuning_params.pwd_step = wire->af_tuning_params.pwd_step;
+	out->af_tuning_params.region_size = wire->af_tuning_params.region_size;
+	out->af_tuning_params.total_steps = wire->af_tuning_params.total_steps;
+	out->af_tuning_params.region_params =
+		compat_ptr(wire->af_tuning_params.region_params);
+	return 0;
+}
+
 static long msm_actuator_subdev_do_ioctl(
 	struct file *file, unsigned int cmd, void *arg)
 {
@@ -1498,6 +1597,14 @@ static long msm_actuator_subdev_do_ioctl(
 	case VIDIOC_MSM_ACTUATOR_CFG32:
 		switch (u32->cfgtype) {
 		case CFG_SET_ACTUATOR_INFO:
+			if (talkman_clark_actuator_abi(sd)) {
+				rc = talkman_clark_actuator_set_info32(u32,
+					&actuator_data);
+				if (rc < 0)
+					return rc;
+				parg = &actuator_data;
+				break;
+			}
 			actuator_data.cfgtype = u32->cfgtype;
 			actuator_data.is_af_supported = u32->is_af_supported;
 			actuator_data.cfg.set_info.actuator_params.act_type =

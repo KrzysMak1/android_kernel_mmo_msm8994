@@ -180,6 +180,11 @@ struct msm_cpp_timer_t {
 
 struct msm_cpp_timer_t cpp_timer;
 
+static bool talkman_cpp_tnr_trace;
+module_param_named(talkman_cpp_tnr_trace, talkman_cpp_tnr_trace, bool, 0600);
+MODULE_PARM_DESC(talkman_cpp_tnr_trace,
+	"Log the temporal denoise state in CPP firmware frame commands");
+
 static int msm_cpp_is_tnr_enabled(struct cpp_device *cpp_dev,
 	uint32_t *cpp_frame_msg)
 {
@@ -2193,6 +2198,11 @@ static int msm_cpp_cfg_frame(struct cpp_device *cpp_dev,
 
 	atomic_set(&frame_qcmd->on_heap, 1);
 	frame_qcmd->command = new_frame;
+	if (READ_ONCE(talkman_cpp_tnr_trace))
+		pr_info_ratelimited("TALKMAN_CPP_TNR identity=%08x frame=%u type=%u fw=%08x mask=%08x tnr=%u\n",
+			new_frame->identity, new_frame->frame_id,
+			new_frame->frame_type, cpp_dev->fw_version,
+			new_frame->feature_mask, tnr_enabled);
 	rc = msm_cpp_send_frame_to_hardware(cpp_dev, frame_qcmd);
 	if (rc < 0) {
 		pr_err("%s: error cannot send frame to hardware\n", __func__);

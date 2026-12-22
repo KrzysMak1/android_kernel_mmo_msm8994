@@ -1064,11 +1064,24 @@ int tcp_fragment(struct sock *sk, struct sk_buff *skb, u32 len,
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct sk_buff *buff;
 	int nsize, old_factor;
+	long limit;
 	int nlen;
 	u8 flags;
 
 	if (WARN_ON(len > skb->len))
 		return -EINVAL;
+
+	/* CVE-2019-11478 (upstream "tcp: tcp_fragment() should apply sane memory
+	 * limits" and its two follow-up refinements):
+	 * tcp_sendmsg() can overshoot sk_wmem_queued by one full size skb, so
+	 * allow some slack for small SO_SNDBUF values, and always allow the
+	 * first and last skb of the write queue to be split.
+	 */
+	limit = sk->sk_sndbuf + 2 * SKB_TRUESIZE(GSO_MAX_SIZE);
+	if (unlikely((sk->sk_wmem_queued >> 1) > limit &&
+		     skb != tcp_write_queue_head(sk) &&
+		     skb != tcp_write_queue_tail(sk)))
+		return -ENOMEM;
 
 	nsize = skb_headlen(skb) - len;
 	if (nsize < 0)
