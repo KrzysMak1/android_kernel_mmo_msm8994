@@ -1386,6 +1386,46 @@ static int override_release(char __user *release, size_t len)
 	return ret;
 }
 
+#ifdef CONFIG_ANDROID_TREBLE_SPOOF_KERNEL_VERSION
+static bool spoof_release_wanted(void)
+{
+#ifdef CONFIG_ANDROID_TREBLE_BYPASS_KERNEL_VERSION_CHECKS
+	static const char * const names[] = {
+		"init", "zygote", "system_server", "bpfloader", "perfetto",
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++)
+		if (!strcmp(current->comm, names[i]))
+			return true;
+	return false;
+#else
+	return true;
+#endif
+}
+
+/* Put the configured version in front of the real one, in user memory only. */
+static int spoof_release(char __user *release, size_t len)
+{
+	char buf[__NEW_UTS_LEN + 1];
+	int n;
+
+	if (!spoof_release_wanted())
+		return 0;
+	down_read(&uts_sem);
+	n = scnprintf(buf, min(len, sizeof(buf)), "%s-%s",
+		      CONFIG_ANDROID_TREBLE_SPOOF_KERNEL_VERSION_PREFIX,
+		      utsname()->release);
+	up_read(&uts_sem);
+	return copy_to_user(release, buf, n + 1) ? -EFAULT : 0;
+}
+#else
+static inline int spoof_release(char __user *release, size_t len)
+{
+	return 0;
+}
+#endif
+
 SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
 {
 	int errno = 0;
@@ -1395,6 +1435,8 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
 		errno = -EFAULT;
 	up_read(&uts_sem);
 
+	if (!errno && spoof_release(name->release, sizeof(name->release)))
+		errno = -EFAULT;
 	if (!errno && override_release(name->release, sizeof(name->release)))
 		errno = -EFAULT;
 	if (!errno && override_architecture(name))
