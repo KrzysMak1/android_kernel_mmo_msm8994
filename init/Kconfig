@@ -1509,6 +1509,15 @@ config TALKMAN_WIPEONFORK
 	  inherited contents for subsequent forks. Keep this disabled
 	  for the legacy product until runtime validation is complete.
 
+config EPOLL_PWAIT2
+	bool "Optional time64 epoll_pwait2() support (ARM64)"
+	depends on ARM64 && EPOLL
+	default n
+	help
+	  Add the standard epoll_pwait2() syscall for ARM64 and for
+	  AArch32 compatibility tasks. Existing epoll interfaces are kept.
+	  Leave this disabled unless testing a userspace that requires it.
+
 config SIGNALFD
 	bool "Enable signalfd() system call" if EXPERT
 	select ANON_INODES
