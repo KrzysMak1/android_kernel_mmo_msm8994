@@ -4445,7 +4445,7 @@ static irqreturn_t batt_cold_handler(int irq, void *_chip)
 {
 	struct smbchg_chip *chip = _chip;
 	u8 reg = 0;
-	bool unused, new_state;
+	bool new_state;
 
 	smbchg_read(chip, &reg, chip->bat_if_base + RT_STS, 1);
 	new_state = !!(reg & COLD_BAT_HARD_BIT);
@@ -4453,10 +4453,11 @@ static irqreturn_t batt_cold_handler(int irq, void *_chip)
 	if (new_state)
 		pr_info("stop charging by cold temp\n");
 
-	/* keep to disable charging until cool threshold */
-	if (chip->customized_jeita && !new_state && chip->batt_cold)
-		smbchg_battchg_en(chip, 0, REASON_BATTCHG_THERM, &unused);
-
+	/*
+	 * Above the cold limit charge at once: the cool zone already limits
+	 * the current, and waiting for its upper end (15 C) would leave a
+	 * phone used in winter without charging.
+	 */
 	chip->batt_cold = new_state;
 	smbchg_parallel_usb_check_ok(chip);
 	if (chip->psy_registered)

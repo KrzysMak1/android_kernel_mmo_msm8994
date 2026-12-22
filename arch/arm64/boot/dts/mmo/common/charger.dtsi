@@ -30,8 +30,8 @@
 	 * below 0 C, instead of full current down to -5 C.
 	 * Talkman (Windows qcbattmngr registry, BV-T5E): standard zone from
 	 * 16 C, 500 mA JEITA current, SafeMinTemp 0 C.
-	 * TALKMAN_COMPAT_DTBS=1 images use dts/mmo/compat/*.dtb, which still
-	 * carry -5 C / -10 C: these two values do not reach the phone.
+	 * TALKMAN_COMPAT_DTBS=1 images take both values from
+	 * dts/mmo/compat/make-talkman-hill-dtb.py instead.
 	 */
 	qcom,cool-bat-decidegc = <150>;
 	qcom,cold-bat-decidegc = <0>;
