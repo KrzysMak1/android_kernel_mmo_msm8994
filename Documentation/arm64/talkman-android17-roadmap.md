@@ -273,6 +273,12 @@ timerfd expiration, and a local UNIX seqpacket including the ordinary
 sender credentials. The gate did not execute init, lmkd, framework,
 or Android sepolicy. No backport was needed for these specific fd
 primitives; they do not close lmkd's separate vmstat and cgroup gaps.
+The standard Talkman product still links its legacy in-kernel
+low-memory killer; the [vendor implementation registers a shrinker](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/blob/10c1c277cdefc86d7f2490f1519be0ad19398a86/drivers/staging/android/lowmemorykiller.c#L553-L572).
+Integrated memory validation must identify which policy makes
+decisions instead of assuming userspace lmkd owns them after a
+build. This track has not changed the existing driver or its
+configuration.
 A subsequent native and AArch32 ordinary own-child pidfd check passed
 on both the #14/#15 and #19/#20 QEMU images: quiet until its own child
 exited, then EPOLLIN and the exact wait status. No signal was sent.
