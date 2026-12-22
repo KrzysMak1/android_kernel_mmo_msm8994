@@ -357,6 +357,13 @@ operations. This does not test the actual swapped-entry path,
 complete Android networking, a full product build for this tree,
 or physical hardware.
 
+The same source tree was also built in a separate default-off QEMU
+profile (Image SHA-256
+`6507f43d7fe8b104d9f723acd0d504e8cb96975d7a2f2163e940e900f1468785`).
+Four independent boots passed: classic BPF with eBPF absent, ordinary
+early-init fds on both ABIs, tmpfs with no swap, and cgroup v1 teardown.
+This was not a hardening audit or a test of the physical device.
+
 ### Combined product through #20
 
 The exact [integration checkpoint](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/commit/6e538a0f20e6d8b78f9178cdaca239173ee02bf9)
