@@ -323,6 +323,11 @@ adds the genuine network-order socket protocol field, as a single
 read-only 32-bit UAPI access backed by a zero-extended kernel scalar.
 Both guest ABIs preserved legacy length and classic host-order
 semantics. No IPv6 runtime, complete parser or routing claim.
+[PR #26](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/26)
+adds the actual read-only packet mark for an optional R2 trace
+prerequisite. Native and AArch32 retained the full value, old
+field behavior, and existing SO_MARK restrictions. No traces,
+writes, or interface identity was added.
 
 ### Combined #21/#22
 
