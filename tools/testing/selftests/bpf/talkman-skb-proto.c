@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Check the exact socket skb.protocol ABI without changing classic BPF. */
+/* Check exact read-only socket skb metadata without changing classic BPF. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/bpf.h>
@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef __NR_bpf
@@ -39,9 +40,11 @@
 struct result {
 	uint64_t protocol;
 	uint64_t length;
+	uint64_t mark;
 };
 
 static const char payload[] = "ABI";
+static const uint32_t high_mark = 0x81234567U;
 
 static int cmd(enum bpf_cmd op, union bpf_attr *a)
 {
@@ -62,7 +65,7 @@ static int make_map(void)
 static struct result map_result(int map, int set)
 {
 	uint32_t key = 0;
-	struct result r = { UINT64_MAX, UINT64_MAX };
+	struct result r = { UINT64_MAX, UINT64_MAX, UINT64_MAX };
 	union bpf_attr a = {};
 
 	a.map_fd = map;
@@ -72,12 +75,14 @@ static struct result map_result(int map, int set)
 	return r;
 }
 
-static int load(int map, struct bpf_insn load_proto)
+static int load(int map, struct bpf_insn load_proto, struct bpf_insn load_mark)
 {
 	struct bpf_insn insns[] = {
 		/* Also initialize the value when exercising a context store. */
 		INS(BPF_ALU64 | BPF_MOV | BPF_K, 6, 0, 0, 0),
+		INS(BPF_ALU64 | BPF_MOV | BPF_K, 8, 0, 0, 0),
 		load_proto,
+		load_mark,
 		INS(BPF_LDX | BPF_W | BPF_MEM, 7, 1, offsetof(struct __sk_buff, len), 0),
 		INS(BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, map),
 		INS(0, 0, 0, 0, 0),
@@ -85,9 +90,10 @@ static int load(int map, struct bpf_insn load_proto)
 		INS(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4),
 		INS(BPF_ST | BPF_W | BPF_MEM, 10, 0, -4, 0),
 		INS(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_map_lookup_elem),
-		INS(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3, 0),
+		INS(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 4, 0),
 		INS(BPF_STX | BPF_DW | BPF_MEM, 0, 6, 0, 0),
 		INS(BPF_STX | BPF_DW | BPF_MEM, 0, 7, 8, 0),
+		INS(BPF_STX | BPF_DW | BPF_MEM, 0, 8, 16, 0),
 		INS(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, -1),
 		INS(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)
 	};
@@ -116,6 +122,23 @@ static void exchange(int rx, int tx)
 	CHECK(memcmp(byte, payload, sizeof(byte)) == 0);
 }
 
+static void check_mark_write_permission(int tx)
+{
+	int status;
+	pid_t child = fork();
+
+	CHECK(child >= 0);
+	if (!child) {
+		CHECK(setgid(1000) == 0 && setuid(1000) == 0);
+		EXPECT_ERR(setsockopt(tx, SOL_SOCKET, SO_MARK,
+				     &high_mark, sizeof(high_mark)), EPERM);
+		_exit(0);
+	}
+	CHECK(waitpid(child, &status, 0) == child);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	puts("PASS: existing SO_MARK privilege unchanged");
+}
+
 static void check_ipv4(int map, int fd)
 {
 	struct sockaddr_in dst = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
@@ -123,7 +146,9 @@ static void check_ipv4(int map, int fd)
 	struct result r;
 	struct sock_filter insns[] = {
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_PROTOCOL),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETH_P_IP, 0, 1),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETH_P_IP, 0, 3),
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_MARK),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, high_mark, 0, 1),
 		BPF_STMT(BPF_RET | BPF_K, UINT32_MAX),
 		BPF_STMT(BPF_RET | BPF_K, 0)
 	};
@@ -140,12 +165,22 @@ static void check_ipv4(int map, int fd)
 	exchange(rx, tx);
 	r = map_result(map, 0);
 	CHECK(r.protocol == htons(ETH_P_IP) && r.length == sizeof(payload) + 8);
+	CHECK(r.mark == 0);
 	puts("PASS: IPv4 eBPF protocol uses network order, zero extension and original skb len");
+
+	check_mark_write_permission(tx);
+	CHECK(setsockopt(tx, SOL_SOCKET, SO_MARK, &high_mark, sizeof(high_mark)) == 0);
+	map_result(map, 1);
+	exchange(rx, tx);
+	r = map_result(map, 0);
+	CHECK(r.mark == high_mark && r.protocol == htons(ETH_P_IP) &&
+	      r.length == sizeof(payload) + 8);
+	puts("PASS: IPv4 eBPF packet mark preserves all 32 bits and zero extends");
 
 	CHECK(setsockopt(rx, SOL_SOCKET, SO_ATTACH_FILTER, &classic, sizeof(classic)) == 0);
 	exchange(rx, tx);
 	CHECK(close(tx) == 0 && close(rx) == 0);
-	puts("PASS: classic SKF_AD_PROTOCOL still uses host order");
+	puts("PASS: classic SKF_AD_PROTOCOL and SKF_AD_MARK unchanged");
 }
 
 static void check_unix(int map, int fd)
@@ -158,7 +193,7 @@ static void check_unix(int map, int fd)
 	map_result(map, 1);
 	exchange(us[0], us[1]);
 	r = map_result(map, 0);
-	CHECK(r.protocol == 0 && r.length == sizeof(payload));
+	CHECK(r.protocol == 0 && r.mark == 0 && r.length == sizeof(payload));
 	CHECK(close(us[1]) == 0 && close(us[0]) == 0);
 	puts("PASS: UNIX datagram has no network protocol and preserves skb len");
 }
@@ -166,22 +201,30 @@ static void check_unix(int map, int fd)
 int main(void)
 {
 	const int proto = offsetof(struct __sk_buff, protocol);
+	const int mark = offsetof(struct __sk_buff, mark);
+	const struct bpf_insn p = INS(BPF_LDX | BPF_W | BPF_MEM, 6, 1, proto, 0);
+	const struct bpf_insn m = INS(BPF_LDX | BPF_W | BPF_MEM, 8, 1, mark, 0);
 	int map, fd;
 
-	CHECK(proto == 16);
+	CHECK(proto == 16 && mark == 8);
 	map = make_map();
 	CHECK(map >= 0);
-	fd = load(map, (struct bpf_insn)INS(BPF_LDX | BPF_W | BPF_MEM, 6, 1, proto, 0));
+	fd = load(map, p, m);
 	CHECK(fd >= 0);
-	EXPECT_ERR(load(map, (struct bpf_insn)INS(BPF_LDX | BPF_H | BPF_MEM, 6, 1, proto, 0)),
+	EXPECT_ERR(load(map, (struct bpf_insn)INS(BPF_LDX | BPF_H | BPF_MEM, 6, 1, proto, 0), m),
 		   EACCES);
-	EXPECT_ERR(load(map, (struct bpf_insn)INS(BPF_ST | BPF_W | BPF_MEM, 1, 0, proto, 0)),
+	EXPECT_ERR(load(map, (struct bpf_insn)INS(BPF_ST | BPF_W | BPF_MEM, 1, 0, proto, 0), m),
 		   EACCES);
-	EXPECT_ERR(load(map, (struct bpf_insn)INS(BPF_LDX | BPF_W | BPF_MEM, 6, 1,
-						offsetof(struct __sk_buff, mark), 0)), EACCES);
+	EXPECT_ERR(load(map, p, (struct bpf_insn)INS(BPF_LDX | BPF_H | BPF_MEM, 8, 1, mark, 0)),
+		   EACCES);
+	EXPECT_ERR(load(map, p, (struct bpf_insn)INS(BPF_ST | BPF_W | BPF_MEM, 1, 0, mark, 0)),
+		   EACCES);
+	EXPECT_ERR(load(map, p, (struct bpf_insn)INS(BPF_LDX | BPF_W | BPF_MEM, 8, 1,
+						   offsetof(struct __sk_buff, pkt_type), 0)),
+		   EACCES);
 	check_ipv4(map, fd);
 	check_unix(map, fd);
 	CHECK(close(fd) == 0 && close(map) == 0);
-	puts("PASS: only the exact 32-bit read-only protocol field is added");
+	puts("PASS: exact read-only skb mark");
 	return 0;
 }

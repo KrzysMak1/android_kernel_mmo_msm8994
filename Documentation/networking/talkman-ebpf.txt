@@ -19,7 +19,7 @@ Supported surface
   or a total per-user quota). The later RLIMIT_MEMLOCK accounting is absent.
 * BPF_PROG_TYPE_SOCKET_FILTER with the upstream verifier and interpreter.
   Core helpers: map lookup/update/delete; other additions are described
-  below. Direct context reads: the 32-bit __sk_buff.len and protocol
+  below. Direct context reads: the 32-bit __sk_buff.len, protocol and mark
   fields only. Packet load instructions use the socket buffer's checked
   accessors. No direct context writes or packet-writing helper.
 * No JIT. Instructions live in non-executable pages and must be made read-only
@@ -544,3 +544,24 @@ ABIs. It uses private IPv4 loopback and UNIX datagrams, compares full
 register values and length, checks that classic BPF still uses host byte
 order, and checks that other access widths, fields and writes are still
 rejected. It does not test IPv6 runtime or physical networking.
+
+Read-only socket packet mark (optional next stage)
+-------------------------------------------------
+Verified socket programs can load the existing 32-bit __sk_buff.mark
+field. The verifier converts only the exact 32-bit read to the existing
+skb's u32 mark; the interpreter returns the value zero-extended, with no
+byte-order conversion. It cannot change packet marks, the original
+SO_MARK permission, classic BPF behavior, or any other context fields.
+
+Android 17 R2 Connectivity reads this scalar for its optional packet
+trace wakeup annotation. CLAT mark writes, Android packet tracing, and
+changing marks from BPF are not provided here.
+
+https://github.com/gregkh/linux/blob/v5.15.180/net/core/filter.c
+https://android.googlesource.com/platform/packages/modules/Connectivity/+/0aadd7d299818ab59e0b8e231dd280e5bf214e2e/bpf/progs/netd.c
+
+The test in tools/testing/selftests/bpf/talkman-skb-proto.c also verifies
+mark zero on unmarked packets, a full-width high-bit mark set by the
+authorised owner of a private loopback sender, unchanged classic
+protocol and mark reads, rejection of mark writes/other widths, and
+unchanged SO_MARK permission. It does not configure routes or policies.
