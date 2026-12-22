@@ -564,8 +564,20 @@ COMPAT_SYSCALL_DEFINE5(waitid,
 			 uru ? (struct rusage __user *)&ru : NULL);
 	set_fs(old_fs);
 
-	if ((ret < 0) || (info.si_signo == 0))
+	if (ret < 0)
 		return ret;
+
+	/* Nothing was waited for: clear the fields, as native waitid() does. */
+	if (info.si_signo == 0) {
+		if (uinfo && (put_user(0, &uinfo->si_signo) ||
+			      put_user(0, &uinfo->si_errno) ||
+			      put_user(0, &uinfo->si_code) ||
+			      put_user(0, &uinfo->si_pid) ||
+			      put_user(0, &uinfo->si_uid) ||
+			      put_user(0, &uinfo->si_status)))
+			return -EFAULT;
+		return ret;
+	}
 
 	if (uru) {
 		/* sys_waitid() overwrites everything in ru */
