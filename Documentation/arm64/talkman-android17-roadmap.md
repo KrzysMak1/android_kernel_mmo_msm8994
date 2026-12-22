@@ -514,6 +514,20 @@ capability or vendor level was modified to select it.
 
 ### Camera userspace boundary
 
+The public QCamera2 native code reports real device HAL 3.2 both
+for [the static query](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/camera/QCamera2/HAL3/QCamera3HWI.cpp#L6352-L6395)
+and [the opened object](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/camera/QCamera2/HAL3/QCamera3HWI.cpp#L378-L391).
+The internal HAL3 selector named 3.0 and camera module ABI 2.4 are
+different. R2's ARM32 HIDL provider can recognize 3.2; actual exported
+variant, loader binding, image quality and available vendor libraries
+remain independent validations. One concrete build-graph gate is
+`libcamera_client`: the pinned AOSP definition does not advertise an
+explicit vendor variant, whereas the old 32-bit vendor module links
+it. This is a source warning, not a confirmed build failure.
+The older Qualcomm handle layout and ION import also need real
+matching gralloc/mapper and vendor evidence; a successful link alone
+would not verify that ABI.
+
 The current [Talkman patch set](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/patches/README.md#L25-L37)
 carries a legacy 32-bit camera path and
 [packages both camera modules](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/device.mk#L207-L216).
