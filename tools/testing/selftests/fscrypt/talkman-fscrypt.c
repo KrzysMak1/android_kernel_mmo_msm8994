@@ -327,12 +327,123 @@ static void test_fskey_v1(void)
 	}
 }
 
+/* ----------------------------------------------------------------------- v2 */
+static uint8_t k2[64], id2[16];
+
+static void test_v2(void)
+{
+	struct fscrypt_key_specifier s;
+	struct fscrypt_get_key_status_arg st;
+	struct fscrypt_get_policy_ex_arg ex;
+	struct fscrypt_policy_v1 p1;
+	uint8_t want_id[16], id[16], vec[64];
+	struct tree t;
+
+	section = "hkdf";
+	/* Computed with Python hmac/hashlib for the key bytes 0, 1 .. 63. */
+	{
+		static const uint8_t py_id[16] = {
+			0x86, 0x99, 0xc2, 0xc5, 0x37, 0x07, 0x40, 0x5d,
+			0xa5, 0xab, 0xa5, 0xae, 0x4d, 0x85, 0x83, 0xc0 };
+		int i;
+
+		for (i = 0; i < 64; i++)
+			vec[i] = i;
+		fs_hkdf(vec, 64, 1, NULL, 0, want_id, 16);
+		EXPECT(!memcmp(want_id, py_id, 16));
+		EXPECT(!add_id(vec, id));
+		EXPECT(!memcmp(id, py_id, 16));
+		spec_id(&s, id);
+		EXPECT_REMOVE(&s, 0, 0);
+	}
+
+	section = "v2";
+	fill_key(k2, 3);
+	fs_hkdf(k2, 64, 1, NULL, 0, want_id, 16);
+	mkdir(M "/v2", 0755);
+	/* without the key only CAP_FOWNER may set the policy; see "users" */
+	EXPECT(!add_id(k2, id2));
+	EXPECT(!memcmp(id2, want_id, 16));
+	spec_id(&s, id2);
+	EXPECT(key_status(&s, &st) == FSCRYPT_KEY_STATUS_PRESENT);
+	EXPECT(st.user_count == 1 &&
+	       st.status_flags == FSCRYPT_KEY_STATUS_FLAG_ADDED_BY_SELF);
+	EXPECT(!set_policy_v2(M "/v2", id2, XTS, CTS, 2 /* PAD_16 */));
+	EXPECT(!set_policy_v2(M "/v2", id2, XTS, CTS, 2));
+	EXPECT_ERR(set_policy_v2(M "/v2", id2, XTS, CTS, 3), EEXIST);
+	EXPECT_ERR(set_policy_v1(M "/v2", id2, XTS, CTS, 2), EEXIST);
+	EXPECT_ERR(set_policy_v2(M "/v1", id2, XTS, CTS, 0), EEXIST);
+	memset(&ex, 0, sizeof(ex));
+	EXPECT(!get_policy_ex(M "/v2", &ex));
+	EXPECT(ex.policy_size == sizeof(ex.policy.v2) && ex.policy.version == 2 &&
+	       ex.policy.v2.flags == 2 &&
+	       ex.policy.v2.contents_encryption_mode == XTS &&
+	       ex.policy.v2.filenames_encryption_mode == CTS &&
+	       !memcmp(ex.policy.v2.master_key_identifier, id2, 16));
+	/* libfscrypt relies on EINVAL here to mean "encrypted, newer policy" */
+	EXPECT_ERR(get_policy_old(M "/v2", &p1), EINVAL);
+	memset(&ex, 0, sizeof(ex));
+	EXPECT(!get_policy_ex(M "/v1", &ex));
+	EXPECT(ex.policy_size == sizeof(ex.policy.v1) && ex.policy.version == 0 &&
+	       !memcmp(ex.policy.v1.master_key_descriptor, df, 8));
+	make_tree(M "/v2", &t, 3);
+	check_tree(M "/v2", 3);
+	EXPECT(!get_policy_ex(M "/v2/file", &ex) && ex.policy.version == 2);
+	EXPECT_REMOVE(&s, 0, 0);
+	EXPECT(status_of(&s) == FSCRYPT_KEY_STATUS_ABSENT);
+	check_locked(M "/v2");
+	img_umount(M);
+	verify_raw_tree(IMG, &t, k2, KDF_V2, id2, 3);
+	img_mount(IMG, M);
+	check_locked(M "/v2");
+	EXPECT(!get_policy_ex(M "/v2", &ex) && ex.policy.version == 2);
+	/* the v1 descriptor interface must not unlock a v2 tree */
+	EXPECT(!add_desc(id2, k2));
+	EXPECT(add_logon_key(id2, k2) > 0);
+	EXPECT(access(M "/v2/file", F_OK) != 0);
+	spec_desc(&s, id2);
+	EXPECT_REMOVE(&s, 0, 0);
+	new_session_keyring();
+	EXPECT(!add_id(k2, id));
+	check_tree(M "/v2", 3);
+
+	/* moving files between trees with different policies is refused */
+	EXPECT(!add_desc(df, kf));
+	EXPECT_ERR(rename(M "/v1/file", M "/v2/moved"), EPERM);
+	EXPECT_ERR(rename(M "/v2/file", M "/v1/moved"), EPERM);
+	EXPECT_ERR(link(M "/v2/file", M "/v1/linked"), EPERM);
+	EXPECT(!rename(M "/v2/file", M "/v2/sub/moved"));
+	EXPECT(!rename(M "/v2/sub/moved", M "/v2/file"));
+	spec_desc(&s, df);
+	EXPECT_REMOVE(&s, 0, 0);
+	spec_id(&s, id2);
+	EXPECT_REMOVE(&s, 0, 0);
+}
+
 /* ------------------------------------------------------------------ direct */
 static void test_direct(void)
 {
 	uint8_t k[64], d[8];
 	struct fscrypt_key_specifier s;
 	struct tree t;
+
+	uint8_t id[16];
+
+	section = "v2-adiantum-direct";
+	fill_key(k, 4);
+	EXPECT(!add_id(k, id));
+	spec_id(&s, id);
+	mkdir(M "/ad2", 0755);
+	EXPECT_ERR(set_policy_v2(M "/ad2", id, XTS, CTS, FSCRYPT_POLICY_FLAG_DIRECT_KEY), EINVAL);
+	EXPECT(!set_policy_v2(M "/ad2", id, ADIANTUM, ADIANTUM,
+			      FSCRYPT_POLICY_FLAG_DIRECT_KEY | 3));
+	make_tree(M "/ad2", &t, 4);
+	check_tree(M "/ad2", 4);
+	EXPECT_REMOVE(&s, 0, 0);
+	check_locked(M "/ad2");
+	img_umount(M);
+	verify_raw_tree(IMG, &t, k, KDF_V2_DIRECT, id, 4);
+	img_mount(IMG, M);
 
 
 	section = "v1-adiantum-direct";
@@ -359,16 +470,23 @@ static void add_ver(int ver, const uint8_t *k, uint8_t *id,
 	if (ver == 1) {
 		EXPECT(!add_desc(id, k));
 		spec_desc(s, id);
+	} else {
+		EXPECT(!add_id(k, id));
+		spec_id(s, id);
 	}
 }
 static int readd(int ver, const uint8_t *k, uint8_t *id)
 {
+	if (ver == 2)
+		return add_id(k, id);
 	return add_desc(id, k);
 }
 static void set_policy_ver(int ver, const char *dir, const uint8_t *id)
 {
 	if (ver == 1)
 		EXPECT(!set_policy_v1(dir, id, XTS, CTS, 2));
+	else
+		EXPECT(!set_policy_v2(dir, id, XTS, CTS, 2));
 }
 
 /* ------------------------------------------------- files busy at removal */
@@ -464,6 +582,97 @@ static void test_busy(int ver)
 	EXPECT(!rename(M "/busy", ver == 1 ? M "/busy-v1" : M "/busy-v2"));
 }
 
+/* ------------------------------------------------------- users and quota */
+struct uargs { uint8_t k[64], id[16]; };
+
+static void user_checks_before(void *arg)
+{
+	struct uargs *u = arg;
+	struct fscrypt_key_specifier s;
+	struct fscrypt_get_key_status_arg st;
+	uint8_t d[8] = { 1 }, id[16];
+
+	spec_id(&s, u->id);
+	/* descriptor keys are root only */
+	EXPECT_ERR(add_desc(d, u->k), EACCES);
+	spec_desc(&s, d);
+	EXPECT_ERR(remove_key(&s, 0), EACCES);
+	spec_id(&s, u->id);
+	EXPECT_ERR(remove_key(&s, 1), EACCES);
+	/* added by someone else: may not use it for a policy or remove it */
+	EXPECT(key_status(&s, &st) == FSCRYPT_KEY_STATUS_PRESENT);
+	EXPECT(st.user_count == 1 && st.status_flags == 0);
+	EXPECT_ERR(remove_key(&s, 0), ENOKEY);
+	EXPECT_ERR(set_policy_v2(M "/mine", u->id, XTS, CTS, 2), ENOKEY);
+	EXPECT_ERR(set_policy_v2(M "/notmine", u->id, XTS, CTS, 2), EACCES);
+	/* proving knowledge of the key gives this user a claim */
+	EXPECT(!add_id(u->k, id));
+	EXPECT(key_status(&s, &st) == FSCRYPT_KEY_STATUS_PRESENT);
+	EXPECT(st.user_count == 2 &&
+	       st.status_flags == FSCRYPT_KEY_STATUS_FLAG_ADDED_BY_SELF);
+	EXPECT(!set_policy_v2(M "/mine", u->id, XTS, CTS, 2));
+	EXPECT(!write_file(M "/mine/f", "mine", 4));
+}
+static void user_checks_remove(void *arg)
+{
+	struct uargs *u = arg;
+	struct fscrypt_key_specifier s;
+
+	spec_id(&s, u->id);
+	EXPECT(remove_key(&s, 0) == FSCRYPT_KEY_REMOVAL_STATUS_FLAG_OTHER_USERS);
+	EXPECT_ERR(remove_key(&s, 0), ENOKEY);
+}
+static void user_quota(void *arg)
+{
+	uint8_t k[64], id[16];
+	int i, r = 0;
+
+	(void)arg;
+	for (i = 0; i < 4000; i++) {
+		fill_key(k, 1000);
+		memcpy(k, &i, sizeof(i));
+		r = add_id(k, id);
+		if (r)
+			break;
+	}
+	EXPECT(r && errno == EDQUOT);
+	EXPECT(i > 10 && i < 1000);
+	printf("note: an unprivileged user got %d keys before EDQUOT\n", i);
+}
+
+static void test_users(void)
+{
+	struct uargs u;
+	struct fscrypt_key_specifier s;
+	struct fscrypt_get_key_status_arg st;
+	uint8_t none[16] = { 7 };
+
+	section = "users";
+	fill_key(u.k, 8);
+	EXPECT(!add_id(u.k, u.id));
+	spec_id(&s, u.id);
+	mkdir(M "/mine", 0700);
+	EXPECT(!chown(M "/mine", 1000, 1000));
+	mkdir(M "/notmine", 0755);
+	chmod(M, 0755);
+	as_user(1000, user_checks_before, &u);
+	EXPECT(key_status(&s, &st) == FSCRYPT_KEY_STATUS_PRESENT && st.user_count == 2);
+	as_user(1000, user_checks_remove, &u);
+	EXPECT(key_status(&s, &st) == FSCRYPT_KEY_STATUS_PRESENT && st.user_count == 1);
+	EXPECT(!check_file(M "/mine/f", "mine", 4));
+	/* root's REMOVE_ALL_USERS drops every claim */
+	as_user(1001, user_quota, NULL);
+	EXPECT_REMOVE(&s, 1, 0);
+	EXPECT(status_of(&s) == FSCRYPT_KEY_STATUS_ABSENT);
+	/* CAP_FOWNER may set a policy for a key that was never added */
+	mkdir(M "/later", 0755);
+	EXPECT(!set_policy_v2(M "/later", none, XTS, CTS, 2));
+	/* nothing can be created without the key */
+	EXPECT(open(M "/later/f", O_WRONLY | O_CREAT, 0600) < 0);
+	remount();
+}
+
+/* ------------------------------------------------------- invalid requests */
 static void unprivileged_v1(void *arg)
 {
 	uint8_t k[64];
@@ -485,6 +694,10 @@ static void test_invalid(void)
 	struct fscrypt_get_key_status_arg st;
 	uint8_t k[64], d[8] = { 3 };
 	int fd = root_fd();
+	struct fscrypt_get_policy_ex_arg ex;
+	struct fscrypt_policy_v2 p2;
+	uint8_t id[16];
+	int i, v2dir;
 
 	section = "invalid";
 	fill_key(k, 9);
@@ -523,6 +736,39 @@ static void test_invalid(void)
 	/* descriptors are chosen by the caller: root only */
 	as_user(1000, unprivileged_v1, d);
 
+	EXPECT(!add_id(k, id));
+	mkdir(M "/inv", 0755);
+	v2dir = open(M "/inv", O_RDONLY);
+#define SET_BAD(change) do { memset(&p2, 0, sizeof(p2)); p2.version = 2; \
+	p2.contents_encryption_mode = XTS; p2.filenames_encryption_mode = CTS; \
+	memcpy(p2.master_key_identifier, id, 16); change; \
+	EXPECT_ERR(ioctl(v2dir, FS_IOC_SET_ENCRYPTION_POLICY, &p2), EINVAL); } while (0)
+	SET_BAD(p2.version = 1);
+	SET_BAD(p2.version = 3);
+	SET_BAD(p2.__reserved[0] = 1);
+	SET_BAD(p2.__reserved[2] = 1);
+	SET_BAD(p2.log2_data_unit_size = 12);
+	SET_BAD(p2.flags = FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64);
+	SET_BAD(p2.flags = FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32);
+	SET_BAD(p2.flags = 0x80);
+	SET_BAD(p2.contents_encryption_mode = 0);
+	SET_BAD(p2.contents_encryption_mode = 42);
+	SET_BAD(p2.filenames_encryption_mode = XTS);
+	SET_BAD(p2.contents_encryption_mode = ADIANTUM);
+	EXPECT(!get_policy_ex(M "/inv", &ex) ? 0 : errno == ENODATA);
+	EXPECT_ERR(get_policy_ex(M "/inv", &ex), ENODATA);
+	close(v2dir);
+	EXPECT(!write_file(M "/inv/plain", "x", 1));
+	EXPECT_ERR(set_policy_v2(M "/inv", id, XTS, CTS, 2), ENOTEMPTY);
+	EXPECT_ERR(set_policy_v2(M "/inv/plain", id, XTS, CTS, 2), ENOTDIR);
+	ex.policy_size = 11;
+	mkdir(M "/ovf", 0755);
+	EXPECT(!set_policy_v2(M "/ovf", id, XTS, CTS, 2));
+	i = open(M "/ovf", O_RDONLY);
+	EXPECT_ERR(ioctl(i, FS_IOC_GET_ENCRYPTION_POLICY_EX, &ex), EOVERFLOW);
+	close(i);
+	spec_id(&s, id);
+	EXPECT_REMOVE(&s, 0, 0);
 	close(fd);
 }
 
@@ -679,6 +925,10 @@ int main(void)
 		test_busy(1);
 		test_invalid();
 		test_race(1);
+		test_v2();
+		test_busy(2);
+		test_users();
+		test_race(2);
 		test_two_filesystems();
 	}
 	img_umount(M);
