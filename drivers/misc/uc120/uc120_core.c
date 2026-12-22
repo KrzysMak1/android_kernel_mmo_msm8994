@@ -503,7 +503,9 @@ void uc120_core_stop(struct uc120_core *c, const char *why)
 	c->state = ST_DETACHED;
 	uc120_apply_limit(c);
 	if (c->hw_ok) {
-		uc120_set_role(c, 0, ROLE_SOURCE | ROLE_DFP | ROLE_VCONN);
+		/* Rp stays beside a boost that would not switch off */
+		uc120_set_role(c, 0, c->vbus_on ? ROLE_VCONN :
+			       ROLE_SOURCE | ROLE_DFP | ROLE_VCONN);
 		uc120_set_ctrl(c, CTRL_UNATTACHED, CTRL_PD_EN | CTRL_IRQ_EN);
 	}
 	c->hw_ok = false;
@@ -558,6 +560,12 @@ int uc120_core_step(struct uc120_core *c)
 			return 100;
 		}
 		return uc120_passive(c);
+	}
+	if (!c->hw_ok && c->vbus_on) {
+		/* the init writes Rd: not before the boost is off */
+		uc120_vbus_drop(c);
+		if (c->vbus_on)
+			return 500;
 	}
 	if (!c->hw_ok) {
 		if (c->hw_tries >= UC120_HW_TRIES)
