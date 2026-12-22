@@ -181,7 +181,11 @@ int main(void)
 	fd = make_map(BPF_MAP_TYPE_ARRAY, RDONLY_PROG);
 	CHECK(fd >= 0);
 	check_info(fd, RDONLY_PROG);
-	EXPECT_ERR(make_map(BPF_MAP_TYPE_HASH, RDONLY_PROG), EINVAL);
+	ordinary = make_map(BPF_MAP_TYPE_HASH, RDONLY_PROG);
+	CHECK(ordinary >= 0);
+	EXPECT_ERR(load_direct(ordinary, store_imm, 0), EACCES);
+	EXPECT_ERR(load_mutation(ordinary, BPF_FUNC_map_update_elem), EACCES);
+	CHECK(close(ordinary) == 0);
 	EXPECT_ERR(make_map(BPF_MAP_TYPE_ARRAY, RDONLY_PROG | (1U << 8)), EINVAL);
 	EXPECT_ERR(make_map(BPF_MAP_TYPE_ARRAY, RDONLY_PROG | (1U << 31)), EINVAL);
 	CHECK(put(fd, 0) == 0);
