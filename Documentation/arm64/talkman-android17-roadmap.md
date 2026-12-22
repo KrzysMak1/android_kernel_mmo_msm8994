@@ -1577,6 +1577,34 @@ session FD; #44 disconnects the whole session on release, so do not import
 only the clone ioctl without its true full upstream 4.2 lifetime/queue
 series. All mandatory same-device gates below remain.
 
+### Expanded private actual HAL3 and common source gate (all 22 TUs)
+
+All five common, nine HAL1 and eight HAL3 actual TUs listed in public
+Talkman QCamera2/Android.mk compiled as ARM32 ELF relocatables using
+actual R2 clang and API37 Bionic NDK, real vendor helper headers and
+the above narrow CAF UAPI context. The exact public BoardConfig sets
+TARGET_USES_AOSP and TARGET_USES_MEDIA_EXTENSIONS true (external optional
+vendor override remains unverified). Six source CPPs changed only using
+52 public equivalent String8 c_str and one empty replacement; sixteen
+CPPs byte-identical. Two headers use scoped actual CameraParameters/Size
+and CameraMetadata helpers, HWI duplicate include migrated. Independent
+Astra checked 78 actual device source dependencies: 70 byte-identical,
+8 intended differences, no framework CameraMetadata/Parameters headers.
+All HAL3 TUs including unchanged QCamera3VendorTags and actual
+QCamera3HWI log variable owner; no fake global. Actual R2 helper
+CameraMetadata, CameraParameters and VendorTagDescriptor objects included
+in real `ld.lld -r` partial link, SHA256
+`f11fdc38d789c1e4af5ac44cc26ff564fa783a4b9aa7f55aabbc263c263ba5b2`.
+Exactly 231 unrelated external references remain; no unresolved
+CameraParameters/CameraMetadata/VendorTagDescriptor/old String8 or
+gCamHal3LogLevel. The C metadata callbacks, real logger, Fence, ION and
+gralloc, JPEG, native-handle etc remain dependencies, not fake.
+Warnings retained, including later camera3 callbacks naturally omitted
+from original HAL version. No shared camera HAL, loaded provider,
+runtime vendor tags, full product Soong integration, actual device,
+camera quality or hardware PASS. Public device checkout unchanged.
+This is meaningful source eligibility, not completion of camera port.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
