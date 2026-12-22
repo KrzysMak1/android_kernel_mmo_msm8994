@@ -1858,3 +1858,73 @@ does not satisfy hardware parity. Do not flash or release on that basis.
 No change to the default branch, phone, or flashable release is implied by
 this roadmap. Retest boot, storage, display, networking, suspend and the
 existing Talkman camera baseline before giving any compatibility claim.
+
+
+### Additional independent API 37 evidence (2026-12-22, 05:55 CET)
+
+No additional kernel production change follows from these compile-only
+checks. The last verified kernel draft remains #46 on Linux 3.10.108.
+
+* **Recovery framebuffer geometry.** R2 recovery
+  [minui](https://android.googlesource.com/platform/bootable/recovery/+/refs/tags/android-17.0.0_r2/minui/graphics.cpp)
+  retains DRM-to-fbdev fallback; its fbdev backend uses fixed and variable
+  geometry. Actual #46 product DWARF and real API 37 AArch32/AArch64
+  compile-only objects match the 17 selected sizes, used offsets and command
+  constants on each ABI (fixed info 68/80 bytes, variable info 160, bitfield
+  12). The legacy compat capability/reserved tail differs and is not read by
+  this consumer. No framebuffer ioctl or physical panel test performed.
+  Evidence archive SHA256
+  `baa7763d2368af0798aa19724071cd94c2c3bb3d1d83505dbd35c4fe8af22fb1`.
+
+* **Stock light and haptics binding source.** Exact
+  [R2 AIDL compiler source](https://android.googlesource.com/platform/system/tools/aidl/+/d5c6d4c121711e94883f4823673c0b3d291653cf)
+  was built as a manual native Linux host tool with official Clang 22,
+  official Bison/Flex/M4, verified R2 host dependencies, and real static-link
+  closure. The R2 distributed prebuilt generated a five-argument
+  `defineClass` call that the exact R2 Binder NDK header rejects. The
+  R2 source-built tool instead generates the correct four-argument call.
+  No Binder headers, AIDL schemas or generated sources were edited.
+  Real frozen Common V2, FMQ V1, Audio Common Types V5 and Vibrator V4
+  preprocessed graph: 103 generated units, 309 headers, 103 dependency
+  files; **103/103 real AArch32 and 103/103 AArch64 relocatable objects**
+  built against genuine API 37 Bionic, R2 platform C++/Binder NDK headers
+  with platform stability support. Direct include and per-file
+  preprocessed generated bodies were identical except invocation comments.
+  Lights V2 separately: six units, 18 headers, six dependency files and
+  **6/6 real objects on each ABI** with the correct V2 metadata.
+  These are manual source/compile checks, not a complete Soong module,
+  dynamic link, registered service, VINTF match or actual motor/LED test.
+  The legacy C backends still need honest AIDL services with only real
+  supported operations. Stock R2 Lights V3 client explicitly gates
+  animations on interface version >=3; V2 baseline remains real.
+  Evidence archives SHA256 vibrator
+  `b569eebc2ccdbab0c111ad860879e68cc932ced0682038162594c59e484f2ba0`,
+  lights `1016f3ab9090b6b1ee9907f6cf2d9555d4a73d11599d44e6a8ee950c0a982428`.
+
+* **Display userspace, a genuine unresolved stock gate.** The current public
+  Talkman CAF modules provide HWC device 1.5 through the actual R2
+  [HIDL Composer 2.1 HWC2-on-1 adapter](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-17.0.0_r2/graphics/composer/2.1/utils/passthrough/include/composer-passthrough/2.1/HwcLoader.h)
+  path. Primary service architecture is ARM64 under the normal R2 build
+  selection; actual assembled ELF remains unverified. Stock R2
+  [GraphicBufferMapper](https://android.googlesource.com/platform/frameworks/native/+/refs/tags/android-17.0.0_r2/libs/ui/GraphicBufferMapper.cpp)
+  skips mapper 2/3 when device API >=36 and
+  `require_gralloc4_or_newer` is true. Exact
+  [R2 release flag](https://android.googlesource.com/platform/build/release/+/refs/tags/android-17.0.0_r2/aconfig/cp2a/com.android.graphics.libui.flags/require_gralloc4_or_newer_flag_values.textproto)
+  is enabled and read-only in the inherited aosp_current configuration.
+  Talkman's tracked mapper/allocator 2.0 therefore does not suffice.
+  A genuine supported mapper4/5 + corresponding allocator and compatible
+  actual CAF/EGL/camera buffers are required; do not relabel or bypass the
+  requirement. No standalone missing normal display kernel ioctl identified.
+  Separately, original CAF `msm8994/libqdutils/mdp_version.cpp` built for
+  API37 AArch32 but genuinely failed ARM64 at two `PAGE_SIZE` uses.
+  Private compile-only candidate (source blob
+  `5949dc96c5d8a23399c82564fa3c57845f43a8a3`) adds explicit
+  `<unistd.h>` and uses `static_cast<size_t>(getpagesize())` at both uses,
+  as R2 Bionic recommends. Both real API37 objects pass; no actual display
+  HAL built or public device tree changed. Three other CAF display units
+  also expose ARM64 page-size build errors, not a missing kernel syscall.
+  Evidence SHA256 `965bcc18593b222fd1284588fe28df416e9f9a619ab459a17cd69b8b5df7d0bf`.
+
+The complete Android product, VINTF and physical handset parity remain distinct
+unmet gates. These verified partial results must not be presented as a booting
+Android 17 or a fully working display, motor, LEDs or camera.
