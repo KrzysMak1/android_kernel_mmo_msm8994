@@ -340,6 +340,13 @@ adds the actual read-only packet mark for an optional R2 trace
 prerequisite. Native and AArch32 retained the full value, old
 field behavior, and existing SO_MARK restrictions. No traces,
 writes, or interface identity was added.
+[PR #28](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/28)
+implements real syscall-side map freeze. Both guest ABIs passed
+writable FD checks, dup/pin/reopen persistence and no new mutations
+after successful freeze against a concurrent writer. Ordinary BPF
+program writes are a separate policy and unchanged. Read-only
+BPF-program access flags and relocated global data are distinct
+requirements of the AOSP loader.
 
 ### Combined #21/#22
 
@@ -373,7 +380,24 @@ ABIs, ordinary tmpfs without swap, socket UID and own-process fd
 operations. This does not test the actual swapped-entry path,
 complete Android networking or physical hardware.
 
-The same source tree was also built in a separate default-off QEMU
+### Combined product through #27
+
+The [exact clean source](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/commit/0b0307418a5a4d2d75b4f44066a9d6b5193d6aa8)
+(tree `081d9a3cd661d6380d665f1280ea8358160ef97d`) passed full opt-in
+mmo with 17 modules. `Image.gz-dtb` was 9,011,554 bytes, SHA-256
+`eaee9372f3fd0576d2e706eded6d0899d42b5409c255384d225d3defffbff34d`.
+The two appended DTB hashes and module paths were unchanged; the
+config delta is only the optional `list_lru` switch. The clean
+QEMU Image (SHA-256
+`0c6cbe077f6d1bd256f7044010dfe188ccc5336da8ea5af825cf760e98f015e9`)
+linked the optional queue and passed four boots for socket mark,
+quiet vmstat, no-swap tmpfs and owned process/memory fds.
+Private queue semantics were tested separately using the exact #27
+commit with an isolated fixture. Neither kernel was run on the phone.
+
+### Default regression through #25
+
+The same #25 source tree was also built in a separate default-off QEMU
 profile (Image SHA-256
 `6507f43d7fe8b104d9f723acd0d504e8cb96975d7a2f2163e940e900f1468785`).
 Four independent boots passed: classic BPF with eBPF absent, ordinary
