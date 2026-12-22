@@ -4,6 +4,10 @@ Kernel for the Microsoft Lumia 950 (`talkman`, RM-1104, Qualcomm MSM8992) used b
 **LineageOS 19.1 (Android 12L)** port. Branch: **`lineage-19.1`**.
 
 > **Work in progress.** Built and tested on one RM-1104 only. There is no release yet.
+> State of this page: 22 December 2026.
+
+**Quick links:** [what was added](#what-the-191-branch-adds) · [status](#status) · [device trees](#device-trees) ·
+[build](#build) · [switches](#kernel-switches) · [ROM](https://github.com/KrzysMak1/android_device_msft_talkman)
 
 The tree is the Qualcomm CAF msm-3.10 kernel (`msm8994` family, version 3.10.108) as adapted for the
 Lumia 950 / 950 XL by the Android4Lumia950 community (the `mmo` device trees) and continued by
@@ -14,6 +18,7 @@ work on top (commits after `0e1474a94d7`).
 
 | Area | Changes |
 |---|---|
+| Flash | optional Hill three-LED driver, which reads the calibration from the phone itself and has its own current, time and battery limits |
 | Camera (`drivers/media/platform/msm/camera_v2`) | BU24210 OIS/AF actuator; the lens range is read from **each phone's own** camera NVM and its structure is checked (no unit-specific constants); ISP, CSID, CPP, flash and sensor changes for the native IMX230 sensor modes taken from Windows 10 Mobile |
 | Power and modem | off-mode charger trigger, MBA (modem boot authenticator) loader fixes |
 | Display | PCC colour calibration interface (used by the Lumia colour profile in Settings), full frame after a PCC change |
@@ -22,23 +27,77 @@ work on top (commits after `0e1474a94d7`).
 | Device tree | hall sensors, microSD, compatibility DTB snapshots (`arch/arm64/boot/dts/mmo/compat/`) |
 | Config | `arch/arm64/configs/mmo_defconfig` for the 19.1 userspace |
 
-Device tree sources: `arch/arm64/boot/dts/mmo/msm8992-mmo-talkman.dts` (Lumia 950) and
-`msm8994-mmo-cityman.dts` (Lumia 950 XL, not tested with this branch).
+## Status
+
+| Part | State on the tested RM-1104 |
+|---|---|
+| Boot, display, touch, Wi-Fi, Bluetooth, modem, audio, USB, microSD | works |
+| Rear camera (IMX230) with lens movement and optical stabilisation, front camera | works |
+| CPU sleep | power collapse is used; the two shallow states are off on purpose, as on the Nexus 5X |
+| Default flash driver | simple on / off |
+| Hill three-LED flash driver (optional build) | torch works; the photo flash with the Windows profile completes without I2C errors but gives **no light** yet. The newest fault handling is tested offline only |
+| USB OTG, Display Dock | not working |
+| Security | the worst generic holes known to us are patched; the old Qualcomm drivers (GPU, ION, Wi-Fi, camera) still have many known CVEs |
+| Android 13 and later | not possible, there is no eBPF in 3.10 |
+
+The status of the whole ROM is in the
+[device repository](https://github.com/KrzysMak1/android_device_msft_talkman#status-at-a-glance).
+
+## Device trees
+
+| File | Phone |
+|---|---|
+| `arch/arm64/boot/dts/mmo/msm8992-mmo-talkman.dts` | Lumia 950 |
+| `arch/arm64/boot/dts/mmo/msm8994-mmo-cityman.dts` | Lumia 950 XL, not tested with this branch |
+| `arch/arm64/boot/dts/mmo/compat/` | ready-made device trees that the ROM really boots with |
+
+**The ROM needs `TALKMAN_COMPAT_DTBS=1`.** The device trees built from the sources above do not boot
+the tested phone at the moment. With the flag, `Image.gz-dtb` uses the checked copies from `compat/`,
+which start from the device tree of a boot image that worked. Every change to them is explained in
+[compat/README.md](arch/arm64/boot/dts/mmo/compat/README.md).
 
 ## Build
 
-The normal way is through the LineageOS tree: the device repository
+The normal way is through the LineageOS tree. The device repository
 [android_device_msft_talkman](https://github.com/KrzysMak1/android_device_msft_talkman) (branch
-`lineage-19.1`) sets `TARGET_KERNEL_SOURCE := kernel/mmo/msm8994` and
-`TARGET_KERNEL_CONFIG := mmo_defconfig`, and its `docs/local_manifest.xml` puts this repository at
-that path. `m bacon` then builds the kernel together with the ROM.
+`lineage-19.1`) selects `mmo_defconfig` and the right flags, and its `docs/local_manifest.xml` puts
+this repository at `kernel/mmo/msm8994`. `m bacon` then builds the kernel together with the ROM.
 
-Stand-alone build (GCC 4.9 aarch64 toolchain from the LineageOS prebuilts):
+Stand-alone build with the GCC 4.9 aarch64 toolchain from the LineageOS prebuilts:
 
 ```
 make O=out ARCH=arm64 mmo_defconfig
-make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- -j"$(nproc)"
+make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- TALKMAN_COMPAT_DTBS=1 -j"$(nproc)"
 ```
+
+The result is `out/arch/arm64/boot/Image.gz-dtb`. The usual build is the ROM build; this stand-alone
+command is given as a starting point.
+
+| Build flag | Effect |
+|---|---|
+| `TALKMAN_COMPAT_DTBS=1` | use the device trees from `compat/`; needed for a phone that boots |
+| `TALKMAN_HILL_FLASH=1` | add the three-LED flash driver; without it the driver is not compiled at all |
+
+> **Flash driver safety.** The LEDs can overheat or drain the battery quickly. Do not raise the
+> current limits and do not bypass the check of the phone's own flash calibration.
+
+## Kernel switches
+
+They are module parameters under `/sys/module/<module>/parameters/`, meant for tests. The ones below
+are off by default.
+
+| Parameter | Source | Purpose |
+|---|---|---|
+| `talkman_cci_ack_stamp` | `sensor/msm_sensor.c` | time stamp of the moment when new exposure values reach the sensor |
+| `talkman_eaca_ois_powerdown_standby` | `sensor/actuator/talkman_eaca_actuator.inc` | puts the stabiliser to standby before power off |
+| `talkman_sensor_trace`, `talkman_pdaf_trace`, `talkman_winmodes_trace` | `sensor/msm_sensor.c` | extra camera logs |
+
+Paths are relative to `drivers/media/platform/msm/camera_v2/`.
+
+## Reporting problems
+
+Open an issue in the device repository and attach `adb shell dmesg`. Remove your IMEI, serial number
+and other personal data from the log first.
 
 ## Related repositories
 
@@ -53,7 +112,8 @@ make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- -j"$(nproc)"
 Linux kernel developers; Qualcomm / Code Aurora Forum (msm-3.10); the Android4Lumia950 community
 (https://github.com/Android4Lumia950/android_kernel_mmo_msm8994), including sonic011gamer (the `mmo`
 device trees for talkman and cityman); archienz (18.1 kernel fork); giannoccarol and hraj9258 (camera
-flash and IMX230 work in their kernel forks). Full list: CREDITS.md of the device repository.
+flash and IMX230 work in their kernel forks). Details of the flash work:
+[talkman-credits.txt](Documentation/arm64/talkman-credits.txt). Full list: CREDITS.md of the device repository.
 
 ## Licence
 
