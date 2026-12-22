@@ -287,16 +287,40 @@ static int count_open_files(struct fdtable *fdt)
 	return i;
 }
 
+/* Caller holds the old files table's file_lock. */
+static unsigned int dup_fd_open_slots(struct fdtable *fdt, unsigned int first,
+				      unsigned int last, unsigned int *source_slots)
+{
+	unsigned int slots = count_open_files(fdt);
+
+	*source_slots = slots;
+
+#ifdef CONFIG_TALKMAN_CLOSE_RANGE
+	/*
+	 * Only omit a tail completely covered by an immediate close.  The
+	 * table may have grown while allocation dropped file_lock, so check
+	 * the current table on every sizing pass.  The bitmaps are word-sized.
+	 */
+	if (first < slots && last >= fdt->max_fds - 1)
+		slots = ALIGN(max_t(unsigned int, first, NR_OPEN_DEFAULT),
+			      BITS_PER_LONG);
+#endif
+	return slots;
+}
+
 /*
  * Allocate a new files structure and copy contents from the
  * passed in files structure.
  * errorp will be valid only when the returned files_struct is NULL.
  */
-struct files_struct *dup_fd(struct files_struct *oldf, int *errorp)
+static struct files_struct *dup_fd_range(struct files_struct *oldf,
+					unsigned int first, unsigned int last,
+					int *errorp)
 {
 	struct files_struct *newf;
 	struct file **old_fds, **new_fds;
 	int open_files, i;
+	unsigned int source_slots;
 	struct fdtable *old_fdt, *new_fdt;
 
 	*errorp = -ENOMEM;
@@ -319,7 +343,7 @@ struct files_struct *dup_fd(struct files_struct *oldf, int *errorp)
 
 	spin_lock(&oldf->file_lock);
 	old_fdt = files_fdtable(oldf);
-	open_files = count_open_files(old_fdt);
+	open_files = dup_fd_open_slots(old_fdt, first, last, &source_slots);
 
 	/*
 	 * Check whether we need to allocate a larger fd array and fd set.
@@ -350,10 +374,19 @@ struct files_struct *dup_fd(struct files_struct *oldf, int *errorp)
 		 */
 		spin_lock(&oldf->file_lock);
 		old_fdt = files_fdtable(oldf);
-		open_files = count_open_files(old_fdt);
+		open_files = dup_fd_open_slots(old_fdt, first, last, &source_slots);
 	}
 
 	copy_fd_bitmaps(new_fdt, old_fdt, open_files);
+#ifdef CONFIG_TALKMAN_CLOSE_RANGE
+	if ((unsigned int)open_files < source_slots) {
+		unsigned int words = open_files / BITS_PER_LONG;
+		unsigned int storage_bits = BITBIT_NR(new_fdt->max_fds) * BITS_PER_LONG;
+
+		/* Extend the retained summary with zero bits, including padding. */
+		bitmap_clear(new_fdt->full_fds_bits, words, storage_bits - words);
+	}
+#endif
 
 	old_fds = old_fdt->fd;
 	new_fds = new_fdt->fd;
@@ -386,6 +419,12 @@ out_release:
 	kmem_cache_free(files_cachep, newf);
 out:
 	return NULL;
+}
+
+struct files_struct *dup_fd(struct files_struct *oldf, int *errorp)
+{
+	/* Preserve full copying for fork, exec and the legacy unshare API. */
+	return dup_fd_range(oldf, UINT_MAX, UINT_MAX, errorp);
 }
 
 static void close_files(struct files_struct * files)
@@ -691,8 +730,11 @@ SYSCALL_DEFINE3(close_range, unsigned int, first, unsigned int, last,
 		return -EINVAL;
 
 	if ((flags & CLOSE_RANGE_UNSHARE) && atomic_read(&files->count) > 1) {
-		/* Copy the complete table; omit the newer tail-copy optimization. */
-		private = dup_fd(files, &error);
+		/* CLOEXEC still needs every copied descriptor to stay open. */
+		if (flags & CLOSE_RANGE_CLOEXEC)
+			private = dup_fd(files, &error);
+		else
+			private = dup_fd_range(files, first, last, &error);
 		if (!private)
 			return error;
 		files = private;

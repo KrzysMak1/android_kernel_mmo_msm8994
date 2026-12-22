@@ -154,6 +154,41 @@ static int test_sharing(unsigned int mode)
 	return 0;
 }
 
+static int reuse_child(void *arg)
+{
+	int fd;
+	(void)arg;
+	if (cr(64, UINT_MAX, CR_UNSHARE) != 0)
+		return fail("word reuse unshare and close");
+	fd = fcntl(30, F_DUPFD, 64);
+	if (fd != 64)
+		return fail("reopen first free descriptor across a word boundary");
+	return close(fd) == 0 ? 0 : fail("close reused descriptor");
+}
+
+static int test_word_reuse(void)
+{
+	static unsigned char child_stack[128 * 1024] __attribute__((aligned(16)));
+	pid_t p;
+	int fd;
+	if (own_fds() != 0)
+		return fail("word reuse fixture FDs");
+	for (fd = 64; fd < 128; fd++)
+		if (dup2(30, fd) != fd)
+			return fail("allocate one complete descriptor word");
+	p = clone(reuse_child, child_stack + sizeof(child_stack),
+		  SIGCHLD | CLONE_FILES, NULL);
+	if (p == -1 || wait_result(p) != 0)
+		return fail("word reuse fixture exit");
+	for (fd = 64; fd < 128; fd++) {
+		if (fcntl(fd, F_GETFD) != 0)
+			return fail("word reuse parent retains its descriptors");
+		close(fd);
+	}
+	clean_own_fds();
+	return 0;
+}
+
 static int run(void)
 {
 	if (own_fds() != 0)
@@ -180,6 +215,9 @@ static int run(void)
 	    test_sharing(3) != 0 || test_sharing(4) != 0 || test_sharing(5) != 0)
 		return 1;
 	puts(MARK "UNSHARE AND COMBINED PASS");
+	if (test_word_reuse() != 0)
+		return 1;
+	puts(MARK "WORD REUSE PASS");
 	puts(MARK "GREEN PASS");
 	return 0;
 }
