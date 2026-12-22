@@ -1043,6 +1043,42 @@ were verified and saved without including binary images. No device,
 boot, Android product, QEMU rerun on these new images or publication
 of a flashable artifact was performed by this recovery.
 
+### Bluetooth ordinary input ABI through draft #41
+
+[Draft #41](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/41)
+is the next genuine kernel stage, commit
+`b64f13abe1b866cb82252c3808d76ac1b590b0a8`, public tree
+`af510e7540d67c14567692675263193e0f00f4b7`, based on #40.
+It adds real canonical UHID CREATE2 and INPUT2 needed by ordinary R2
+Bluetooth HID ingress, adapted from upstream
+[4522643aa9630be17238edf1b4c0b690c5dd7f5d](https://github.com/torvalds/linux/commit/4522643aa9630be17238edf1b4c0b690c5dd7f5d).
+It preserves old direct raw get/output callbacks, legacy event types
+and outward envelope, and existing device authorization. The new
+option is default-off. No newer report-control protocol or policy
+workaround is implied.
+
+Both ARM64 and AArch32 isolated generic QEMU fixtures passed prior
+ordinary legacy behavior; pristine and patched OFF rejected a valid
+CREATE2 as expected, ON accepted the ordinary inline create/input
+lifecycle and one synthetic controller button press/release, while
+legacy functionality still passed. No host input, physical devices,
+network or passthrough. Compile-only canonical payload layout checks
+passed both ABIs; the entire newer R2 event union is not claimed
+identical. Maximum inline tail was source-reviewed rather than tested
+with the ordinary small descriptor.
+
+Both full mmo builds passed using the recovered exact official GCC
+toolchain. Configurations differ from their matching #40 counterparts
+only by the new toggle; all 17 prior module paths and both ordered
+original Talkman/Cityman FDTs match. Tested production tree
+`cb4d6bbe197f29ad6a36a09807876e7e2796e3a6` differs from public only by
+two compile-only test/documentation files. Stock Image.gz-dtb
+`ab02334412a05b2a14931f3b2b34b735e80acb149e42801b9761456425ea372c`,
+opt-in `87930291d3d857f3410d37fdd31409c12b938f651d0316cafe03fe58d64194fb`.
+Actual stock Android R2 vendor transport, physical pairing, full
+SET_REPORT and normal controller/keyboard LED output remain separate
+requirements. No boot, device testing, flash or image release.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
