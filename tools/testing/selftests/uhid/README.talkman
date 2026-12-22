@@ -1,0 +1,22 @@
+Talkman UHID inline event stage
+===============================
+
+This compile-only fixture verifies canonical event numbers, fixed
+payload offsets and sizes of CREATE2 / INPUT2 and the retained old UAPI
+using exported headers. It does not open a UHID or input node. Compile
+the file against the output of this tree's headers_install using the
+appropriate ARM64 and AArch32 toolchains (C11 or newer).
+
+The normal generic VM checks for this stage separately verify the
+legacy mode and one ordinary synthetic game-controller button in an
+isolated no-NIC, no-passthrough guest. Pristine and patched-disabled
+return EOPNOTSUPP for CREATE2; enabled accepts the ordinary CREATE2 /
+INPUT2 lifecycle on both ABIs and retains the old lifecycle. No host
+or physical device was involved. The largest inline descriptor tail
+was reviewed in source, not exercised by that small ordinary fixture.
+
+The option CONFIG_TALKMAN_UHID_CREATE2_INPUT2 defaults off. The old
+event IDs and 4108-byte legacy read envelope are retained. The candidate
+does not implement SET_REPORT/SET_REPORT_REPLY, newer START dev_flags,
+or full vendor/controller-specific report protocols. The real Android
+Bluetooth provider and physical controller remain separate gates.
