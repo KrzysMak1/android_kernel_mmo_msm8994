@@ -75,6 +75,8 @@
 #define UC120_HW_TRIES		30
 #define UC120_SOURCE_FAULTS	3
 #define UC120_INT_ROUNDS	4
+/* a device may leave the bus and come back: firmware load, mode switch */
+#define UC120_USB_GONE_MS	3000
 #define UC120_MSG_Q		8
 /*
  * PD in one step, under the lock: a partner that has not stopped talking by
@@ -128,7 +130,7 @@ struct uc120_ops {
 	int (*set_host)(void *ctx, bool on);
 	/* charge current while host on the partner's VBUS, -1: as before */
 	int (*host_charge)(void *ctx, int ma);
-	/* devices enumerated on our USB port, the root hub not counted */
+	/* devices plugged straight into our USB port (hub or device) */
 	int (*usb_devices)(void *ctx);
 	/* VBUS goes off unless this is called again within a few seconds */
 	void (*watchdog)(void *ctx, bool on);
@@ -215,7 +217,9 @@ struct uc120_core {
 	bool vbus_low;		/* USBIN under UC120_VBUS_MIN_UV ... */
 	u32 low_since;		/* ... since then, ms */
 	int source_faults;
-	int usb_seen;		/* devices on our port at the last look */
+	bool usb_seen;		/* a USB device has shown up ... */
+	bool usb_gone;		/* ... and none has been there ... */
+	u32 usb_gone_at;	/* ... since then, ms */
 	u32 verified;		/* ms, the sink was last known to be there */
 
 	struct uc120_pd pd;

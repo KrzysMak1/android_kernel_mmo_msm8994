@@ -289,34 +289,36 @@ static void uc120_detach(struct uc120_core *c)
 /*
  * No register of the PHY is known to say "a sink is still there", so a lost
  * detach event would leave VBUS on a bare connector. While we are the source
- * the partner shows itself by a USB device on our port: when that goes away,
- * or none shows up for source_recheck_s, VBUS goes off and the PHY has to
- * report the sink again.
+ * the partner shows itself by a USB device on our port: when that stays away
+ * for UC120_USB_GONE_MS, or none shows up for source_recheck_s, VBUS goes
+ * off and the PHY has to report the sink again.
  */
 static void uc120_source_presence(struct uc120_core *c)
 {
 	u32 now;
-	int n;
 
 	if (c->state != ST_SOURCE || !c->vbus_on || c->off_failed ||
 	    c->pd.swapping)
 		return;
 	now = c->ops->now_ms(c->ctx);
-	n = c->ops->usb_devices(c->ctx);
-	if (n < 0)
-		n = 0;
-	if (n >= c->usb_seen) {
-		c->usb_seen = n;
-		if (n) {
-			c->verified = now;
-			return;
+	if (c->ops->usb_devices(c->ctx) > 0) {
+		c->usb_seen = true;
+		c->usb_gone = false;
+		return;
+	}
+	if (c->usb_seen) {
+		if (!c->usb_gone) {
+			c->usb_gone = true;
+			c->usb_gone_at = now;
 		}
-		if (!c->p->source_recheck_s ||
-		    (u32)(now - c->verified) / 1000 < c->p->source_recheck_s)
+		if ((u32)(now - c->usb_gone_at) < UC120_USB_GONE_MS)
 			return;
+	} else if (!c->p->source_recheck_s ||
+		   (u32)(now - c->verified) / 1000 < c->p->source_recheck_s) {
+		return;
 	}
 	uc120_log(c, "%s: checking the sink is still there\n",
-		  n < c->usb_seen ? "USB device gone" : "no USB device");
+		  c->usb_seen ? "USB device gone" : "no USB device");
 	uc120_detach(c);
 }
 

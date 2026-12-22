@@ -121,7 +121,7 @@ module_param_named(present_fault, params.present_fault, bool, S_IRUGO | S_IWUSR)
 MODULE_PARM_DESC(present_fault, "VBUS off when the charger reports external power while source");
 module_param_named(source_recheck_s, params.source_recheck_s, uint,
 		   S_IRUGO | S_IWUSR);
-MODULE_PARM_DESC(source_recheck_s, "mode 3: VBUS off and detect again after this long without a USB device, 0 = never");
+MODULE_PARM_DESC(source_recheck_s, "mode 3, sink that never enumerated: VBUS off and detect again after this long, 0 = never");
 module_param_named(pr_swap, params.pr_swap, bool, S_IRUGO | S_IWUSR);
 module_param_named(ask_pr_swap, params.ask_pr_swap, bool, S_IRUGO | S_IWUSR);
 module_param_named(dr_swap, params.dr_swap, bool, S_IRUGO | S_IWUSR);
@@ -417,15 +417,18 @@ static int uc120_op_host_charge(void *ctx, int ma)
 	return rc;
 }
 
-/* USB devices on the port of the dwc3 controller, the root hub not counted */
+/*
+ * USB devices straight on the port of the dwc3 controller: the partner. What
+ * comes and goes behind its hub says nothing about it.
+ */
 static atomic_t uc120_usb_count = ATOMIC_INIT(0);
 
 static bool uc120_on_our_port(struct usb_device *udev)
 {
 	struct device *d;
 
-	if (!udev->parent)
-		return false;		/* a root hub */
+	if (!udev->parent || udev->parent->parent)
+		return false;		/* a root hub, or behind a hub */
 	for (d = udev->bus->controller; d; d = d->parent)
 		if (d->of_node && of_device_is_compatible(d->of_node,
 							  "qcom,dwc-usb3-msm"))
