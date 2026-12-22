@@ -36,6 +36,17 @@
 #define PD_SRC_CAP_TRIES	25
 #define PD_SWAP_HOLDOFF_MS	30000
 
+/* object 1, and no more current than the 500 mA it offers */
+static bool uc120_request_ok(u32 rdo)
+{
+	int offered = PD_SRC_PDO & 0x3ff;
+	int operating = (rdo >> 10) & 0x3ff, peak = rdo & 0x3ff;
+
+	/* bit 26, capability mismatch: the maximum then says what it wants */
+	return ((rdo >> 28) & 7) == 1 && operating <= offered &&
+	       (peak <= offered || (rdo & BIT(26)));
+}
+
 static int msg_hdr(const struct uc120_msg *m)
 {
 	return m->b[0] | m->b[1] << 8;
@@ -369,7 +380,7 @@ static void uc120_handle_msg(struct uc120_core *c, struct uc120_msg *m)
 		pdo = PD_SNK_PDO;
 		uc120_send(c, PD_DATA_SINK_CAP, &pdo, 1);
 	} else if (msg_is(m, PD_DATA_REQUEST, true) && source) {
-		if (((msg_do(m, 0) >> 28) & 7) != 1) {
+		if (!uc120_request_ok(msg_do(m, 0))) {
 			uc120_send(c, PD_CTRL_REJECT, NULL, 0);
 			return;
 		}
@@ -467,7 +478,8 @@ void uc120_pd_source(struct uc120_core *c)
 		uc120_log(c, "no PD request (%d), USB only\n", rc);
 		return;
 	}
-	if (((msg_do(&m, 0) >> 28) & 7) != 1) {
+	if (!uc120_request_ok(msg_do(&m, 0))) {
+		uc120_log(c, "PD request %08x rejected\n", msg_do(&m, 0));
 		uc120_send(c, PD_CTRL_REJECT, NULL, 0);
 		return;
 	}
