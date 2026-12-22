@@ -341,7 +341,12 @@ adds only internal occupied slot observation under the existing
 writer serialization, with no callers or address output.
 A private validated tree and no-swap QEMU checks passed.
 It adds no ownership, node-retirement machinery, shadow data,
-or refault counters.
+or refault counters. Local #31 integration tree
+`002b578b1bbf4c0b2606ad598e401324d8dbfe96` (clean QEMU Image SHA-256
+`610f1c22d9fd53c76690f0ae44b775772039ddbe4bf51bd6765746d6683756b5`)
+passed regular no-swap tmpfs, process/memory fds and readonly-map
+boots separately. That clean image did not include the private
+leaf/slot fixture used on the exact #31 commit.
 [PR #25](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/25)
 adds the genuine network-order socket protocol field, as a single
 read-only 32-bit UAPI access backed by a zero-extended kernel scalar.
