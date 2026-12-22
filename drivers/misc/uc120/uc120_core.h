@@ -197,6 +197,7 @@ struct uc120_core {
 	bool refresh;			/* resumed: read Rp again */
 	bool calibrated;	/* the PHY was set up with its own values */
 	bool cal_warned;
+	u8 int_acked;		/* INT bits that writing themselves cleared */
 	enum uc120_state state;
 	int rp;			/* 0 unknown, 1 default, 2 1.5 A, 3 3 A */
 	int orient;		/* 1 = CC1, 2 = CC2 */
