@@ -354,8 +354,7 @@ SHA-256 `a34f4f3b77d42eb0d767c7f36fce91252de775dbe52158f8cd5e56b48770ba63`,
 passed four separate boots: network-order socket protocol on both
 ABIs, ordinary tmpfs without swap, socket UID and own-process fd
 operations. This does not test the actual swapped-entry path,
-complete Android networking, a full product build for this tree,
-or physical hardware.
+complete Android networking or physical hardware.
 
 The same source tree was also built in a separate default-off QEMU
 profile (Image SHA-256
@@ -363,6 +362,16 @@ profile (Image SHA-256
 Four independent boots passed: classic BPF with eBPF absent, ordinary
 early-init fds on both ABIs, tmpfs with no swap, and cgroup v1 teardown.
 This was not a hardening audit or a test of the physical device.
+
+Full default mmo regression used the exact
+[public integration source](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/commit/6b4edbd9fafec0124c886dc8c164c2ffca231e6b).
+`Image.gz-dtb` and 17 modules linked with the experimental options
+off; size 8,977,538 bytes, SHA-256
+`174a64149bc3a50573222dd1c2feebf558e6039bca132371bf1d3586fb0f685f`.
+The original mmo config and both appended DTBs matched the prior
+checkpoint. Product symbol map retained the weak BPF/pidfd syscall
+fallbacks and did not link optional eBPF, PSI, kernfs or per-CPU
+reference code. This is a compilation result, not a phone test.
 
 ### Combined product through #20
 
