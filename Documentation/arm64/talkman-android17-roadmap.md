@@ -395,6 +395,16 @@ quiet vmstat, no-swap tmpfs and owned process/memory fds.
 Private queue semantics were tested separately using the exact #27
 commit with an isolated fixture. Neither kernel was run on the phone.
 
+### Combined map freeze check
+
+Local #28 integration tree `e50f11d29a84c8ed5f51e7ce459d2c63efdb87a6`
+(QEMU Image SHA-256
+`842ea43febb4d32dad574489f681e15cfd76be2d6148e0fbcfb927cce7a22d5c`)
+passed four independent boots: map freeze, existing socket mark
+and global LRU on both ABIs, plus ordinary process/memory fds.
+This is isolated regression evidence only, not Android or a
+complete product build with this additional step.
+
 ### Default regression through #25
 
 The same #25 source tree was also built in a separate default-off QEMU
