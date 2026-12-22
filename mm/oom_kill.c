@@ -222,6 +222,8 @@ SYSCALL_DEFINE2(process_mrelease, int, pidfd, unsigned int, flags)
 		ret = -EAGAIN;
 		goto put_mm;
 	}
+	/* Later anonymous faults of the dying tasks fail instead of reading 0. */
+	set_bit(MMF_UNSTABLE, &mm->flags);
 	for (vma = mm->mmap; vma; vma = vma->vm_next) {
 		if (vma->vm_file ||
 		    (vma->vm_flags & (VM_LOCKED | VM_HUGETLB | VM_PFNMAP |

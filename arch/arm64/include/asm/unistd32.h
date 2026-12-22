@@ -828,3 +828,11 @@ __SYSCALL(__NR_close_range, sys_close_range)
 	.endr
 #endif
 __SYSCALL(__NR_epoll_pwait2, compat_sys_epoll_pwait2)
+
+#define __NR_process_mrelease 448
+#ifdef __ASSEMBLY__
+	.rept __NR_process_mrelease - ((. - compat_sys_call_table) / 8)
+	.quad sys_ni_syscall
+	.endr
+#endif
+__SYSCALL(__NR_process_mrelease, sys_process_mrelease)
