@@ -66,7 +66,7 @@ static struct bpf_map *lru_hash_alloc(union bpf_attr *attr)
 	u32 i, buckets;
 	int ret;
 
-	if (attr->map_flags & ~(BPF_F_RDONLY | BPF_F_WRONLY) ||
+	if (attr->map_flags & ~(BPF_F_RDONLY | BPF_F_WRONLY | BPF_F_RDONLY_PROG) ||
 	    !attr->max_entries || !attr->key_size || !attr->value_size ||
 	    attr->key_size > MAX_BPF_STACK ||
 	    attr->value_size >= (1 << (KMALLOC_SHIFT_MAX - 1)) -

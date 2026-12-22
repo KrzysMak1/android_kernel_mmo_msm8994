@@ -822,6 +822,11 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			verbose("R%d leaks addr into map\n", value_regno);
 			return -EACCES;
 		}
+		if (t == BPF_WRITE &&
+		    (reg->map_ptr->map_flags & BPF_F_RDONLY_PROG)) {
+			verbose("write into program-readonly map forbidden\n");
+			return -EACCES;
+		}
 
 		/* If we adjusted the register to this map value at all then we
 		 * need to change off and size to min_value and max_value
@@ -1504,6 +1509,13 @@ static int check_call(struct bpf_verifier_env *env, int func_id, int insn_idx)
 	if (func_id == BPF_FUNC_sk_release &&
 	    !release_sock_ref(state, regs[BPF_REG_1].id)) {
 		verbose("invalid socket reference release\n");
+		return -EACCES;
+	}
+
+	if ((func_id == BPF_FUNC_map_update_elem ||
+	     func_id == BPF_FUNC_map_delete_elem) &&
+	    meta.map_ptr && (meta.map_ptr->map_flags & BPF_F_RDONLY_PROG)) {
+		verbose("mutating helper on program-readonly map forbidden\n");
 		return -EACCES;
 	}
 

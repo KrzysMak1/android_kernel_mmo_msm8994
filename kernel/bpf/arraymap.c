@@ -18,7 +18,7 @@
 #include <linux/vmalloc.h>
 
 #define ARRAY_CREATE_FLAG_MASK \
-	(BPF_F_RDONLY | BPF_F_WRONLY | BPF_F_MMAPABLE)
+	(BPF_F_RDONLY | BPF_F_WRONLY | BPF_F_MMAPABLE | BPF_F_RDONLY_PROG)
 
 static void bpf_array_free_percpu(struct bpf_array *array)
 {
@@ -374,6 +374,9 @@ static struct bpf_map *fd_array_map_alloc(union bpf_attr *attr)
 {
 	/* only file descriptors can be stored in this type of map */
 	if (attr->value_size != sizeof(u32))
+		return ERR_PTR(-EINVAL);
+	/* programs never see the contents as map values */
+	if (attr->map_flags & BPF_F_RDONLY_PROG)
 		return ERR_PTR(-EINVAL);
 	return array_map_alloc(attr);
 }
