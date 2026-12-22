@@ -330,6 +330,12 @@ Both default-off and opt-in QEMU states passed; the enabled test
 checked private items, exact walk budgets and legal lock-drop
 restarts. No production callers, shadow data, shrinker, or runtime
 working-set counters were added.
+[PR #29](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/29)
+moves only the identical ordered shmem entry walker and four
+existing call sites into a built-in helper. Ordinary tmpfs
+and reviewed private sparse-page fixtures passed, and the
+`CONFIG_SHMEM=n` image linked. No active swap or typed shadow
+entries were generated; real refault remains unimplemented.
 [PR #25](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/25)
 adds the genuine network-order socket protocol field, as a single
 read-only 32-bit UAPI access backed by a zero-extended kernel scalar.
@@ -347,6 +353,14 @@ after successful freeze against a concurrent writer. Ordinary BPF
 program writes are a separate policy and unchanged. Read-only
 BPF-program access flags and relocated global data are distinct
 requirements of the AOSP loader.
+[PR #30](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/30)
+adds program-readonly array semantics: verified lookup remains
+available, while direct/atomic writes and mutating helpers are
+rejected for the flagged map. Existing ordinary arrays and the
+separate syscall permission/freeze path are retained. The normal
+AOSP global-data relocation is still held: it requires checked
+map ownership plus section offset across aliases; it must not be
+treated as a map FD, raw immediate or substitute pointer mode.
 
 ### Combined #21/#22
 
