@@ -1016,6 +1016,33 @@ historical delegated evidence, not an available binary or independent fresh
 replay. No provider, product build, registration or physical LED test was
 completed.
 
+### Recovered exact #40 after temporary workspace reset
+
+The public #40 source and historical verification archive were recovered
+from GitHub and Library after the previous workspace reset. The clean
+source is still commit `7ad3cef8f528251081ef42214ba77105c7917dc5`,
+tree `6115a9aee31eb007b158cd013a8c8b64905af524`.
+The official AOSP GCC 4.9 toolchain was rebuilt from the pinned prebuilt
+revision `961622e926a1b21382dba4dd9fe0e5fb3ee5ab7c`; both stock and
+opt-in full mmo `Image.gz-dtb modules` builds completed independently
+of one another. A second reviewer checked the actual build outputs:
+both configs are byte-identical to their archived counterparts, each
+retains the same 17 historical module paths, and its modules are ARM64.
+Both ordered appended Lumia 950 and 950 XL FDTs match the historical
+full digests; stock/opt-in expected syscall and socket implementation
+symbol checks match as well. This does not claim old module-byte parity.
+
+The recovered stock image is 8,975,763 bytes, SHA-256
+`e3fcfded913d8a450a5afe57a87d7bcc8739548e1316af199849a81ec8848831`;
+the recovered opt-in is 9,013,896 bytes, SHA-256
+`ce21a6242534b2f30d6f27f8b0e46d015b94ca337f8ad6ac6c4b95571c139400`.
+Both whole-image digests differ from the earlier artifacts. These are
+separate verified builds, not a byte-for-byte reproduction (the original
+build metadata was not fully pinned). Both independent proof archives
+were verified and saved without including binary images. No device,
+boot, Android product, QEMU rerun on these new images or publication
+of a flashable artifact was performed by this recovery.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
