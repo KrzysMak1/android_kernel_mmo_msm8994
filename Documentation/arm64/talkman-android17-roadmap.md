@@ -1757,6 +1757,76 @@ original verified; no actual microphone/loudspeaker/hardware.
 All these are proofs of existing functionality, not new kernel
 patches or completed system.
 
+### Additional native peripheral source and actual product service boundaries
+
+Actual unchanged public Talkman sensors_hal.c, liblight/lights.c,
+vibrator/vibrator.c and thermal/thermal.c compiled as genuine
+ARM64/A32 API37 relocatables using real R2 common and vendor
+libhardware headers; actual HMI defined for each, no warnings. The
+vendor lights/thermal headers exist under include_vendor, no fake.
+The real sensors C source uses I2C_RDWR. Actual #46 product vmlinux
+DWARF native i2c_msg and i2c_rdwr_ioctl_data both16; compat12/8;
+actual A64/A32 userspace compiled UAPI matches both records and 6
+field offsets per ABI plus actual command 0x0707. Existing global
+fs/compat_ioctl.c handles real ordinary I2C compat; not absent merely
+because i2c-dev has only unlocked_ioctl. No register transaction,
+device bus, sensor accuracy, light/vibration or thermal test. Actual
+two platform STL Power helpers HintConfig and Sysfs also compile
+unchanged both ABIs; no sysfs operation, power behavior, off-mode
+prototype or service build. GNSS original worker CPP byte-identical
+to stock R2; legacy header omitted <memory> and genuinely fails
+platform unique_ptr lookup. Exact official R2 header differs solely by
+include <memory>; both private source objects pass with that real
+header. No GNSS fix/daemon, HIDL wrapper or public device changes.
+
+Existing core ION ABI statically checked real A64/A32 ordinary
+ALLOC/SHARE/IMPORT/FREE, actual kernel native/compat DWARF and public CAF
+headers: ALLOC32/20, fd-data8, handle4, exact ioctl words, no secure
+operation, cache policy, real heap, allocation, import, ION lifetime
+or camera buffer proof. Existing #46 camera/ION driver source
+preserved, private header tests not device ioctls.
+
+Exact stock R2 runtime routing matters more than compiling old HMI:
+R2 Sensors uses AIDL then actual HIDL 2.1/2.0/1.0 fallback for absent
+versions, and actual R2 HIDL1.0 wrapper loads native sensors module;
+Talkman advertises 1.0 passthrough 32+64 and real native 1.3. Assembled
+provider and actual sensor/FCM still open. In contrast exact R2
+LightsService only looks up **AIDL ILights/default**, and
+VibratorManagerService uses **AIDL IVibratorManager/default or the
+declared individual AIDL IVibrator/default**, with no HIDL fallback.
+Public Talkman currently declares HIDL light2.0 and vibrator1.0;
+source C builds alone therefore cannot restore these Android service
+paths. Legitimate separate native AIDL device-service adaptation,
+with actual supported capabilities and normal VINTF/product build,
+is needed, not kernel or manifest version spoofing. Thermal exact
+R2 attempts AIDL then HIDL2.0/1.1/1.0; public Talkman merely packages
+thermal.talkman native module and no explicit thermal manifest
+declaration; actual inherited provider not established. R2 GNSS,
+Health and Power retain legacy fallback routes under actual
+conditions, but not proof of VINTF match. R2 NFC Java selects C/C++
+or Rust path; legacy C++ can fall back HIDL, exact Rust route is
+AIDL-only. Actual build flag and real proprietary NFC firmware/module
+remain prerequisite, not created or replaced. FCM requirements and
+stock supported kernel are independent of runtime fallback. The
+device source documents own legal extraction of required real vendor
+files; these and complete Android platform build are not available in
+the current kernel-only cloud preflight.
+
+Additional optional gaps held: IncFS absent, but R2 normal ADB
+automatically falls back regular stream/push and only explicit
+incremental installs lack fallback; boot service disabled path real.
+AF_UNIX stream splice missing, real conditional FileUtils socket
+source path no fallback, but upstream requires shared receive/buffer
+lifetime refactor; no partial backport. CPU/IO pressure telemetry
+is genuinely optional in R2 ANR/Perfetto and absent files skipped;
+actual complete scheduler accounting needed, not fabricated. CPU
+monitor cpufreq policy topology only debug/eng, old per-CPU path exists
+but no standalone alias; full lifecycle needed. Ordinary stock CPU
+times/load present; only optional new discard/flush disk telemetry
+requires real accounting. Full exFAT remains independent HOLD, not
+inferred from successful FAT32. No security bypass, fake metrics,
+or property/matrix modifications.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
