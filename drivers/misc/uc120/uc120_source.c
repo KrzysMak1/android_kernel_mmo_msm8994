@@ -78,6 +78,19 @@ void uc120_source_off(struct uc120_core *c)
 	}
 }
 
+/*
+ * Not a source any more: give up Rp and look for partners again. Never
+ * beside a boost that is still on: a charger plugged in would see no Rp
+ * from us and drive VBUS against it.
+ */
+void uc120_source_release(struct uc120_core *c)
+{
+	if (c->vbus_on)
+		return;
+	uc120_set_ctrl(c, CTRL_UNATTACHED, CTRL_PD_EN);
+	uc120_set_role(c, 0, ROLE_SOURCE | ROLE_DFP | ROLE_VCONN);
+}
+
 /* give up on a sink: everything off, look for partners again */
 static void uc120_source_abort(struct uc120_core *c, const char *why)
 {
@@ -85,8 +98,7 @@ static void uc120_source_abort(struct uc120_core *c, const char *why)
 	uc120_source_off(c);
 	c->state = ST_DETACHED;
 	c->pd.dfp = false;
-	uc120_set_ctrl(c, CTRL_UNATTACHED, CTRL_PD_EN);
-	uc120_set_role(c, 0, ROLE_SOURCE | ROLE_DFP | ROLE_VCONN);
+	uc120_source_release(c);
 }
 
 static bool uc120_gone(struct uc120_core *c)
@@ -210,10 +222,8 @@ void uc120_source_check(struct uc120_core *c)
 	if (c->off_failed) {
 		uc120_vbus_drop(c);
 		/* the PHY stayed source meanwhile, see uc120_detach() */
-		if (!c->vbus_on && c->state == ST_DETACHED && c->hw_ok) {
-			uc120_set_ctrl(c, CTRL_UNATTACHED, CTRL_PD_EN);
-			uc120_set_role(c, 0, ROLE_SOURCE | ROLE_DFP);
-		}
+		if (c->state == ST_DETACHED && c->hw_ok)
+			uc120_source_release(c);
 		return;
 	}
 	v = c->ops->usb_present(c->ctx);

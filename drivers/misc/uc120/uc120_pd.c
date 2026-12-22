@@ -533,10 +533,13 @@ static void uc120_pd_hard_reset(struct uc120_core *c)
 	if (resets > 3 || c->vbus_on) {
 		uc120_log(c, "%d hard resets, no more VBUS\n", resets);
 		c->blocked = true;
+		uc120_source_release(c);
 		return;
 	}
 	c->ops->sleep_ms(c->ctx, 660);
 	uc120_source_attach(c, false);
+	if (c->state != ST_SOURCE)
+		uc120_source_release(c);	/* VBUS was refused */
 }
 
 void uc120_pd_run(struct uc120_core *c)

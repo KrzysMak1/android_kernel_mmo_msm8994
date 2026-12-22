@@ -247,6 +247,7 @@ unsigned int uc120_mode(const struct uc120_core *c);
 /* uc120_source.c: VBUS, VCONN and the host role */
 void uc120_source_attach(struct uc120_core *c, bool cable);
 void uc120_source_off(struct uc120_core *c);
+void uc120_source_release(struct uc120_core *c);	/* no Rp either */
 void uc120_source_check(struct uc120_core *c);
 void uc120_host_update(struct uc120_core *c);
 void uc120_host_stop(struct uc120_core *c);
