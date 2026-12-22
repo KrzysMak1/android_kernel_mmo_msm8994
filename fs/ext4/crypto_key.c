@@ -369,7 +369,8 @@ static int setup_crypto_transform(struct ext4_crypt_info *ci,
 #ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
 /*
  * Set up ci from a key in the filesystem keyring.  Returns 1 if there is no
- * such key, so the process keyrings have to be searched.
+ * such key for a v1 policy, so the process keyrings have to be searched.  v2
+ * keys exist only in the filesystem keyring.
  *
  * On success the key is returned in *keyp with its sem still held: the caller
  * releases it once ci is installed and listed.
@@ -378,20 +379,40 @@ static int ext4_setup_from_fskey(struct inode *inode, struct ext4_crypt_info *ci
 				 struct ext4_crypt_mode *mode,
 				 struct ext4_fskey **keyp)
 {
+	const bool v2 = ci->ci_version == EXT4_ENCRYPTION_CONTEXT_FORMAT_V2;
 	struct ext4_fskey *key;
 	char raw_key[EXT4_MAX_KEY_SIZE];
+	u8 id[16] = { 0 };
 	int res;
 
-	key = ext4_fskey_get_read(inode->i_sb, FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR,
-				  (const u8 *)ci->ci_master_key_descriptor);
+	if (v2)
+		memcpy(id, ci->ci_identifier, sizeof(id));
+	else
+		memcpy(id, ci->ci_master_key_descriptor,
+		       EXT4_KEY_DESCRIPTOR_SIZE);
+	key = ext4_fskey_get_read(inode->i_sb, v2 ?
+				  FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER :
+				  FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR, id);
 	if (!key)
-		return 1;
+		return v2 ? -ENOKEY : 1;
 
 	res = -ENOKEY;
 	if (key->size < mode->keysize)	/* also: secret wiped */
 		goto out;
 
-	if (ci->ci_flags & EXT4_POLICY_FLAG_DIRECT_KEY) {
+	if (v2 && (ci->ci_flags & EXT4_POLICY_FLAG_DIRECT_KEY)) {
+		/* one key per mode; the nonce goes into the IV */
+		u8 mode_num = ci->ci_data_mode;
+
+		res = ext4_hkdf_expand(key->hkdf, EXT4_HKDF_PER_MODE_KEY,
+				       &mode_num, 1, (u8 *)raw_key,
+				       mode->keysize);
+	} else if (v2) {
+		res = ext4_hkdf_expand(key->hkdf, EXT4_HKDF_PER_FILE_KEY,
+				       (const u8 *)ci->ci_nonce,
+				       EXT4_KEY_DERIVATION_NONCE_SIZE,
+				       (u8 *)raw_key, mode->keysize);
+	} else if (ci->ci_flags & EXT4_POLICY_FLAG_DIRECT_KEY) {
 		memcpy(raw_key, key->raw, sizeof(raw_key));
 		res = 0;
 	} else {
@@ -428,6 +449,7 @@ int _ext4_get_encryption_info(struct inode *inode)
 	int res = 0;
 	unsigned char isDirectKey = 0;
 #ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	u8 identifier[16];
 	struct ext4_fskey *fskey;
 #endif
 
@@ -450,10 +472,17 @@ retry:
 		goto retry;
 	}
 
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	res = ext4_get_context(inode, &ctx, identifier);
+#else
 	res = ext4_xattr_get(inode, EXT4_XATTR_INDEX_ENCRYPTION,
 				 EXT4_XATTR_NAME_ENCRYPTION_CONTEXT,
 				 &ctx, sizeof(ctx));
+#endif
 	if (res < 0) {
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+		ctx.format = EXT4_ENCRYPTION_CONTEXT_FORMAT_V1;
+#endif
 		if (!DUMMY_ENCRYPTION_ENABLED(sbi))
 			return res;
 		ctx.contents_encryption_mode = EXT4_ENCRYPTION_MODE_AES_256_XTS;
@@ -475,6 +504,13 @@ retry:
 	memcpy(crypt_info->ci_master_key_descriptor, ctx.master_key_descriptor,
 	       EXT4_KEY_DESCRIPTOR_SIZE);
 	memcpy(crypt_info->ci_nonce, ctx.nonce, EXT4_KEY_DERIVATION_NONCE_SIZE);
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	crypt_info->ci_version = ctx.format == EXT4_ENCRYPTION_CONTEXT_FORMAT_V2 ?
+		EXT4_ENCRYPTION_CONTEXT_FORMAT_V2 :
+		EXT4_ENCRYPTION_CONTEXT_FORMAT_V1;
+	memcpy(crypt_info->ci_identifier, identifier,
+	       sizeof(crypt_info->ci_identifier));
+#endif
 
 	mode = select_encryption_mode(crypt_info, inode);
 	if (IS_ERR(mode)) {

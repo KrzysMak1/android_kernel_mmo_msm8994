@@ -55,6 +55,26 @@ struct ext4_encryption_context {
 	char nonce[EXT4_KEY_DERIVATION_NONCE_SIZE];
 } __attribute__((__packed__));
 
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+#define EXT4_ENCRYPTION_CONTEXT_FORMAT_V2 2
+
+/* Context of a v2 policy, the same as upstream's struct fscrypt_context_v2 */
+struct ext4_encryption_context_v2 {
+	u8 format;
+	u8 contents_encryption_mode;
+	u8 filenames_encryption_mode;
+	u8 flags;
+	u8 __reserved[4];
+	u8 master_key_identifier[16];
+	u8 nonce[EXT4_KEY_DERIVATION_NONCE_SIZE];
+} __attribute__((__packed__));
+
+/* HKDF contexts, fixed by the on-disk format */
+#define EXT4_HKDF_KEY_IDENTIFIER	1
+#define EXT4_HKDF_PER_FILE_KEY		2
+#define EXT4_HKDF_PER_MODE_KEY		3
+#endif
+
 /* Encryption parameters */
 #define EXT4_MAX_KEY_SIZE 64
 #define EXT4_AES_128_ECB_KEY_SIZE 16
@@ -97,6 +117,10 @@ struct ext4_crypt_info {
 	char ci_nonce[EXT4_KEY_DERIVATION_NONCE_SIZE];
 
 #ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	/* 2 for a v2 policy, else 1; the identifier is zero for v1 */
+	u8 ci_version;
+	u8 ci_identifier[16];
+
 	/* Set if the key came from the filesystem keyring. */
 	struct ext4_fskey *ci_fskey;
 	struct list_head ci_fskey_node;	/* in ci_fskey->inodes */
@@ -106,6 +130,7 @@ struct ext4_crypt_info {
 
 #ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
 struct ext4_sb_info;
+struct crypto_shash;
 
 /*
  * A master key added to one filesystem with FS_IOC_ADD_ENCRYPTION_KEY.
@@ -120,9 +145,12 @@ struct ext4_fskey {
 	atomic_t refcount;
 	struct rw_semaphore sem;	/* protects the secret */
 	u32 type;			/* FSCRYPT_KEY_SPEC_TYPE_* */
-	u8 id[EXT4_KEY_DESCRIPTOR_SIZE];
+	u8 id[16];			/* descriptor (zero padded) or identifier */
 	u32 size;			/* 0 once the secret is wiped */
+	/* the secret: the key itself for v1, only its HKDF PRK for v2 */
 	u8 raw[EXT4_MAX_KEY_SIZE];	/* zero padded */
+	struct crypto_shash *hkdf;
+	struct list_head users;		/* who added a v2 key; under sem */
 	spinlock_t inodes_lock;
 	struct list_head inodes;
 };
@@ -136,14 +164,27 @@ void ext4_fskey_attach(struct ext4_fskey *key, struct ext4_crypt_info *ci,
 void ext4_fskey_link(struct ext4_crypt_info *ci);
 void ext4_fskey_detach(struct ext4_crypt_info *ci);
 int ext4_fskey_drop_inode(struct inode *inode);
+int ext4_fskey_user_added(struct super_block *sb, const u8 *identifier);
+int ext4_fskey_register(void);
+void ext4_fskey_unregister(void);
 void ext4_fskey_init_sb(struct ext4_sb_info *sbi);
 void ext4_fskey_destroy_sb(struct ext4_sb_info *sbi);
 int ext4_ioc_add_key(struct file *filp, void __user *arg);
 int ext4_ioc_remove_key(struct file *filp, void __user *arg, bool all_users);
 int ext4_ioc_get_key_status(struct file *filp, void __user *arg);
 
+/* crypto_hkdf.c */
+struct crypto_shash *ext4_hkdf_init(const u8 *master_key, unsigned int size);
+int ext4_hkdf_expand(struct crypto_shash *tfm, u8 context,
+		     const u8 *info, unsigned int infolen,
+		     u8 *okm, unsigned int okmlen);
+
 /* crypto_policy.c */
+int ext4_get_context(struct inode *inode, struct ext4_encryption_context *ctx,
+		     u8 identifier[16]);
 int ext4_ioc_set_policy(struct file *filp, const void __user *arg);
+int ext4_ioc_get_policy(struct file *filp, void __user *arg);
+int ext4_ioc_get_policy_ex(struct file *filp, void __user *arg);
 #endif
 
 #define EXT4_CTX_REQUIRES_FREE_ENCRYPT_FL             0x00000001

@@ -912,7 +912,9 @@ encryption_policy_out:
 		return 0;
 	}
 	case EXT4_IOC_GET_ENCRYPTION_POLICY: {
-#ifdef CONFIG_EXT4_FS_ENCRYPTION
+#if defined(CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING)
+		return ext4_ioc_get_policy(filp, (void __user *)arg);
+#elif defined(CONFIG_EXT4_FS_ENCRYPTION)
 		struct ext4_encryption_policy policy;
 		int err = 0;
 
@@ -929,6 +931,8 @@ encryption_policy_out:
 #endif
 	}
 #ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	case FS_IOC_GET_ENCRYPTION_POLICY_EX:
+		return ext4_ioc_get_policy_ex(filp, (void __user *)arg);
 	case FS_IOC_ADD_ENCRYPTION_KEY:
 		return ext4_ioc_add_key(filp, (void __user *)arg);
 	case FS_IOC_REMOVE_ENCRYPTION_KEY:
@@ -1006,6 +1010,7 @@ long ext4_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case EXT4_IOC_GET_ENCRYPTION_POLICY:
 #ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
 	/* same layout for 32-bit and 64-bit callers */
+	case FS_IOC_GET_ENCRYPTION_POLICY_EX:
 	case FS_IOC_ADD_ENCRYPTION_KEY:
 	case FS_IOC_REMOVE_ENCRYPTION_KEY:
 	case FS_IOC_REMOVE_ENCRYPTION_KEY_ALL_USERS:

@@ -88,16 +88,21 @@ config EXT4_FS_ENCRYPTION
 	depends on EXT4_ENCRYPTION
 
 config TALKMAN_EXT4_FSCRYPT_KEYRING
-	bool "ext4 encryption: filesystem keyring"
+	bool "ext4 encryption: filesystem keyring and v2 policies"
 	depends on EXT4_FS_ENCRYPTION
+	select CRYPTO_HMAC
+	select CRYPTO_SHA512
 	default n
 	help
 	  Adds the fscrypt ioctls of newer kernels to ext4: keys are added to
 	  and removed from the filesystem itself (FS_IOC_ADD_ENCRYPTION_KEY
 	  and friends) instead of only "logon" keys in process keyrings.
 	  Android 15 and later need this for file-based encryption.
+	  Also adds v2 encryption policies (HKDF-SHA512).
 
 	  Existing v1 encrypted directories and "logon" keys keep working.
+	  Directories with a v2 policy cannot be read by kernels without
+	  this option.
 
 	  If unsure, say N.
 

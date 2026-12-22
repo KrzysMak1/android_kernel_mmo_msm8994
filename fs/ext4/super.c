@@ -5648,11 +5648,24 @@ static int __init ext4_init_fs(void)
 		goto out1;
 	register_as_ext3();
 	register_as_ext2();
-	err = register_filesystem(&ext4_fs_type);
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	err = ext4_fskey_register();
 	if (err)
 		goto out;
+#endif
+	err = register_filesystem(&ext4_fs_type);
+	if (err)
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+		goto out_fskey;
+#else
+		goto out;
+#endif
 
 	return 0;
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+out_fskey:
+	ext4_fskey_unregister();
+#endif
 out:
 	unregister_as_ext2();
 	unregister_as_ext3();
@@ -5684,6 +5697,9 @@ static void __exit ext4_exit_fs(void)
 	unregister_as_ext2();
 	unregister_as_ext3();
 	unregister_filesystem(&ext4_fs_type);
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	ext4_fskey_unregister();
+#endif
 	destroy_inodecache();
 	ext4_exit_xattr();
 	ext4_exit_mballoc();
