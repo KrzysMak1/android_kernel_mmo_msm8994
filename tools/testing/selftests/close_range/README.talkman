@@ -6,10 +6,12 @@ including AArch32 compat. The default does not enable it. The exact
 other slots remain unchanged. Supported ordinary operations: close an
 inclusive range, set close-on-exec for that range, isolate a shared
 file table first, and isolate plus set close-on-exec. The new private
-table is installed only after the operation. The initial implementation
-uses the legacy kernel's full-table clone for UNSHARE. It does not claim
-the newer optimization of copying only retained prefix entries before a
-tail close: fd-table allocation and EMFILE under limits can differ.
+table is installed only after the operation. When an UNSHARE close
+covers the entire source-table tail, copy only the aligned retained
+prefix under the old table lock, and zero the unused allocation-summary
+bitmap bits. CLOEXEC, finite ranges that do not cover the tail, and the
+old dup_fd() callers retain full copying. Descriptor reuse is tested;
+specific resource-limit or allocation errors were not tested.
 
 Run the paired test only in a disposable ARM64 QEMU guest with AArch32
 compat and no network adapter. Compile for native ARM64 and ARMv7 EABI
@@ -21,7 +23,8 @@ runtime is part of this test. The programs drop privileges for the
 normal checks. They use only their own descriptors and processes.
 
 With the option enabled, observe CLOSE, CLOEXEC, UNSHARE AND COMBINED,
-and the pair GREEN PASS markers. A child models R2 Bionic's intended
+and the pair GREEN PASS markers. A dense set of ordinary owned fds also checks
+that the first available descriptor after a tail close can be reused. A child models R2 Bionic's intended
 close-on-exec pattern and explicitly keeps one owned descriptor; this
 is not a link or run of Bionic or real CLAT. Include an empty
 /expect-off file in the initramfs when checking the disabled kernel's
