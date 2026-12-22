@@ -204,6 +204,8 @@ const unsigned char MAX_SRCH_MODE = 0x01;
 #define GET_PROP_CMD_LEN 4
 #define GET_INT_STATUS_CMD_LEN 1
 #define POWER_UP_CMD_LEN 3
+#define GET_REV_CMD_LEN 1
+#define GET_REV_RESP_LEN 9
 #define POWER_DOWN_CMD_LEN 1
 #define TUNE_FREQ_CMD_LEN 5
 #define SEEK_CMD_LEN 2

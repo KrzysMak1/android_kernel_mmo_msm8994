@@ -139,6 +139,11 @@ struct silabs_fm_device {
 };
 
 static int silabs_fm_request_irq(struct silabs_fm_device *radio);
+
+/* The tuner is neither powered nor addressed until this is set. */
+static bool enable_radio;
+module_param_named(enable, enable_radio, bool, 0644);
+MODULE_PARM_DESC(enable, "Allow /dev/radio0 to power the tuner (default: 0)");
 static int tune(struct silabs_fm_device *radio, u32 freq);
 static int silabs_seek(struct silabs_fm_device *radio, int dir, int wrap);
 static int cancel_seek(struct silabs_fm_device *radio);
@@ -609,6 +614,13 @@ static int send_cmd(struct silabs_fm_device *radio, u8 total_len)
 	}
 
 	retval = read_cts_bit(radio);
+
+	/* A command the chip never acknowledged did not succeed. */
+	if (retval >= 0 && !(radio->read_buf[0] & CTS_INT_BIT_MASK)) {
+		FMDERR("%s: no CTS for cmd %x, status %x\n",
+				__func__, radio->cmd, radio->read_buf[0]);
+		retval = -ETIMEDOUT;
+	}
 
 	return retval;
 }
@@ -1944,6 +1956,23 @@ end:
 	mutex_unlock(&radio->lock);
 }
 
+/* Called with radio->lock held, after POWER_UP. */
+static void report_chip_id(struct silabs_fm_device *radio)
+{
+	memset(radio->write_buf, 0, WRITE_REG_NUM);
+	radio->cmd = GET_REV_CMD;
+	radio->write_buf[0] = GET_REV_CMD;
+
+	if (send_cmd(radio, GET_REV_CMD_LEN) < 0) {
+		FMDERR("%s: GET_REV failed\n", __func__);
+		return;
+	}
+
+	/* status, part, fw major/minor, patch id, component, chip rev */
+	pr_info("silabs_radio: Si47%02u, GET_REV %*ph\n",
+		radio->read_buf[1], GET_REV_RESP_LEN, radio->read_buf);
+}
+
 static int enable(struct silabs_fm_device *radio)
 {
 	int retval = 0;
@@ -1972,6 +2001,8 @@ static int enable(struct silabs_fm_device *radio)
 		goto send_cmd_fail;
 	}
 
+	report_chip_id(radio);
+
 	mutex_unlock(&radio->lock);
 
 	/* enable interrupts */
@@ -1983,7 +2014,8 @@ static int enable(struct silabs_fm_device *radio)
 	/* initialize with default configuration */
 	retval = initialize_recv(radio);
 	reset_rds(radio); /* Clear the existing RDS data */
-	init_ssr(radio);
+	if (radio->status_gpio > 0)
+		init_ssr(radio);
 	if (retval >= 0) {
 		if (radio->mode == FM_RECV_TURNING_ON) {
 			FMDBG("In %s, posting SILABS_EVT_RADIO_READY event\n",
@@ -2088,16 +2120,19 @@ static int tune(struct silabs_fm_device *radio, u32 freq_khz)
 			goto set_prop_fail;
 		}
 
-		/* 48khz sample rate */
+		/*
+		 * 48khz sample rate. The chip only accepts it while the host
+		 * drives DCLK/DFS; without them still tune (no audio yet) and
+		 * try again on the next tune.
+		 */
 		retval = set_property(radio,
 					DIGITAL_OUTPUT_SAMPLE_RATE_PROP,
 					SAMPLE_RATE_48_KHZ);
-		if (retval < 0)	{
+		if (retval < 0)
 			FMDERR("%s: set sample rate prop failed, error %d\n",
 					__func__, retval);
-			goto set_prop_fail;
-		}
-		radio->first_tune = false;
+		else
+			radio->first_tune = false;
 	}
 
 	mutex_lock(&radio->lock);
@@ -2339,9 +2374,11 @@ static void silabs_fm_disable_irq(struct silabs_fm_device *radio)
 	disable_irq_wake(irq);
 	free_irq(irq, radio);
 
-	irq = radio->status_irq;
-	disable_irq_wake(irq);
-	free_irq(irq, radio);
+	if (radio->status_gpio > 0) {
+		irq = radio->status_irq;
+		disable_irq_wake(irq);
+		free_irq(irq, radio);
+	}
 
 	cancel_work_sync(&radio->rds_worker);
 	flush_workqueue(radio->wqueue_rds);
@@ -2410,6 +2447,9 @@ static int silabs_fm_request_irq(struct silabs_fm_device *radio)
 		return retval;
 	}
 
+	if (radio->status_gpio <= 0)
+		return 0;
+
 	irq = radio->status_irq;
 
 	retval = request_any_context_irq(irq, silabs_fm_status_isr,
@@ -2442,6 +2482,9 @@ static int silabs_fm_fops_open(struct file *file)
 		FMDERR("%s:radio is null", __func__);
 		return -EINVAL;
 	}
+
+	if (!enable_radio)
+		return -ENODEV;
 
 	INIT_DELAYED_WORK(&radio->work, read_int_stat);
 	INIT_DELAYED_WORK(&radio->work_scan, silabs_scan);
@@ -3502,7 +3545,7 @@ static int silabs_parse_dt(struct device *dev,
 
 	radio->status_gpio = of_get_named_gpio(np, "silabs,status-gpio", 0);
 	if (radio->status_gpio < 0) {
-		FMDERR("silabs-status-gpio not provided in device tree");
+		FMDBG("silabs-status-gpio not provided in device tree");
 	} else {
 		rc = gpio_request(radio->status_gpio, "silabs_fm_stat_n");
 		if (rc) {
