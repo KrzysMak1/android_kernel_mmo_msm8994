@@ -1,0 +1,21 @@
+Talkman loop block-size ABI check
+================================
+
+Compile this C11 test against this kernel's exported UAPI headers
+using the appropriate ARM64 or AArch32 toolchain. It performs no
+device operation and confirms the canonical LOOP_SET_BLOCK_SIZE
+selector (0x4C09).
+
+The ordinary isolated generic-QEMU regression for this stage uses
+a disposable scratch file in guest-only tmpfs, no host devices,
+disks, passthrough or network. Prior native canonical selection
+worked and compat returned ENOTTY; both ran ordinary transfer.
+Corrected native/compat selection, BLKSSZGET readback and known
+scratch bytes passed. These checks do not represent a protected
+disk or stock Android boot-path test.
+
+The pre-existing native handler and all its checks remain unchanged;
+the canonical header agrees with it and AArch32 forwards the scalar
+using the upstream compat case. No 0x4C08 alias, direct-I/O or new
+ioctl is introduced. This is ABI maintenance, not a demonstrated
+requirement of the checked stock Android 17 ordinary Toybox path.
