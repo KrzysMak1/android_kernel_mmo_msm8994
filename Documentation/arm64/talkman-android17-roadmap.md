@@ -718,6 +718,56 @@ unverified. Do not renumber the manifest, substitute a service stub,
 or infer calls, data, SMS, or emergency-call behavior. A real supported
 provider and same-handset validation are required.
 
+### Graphics buffers, fences and USB data
+
+[Draft #37](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/37)
+is a test only. The unchanged R2 public
+[libsync](https://android.googlesource.com/platform/system/core/+/f27a8b52f9bf2b6c185c244ea0d7373df6ecfd8a/libsync/sync.c)
+used the legacy fence path on the exact #34 ARM64 QEMU kernel.
+Both ARM64 and AArch32, starting with merge and starting with info,
+observed two pending points, one pending point, then the merged fence
+becoming ready with both legacy timestamps reported. The appliance
+used temporary synthetic timelines only. The production config still
+disables `SW_SYNC_USER`. This is not a GPU, display, or HAL test.
+
+The ordinary stock R2 release selector
+[aosp_current → cp4a](https://android.googlesource.com/platform/build/release/+/refs/tags/android-17.0.0_r2/release_config_map.textproto#1)
+inherits cp3a and cp2a, whose
+[require_gralloc4_or_newer](https://android.googlesource.com/platform/build/release/+/refs/tags/android-17.0.0_r2/aconfig/cp2a/com.android.graphics.libui.flags/require_gralloc4_or_newer_flag_values.textproto)
+is enabled and is not overridden by those R2 layers. The current build
+SDK, not the board's old shipping API, activates the gate on stock R2.
+The public Talkman Mapper 2.0 cannot by itself satisfy this stock
+requirement. Adding a DMA-BUF ioctl is not a replacement for a real
+Mapper4/5 and its allocator. The current camera and MSM8992 graphics
+users share a Qualcomm two-FD buffer handle with metadata. Preserve
+its geometry, CPU cache ownership, fences and real semantics during
+any legitimate provider migration. No SDK, aconfig, or policy
+workaround is part of this project. The exact custom image was not built.
+
+R2's generic [libdmabufheap](https://android.googlesource.com/platform/system/memory/libdmabufheap/+/refs/tags/android-17.0.0_r2/BufferAllocator.cpp#80)
+no longer falls back to ION, but R2's
+[Codec2 selector](https://android.googlesource.com/platform/frameworks/av/+/refs/tags/android-17.0.0_r2/media/codec2/vndk/C2Store.cpp#116)
+normally selects the real separate ION backend when it exists. An
+optional MediaTek/minigbm caller is not evidence that the Talkman
+Qualcomm path universally needs DMA heaps. The old ION begin/end
+callbacks in this kernel do not establish the needed CPU cache
+coherency on their own; attaching a cosmetic sync ioctl would be a
+false result. Production DMA-BUF/mapper changes remain held.
+
+R2 [USB device management](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-17.0.0_r2/services/usb/java/com/android/server/usb/UsbDeviceManager.java#550)
+still has a legacy gadget branch when neither Gadget HAL is declared.
+A port IUsb service is not the Gadget HAL. R2's normal
+[USB adbd transport](https://android.googlesource.com/platform/packages/modules/adb/+/refs/tags/android-17.0.0_r2/daemon/usb.cpp)
+submits endpoint AIO, but the vendor `f_fs.c` included by G_ANDROID
+offers only synchronous read/write endpoints. A generic CONFIG_AIO
+enable therefore does not fill the gap. The historical Talkman
+blocking adbd patch is not a compatible R2 drop-in: current
+transport typing, lifecycle/control events and actual cancellation
+need proof. Preserve normal packet auth, pairing and ownership; do
+not disable gates, change charging behavior, or infer actual USB
+data from charging or a manifest. No live ADB or hardware test is
+documented here.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
