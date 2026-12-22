@@ -820,6 +820,14 @@ __SYSCALL(__NR_pidfd_open, sys_pidfd_open)
 #endif
 __SYSCALL(__NR_close_range, sys_close_range)
 
+#define __NR_process_madvise 440
+#ifdef __ASSEMBLY__
+	.rept __NR_process_madvise - ((. - compat_sys_call_table) / 8)
+	.quad sys_ni_syscall
+	.endr
+#endif
+__SYSCALL(__NR_process_madvise, compat_sys_process_madvise)
+
 #define __NR_epoll_pwait2 441
 #ifdef __ASSEMBLY__
 	/* Preserve absent entries: compat_sys_call_table is emitted in order. */
