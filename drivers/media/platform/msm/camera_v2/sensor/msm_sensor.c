@@ -104,6 +104,88 @@ static int talkman_sensor_temperature = -128;
 static unsigned long talkman_sensor_temp_next;
 static bool talkman_sensor_temp_active;
 
+/* N6/N6b optional kernel-side CCI group-hold release stamp (default off).
+ * Records exact kernel ktime_get_ns() at SMIA++ 0x0104=0 completion to
+ * eliminate userspace scheduling jitter around the N+2 SOF latch edge, and
+ * exports both cameras' latest record read-only via module parameter
+ * /sys/module/msm_sensor/parameters/talkman_cci_ack_last. */
+static bool talkman_cci_ack_stamp;
+module_param_named(talkman_cci_ack_stamp, talkman_cci_ack_stamp, bool, 0644);
+struct talkman_cci_ack_rec {
+	u64 mono_ns;
+	u32 seq;
+	u16 ag;
+	u16 dg;
+	u16 lines;
+	u8 shift;
+	u8 valid;
+};
+static DEFINE_SPINLOCK(talkman_cci_ack_lock);
+static struct talkman_cci_ack_rec talkman_cci_ack_last[2];
+
+static void talkman_cci_ack_after_write(struct msm_sensor_ctrl_t *s_ctrl,
+	const struct msm_camera_i2c_reg_array *regs, uint16_t size, int rc)
+{
+	u16 i, ag = 0, dg = 0, lines = 0;
+	u8 shift = 0, hold_rel = 0;
+	unsigned long flags;
+	u64 now_ns;
+	int cam;
+
+	if (rc < 0 || !READ_ONCE(talkman_cci_ack_stamp) || !regs || size < 6)
+		return;
+	cam = (s_ctrl && s_ctrl->sensordata && s_ctrl->sensordata->sensor_info &&
+	       s_ctrl->sensordata->sensor_info->position == FRONT_CAMERA_B) ? 1 : 0;
+	for (i = 0; i < size; i++) {
+		switch (regs[i].reg_addr) {
+		case 0x0104: if (regs[i].reg_data == 0) hold_rel = 1; break;
+		case 0x0202: lines = (lines & 0x00ff) | ((regs[i].reg_data & 0xff) << 8); break;
+		case 0x0203: lines = (lines & 0xff00) | (regs[i].reg_data & 0xff); break;
+		case 0x0204: ag = (ag & 0x00ff) | ((regs[i].reg_data & 0xff) << 8); break;
+		case 0x0205: ag = (ag & 0xff00) | (regs[i].reg_data & 0xff); break;
+		case 0x020e: dg = (dg & 0x00ff) | ((regs[i].reg_data & 0xff) << 8); break;
+		case 0x020f: dg = (dg & 0xff00) | (regs[i].reg_data & 0xff); break;
+		case 0x3028: if (!cam) shift = regs[i].reg_data & 0x07; break;
+		}
+	}
+	if (!hold_rel || !lines)
+		return;
+	now_ns = (u64)ktime_to_ns(ktime_get());
+	spin_lock_irqsave(&talkman_cci_ack_lock, flags);
+	talkman_cci_ack_last[cam].mono_ns = now_ns;
+	talkman_cci_ack_last[cam].ag = ag;
+	talkman_cci_ack_last[cam].dg = dg;
+	talkman_cci_ack_last[cam].lines = lines;
+	talkman_cci_ack_last[cam].shift = shift;
+	talkman_cci_ack_last[cam].seq++;
+	talkman_cci_ack_last[cam].valid = 1;
+	spin_unlock_irqrestore(&talkman_cci_ack_lock, flags);
+}
+
+static int talkman_cci_ack_last_get(char *buf, const struct kernel_param *kp)
+{
+	struct talkman_cci_ack_rec snap[2];
+	unsigned long flags;
+
+	if (!READ_ONCE(talkman_cci_ack_stamp))
+		return scnprintf(buf, PAGE_SIZE, "disabled\n");
+	spin_lock_irqsave(&talkman_cci_ack_lock, flags);
+	snap[0] = talkman_cci_ack_last[0];
+	snap[1] = talkman_cci_ack_last[1];
+	spin_unlock_irqrestore(&talkman_cci_ack_lock, flags);
+	return scnprintf(buf, PAGE_SIZE,
+		"0 %u %u %llu %u %u %u %u\n1 %u %u %llu %u %u %u %u\n",
+		snap[0].valid, snap[0].seq, (unsigned long long)snap[0].mono_ns,
+		snap[0].ag, snap[0].dg, snap[0].lines, snap[0].shift,
+		snap[1].valid, snap[1].seq, (unsigned long long)snap[1].mono_ns,
+		snap[1].ag, snap[1].dg, snap[1].lines, snap[1].shift);
+}
+
+static const struct kernel_param_ops talkman_cci_ack_last_ops = {
+	.get = talkman_cci_ack_last_get,
+};
+module_param_cb(talkman_cci_ack_last, &talkman_cci_ack_last_ops, NULL, 0444);
+
 static int talkman_sensor_temp_get(char *buf, const struct kernel_param *kp)
 {
 	int value = -128;
@@ -1184,6 +1266,8 @@ static int msm_sensor_config32(struct msm_sensor_ctrl_t *s_ctrl,
 		msm_sensor_stream_on_probe(s_ctrl, reg_setting,
 			conf_array.size, rc);
 		talkman_sensor_temp_after_write(s_ctrl, reg_setting,
+			conf_array.size, rc);
+		talkman_cci_ack_after_write(s_ctrl, reg_setting,
 			conf_array.size, rc);
 		kfree(reg_setting);
 		break;

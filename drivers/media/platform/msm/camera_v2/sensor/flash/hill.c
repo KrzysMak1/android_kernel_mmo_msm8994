@@ -62,8 +62,9 @@
  *   0x00  chip id, 0x16
  *   0x01  revision, 0x02 here
  *   0x02  LED1 current      \
- *   0x03  LED2 current       > bits [7:5] are the level, 0..7; the low five
- *   0x04  LED3 current      /  bits read back but do nothing
+ *   0x03  LED2 current       > torch (08=06): [7:5] = level, 0..7; low five
+ *   0x04  LED3 current      /  bits do not set torch brightness. In the Windows
+ *         flash profile (05=d9,08=e7) the driver sends mA/50 in [4:0].
  *   0x05  mode.  Powers up 0xcc; WP writes 0 to power the part on, 4 to power
  *         it off, and 0x19 / 0xd9 / 0x99 for its three flash modes (bits
  *         [7:6] select, the rest is constant).  0x19 is the one used here.
@@ -88,7 +89,7 @@
  *   level    0    1    2    4    5    6    7
  *   lines  3292  197  127   77   54   34   20
  *
- * Nothing below level 1 (raw 0x20) emits at all.
+ * In torch mode nothing below level 1 (raw 0x20) emits.
  *
  * Enable 7 (flash) reverts itself to 3 after a couple of seconds, which is the
  * safety timer expiring against register 0x07 -- so the high setting carries a

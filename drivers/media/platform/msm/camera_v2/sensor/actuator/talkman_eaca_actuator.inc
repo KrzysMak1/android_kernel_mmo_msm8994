@@ -57,6 +57,14 @@ static unsigned int talkman_eaca_ois_mode;
 module_param_named(talkman_eaca_ois_mode, talkman_eaca_ois_mode, uint, 0644);
 MODULE_PARM_DESC(talkman_eaca_ois_mode, "EACA OIS: 0 standby, 1 still, 2 video; applied at next camera open");
 
+/* F9 (H2): opt-in standby (0x0520=1 + poll 0x0524) before VAF L23 rail cut,
+ * matching Windows cam_drv_SMIApp_off (qccamrearsensor 0x40C378..0x40C39a)
+ * without the unverified 0x0550=1 shutdown block 0x0019. Off by default (0). */
+static bool talkman_eaca_ois_powerdown_standby;
+module_param(talkman_eaca_ois_powerdown_standby, bool, 0644);
+MODULE_PARM_DESC(talkman_eaca_ois_powerdown_standby,
+	"EACA OIS: 1 = write 0x0520=1 standby + poll 0x0524 before power_down (0 = off)");
+
 /* Windows switches the OIS between the viewfinder/still block (0x0521=2) and
  * the video block (0x0521=6) while the camera runs. The camera daemon's AF
  * bridge writes the current run mode here (0 follow talkman_eaca_ois_mode,
@@ -462,7 +470,16 @@ static int32_t talkman_eaca_set_position(struct msm_actuator_ctrl_t *a,
 
 static int32_t talkman_eaca_power_down(struct msm_actuator_ctrl_t *a)
 {
-	/* No unverified park command or mixed Windows deinit register block. */
+	if (READ_ONCE(talkman_eaca_ois_powerdown_standby) &&
+	    a->talkman_eaca_verified && talkman_eaca_effective_ois_mode()) {
+		struct msm_camera_i2c_client *c = &a->i2c_client;
+		int rc = c->i2c_func_tbl->i2c_write(c, 0x0520, 1,
+			MSM_CAMERA_I2C_BYTE_DATA);
+		if (rc >= 0)
+			rc = talkman_eaca_poll(c, 0x0524, 0xff, true, 100, 1000);
+		pr_info("Talkman EACA OIS power_down standby rc=%d\n", rc);
+	}
+	/* No unverified park command or mixed Windows deinit register block (0x0550=1). */
 	a->talkman_eaca_verified = false;
 	if (talkman_eaca_active == a)
 		talkman_eaca_active = NULL;

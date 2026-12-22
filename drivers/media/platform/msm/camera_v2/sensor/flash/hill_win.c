@@ -93,6 +93,9 @@ static u32 hw_nvm_crc;
 static int hw_last_row = -1, hw_last_code, hw_last_total_ma, hw_last_rg, hw_last_bg;
 static u8 hw_last_c[3];
 static int hw_fired, hw_denied;
+/* Protected by flash_mutex. Do not retry the normal profile after a Hill
+ * fault even if reading 09 cleared the indication on the device. */
+static bool hw_flash_fault;
 
 static struct msm_flash_ctrl_t *hw_pre_ctrl;
 static bool hw_pre_active;
@@ -137,7 +140,7 @@ static int hw_off(struct msm_flash_ctrl_t *f)
 	int rc = hw_wr(f, 0x08, 0x03);
 
 	if (rc)
-		pr_err("TALKMAN_HILL_OFF_FAULT win pulse end rc %d (watchdog will retry)\n", rc);
+		pr_err("TALKMAN_HILL_OFF_FAULT win pulse end rc %d\n", rc);
 	return rc;
 }
 
@@ -177,13 +180,15 @@ static const char *hw_check_table(void)
  * Returns 0 when it fired, or a negative errno; a denial (policy) is rc 0, fired=false.
  */
 static int hw_flash_pulse(struct msm_flash_ctrl_t *f, bool pre, bool charge_therm,
-	bool first)
+	bool first, bool *off_failed)
 {
 	struct hw_reg r[16];
 	const char *why;
 	u8 c[3];
 	int row, n, rc, code = 0, ma, cap, ms, trg_rg, trg_bg, total, ack;
-	bool pulse;
+	uint16_t status = 0;
+	int off_rc;
+	bool prime;
 
 	mutex_lock(&hw_lock);
 	why = hw_check_table();
@@ -250,10 +255,25 @@ static int hw_flash_pulse(struct msm_flash_ctrl_t *f, bool pre, bool charge_ther
 	if (ms > 80)
 		ms = 80;
 
-	/* 1. prime (not Windows), 2. the Windows write 02..08 ending with 08=E7 */
+	/* qccamflash 40924c (called at 409bae) reads 09 before programming.
+	 * Bit 1 selects an alternate current path and 08=07 in Windows.
+	 * We have no validated cap for that path. Do not arm it. */
+	if (hw_flash_fault) {
+		why = "hill-fault-latched";
+		goto fault;
+	}
+	rc = f->flash_i2c_client.i2c_func_tbl->i2c_read(
+		&f->flash_i2c_client, 0x09, &status, MSM_CAMERA_I2C_BYTE_DATA);
+	if (rc < 0 || (status & 2)) {
+		pr_err("TALKMAN_HILL_WIN status09=%02x rc=%d\n", status, rc);
+		hw_flash_fault = rc >= 0;
+		why = rc < 0 ? "status-read" : "hill-fault";
+		goto fault;
+	}
+
+	prime = READ_ONCE(hill_win_prime);
 	rc = 0;
-	pulse = true;		/* from the first write on the part may be armed: always end in standby */
-	if (READ_ONCE(hill_win_prime)) {
+	if (prime) {
 		n = hw_build_prime(r);
 		rc = hw_seq(f, r, n);
 	}
@@ -261,17 +281,33 @@ static int hw_flash_pulse(struct msm_flash_ctrl_t *f, bool pre, bool charge_ther
 		n = hw_build_flash(r, c, ms, 0, pre && first);
 		rc = hw_seq(f, r, n);
 	}
-	if (pulse) {
-		if (!rc)
-			msleep(ms + 2);
-		hw_off(f);
+	if (!rc)
+		msleep(ms + 2);
+	/* Even a partially completed sequence may have armed the chip. */
+	off_rc = hw_off(f);
+	if (off_rc) {
+		/* The bench trigger has no CFG_FLASH_HIGH watchdog. */
+		usleep_range(1000, 1500);
+		if (hw_off(f)) {
+			hw_flash_fault = true;
+			if (off_failed)
+				*off_failed = true;
+		}
+		rc = off_rc;
 	}
-	pr_info("TALKMAN_HILL_WIN %s c02=%d c03=%d c04=%d total=%dmA cap=%dmA ms=%d row=%d target=%d,%d batt_code=%d rc=%d\n",
+	pr_info("TALKMAN_HILL_WIN %s c02=%d c03=%d c04=%d total=%dmA cap=%dmA ms=%d row=%d target=%d,%d batt_code=%d rc=%d status09=%02x prime=%d\n",
 		pre ? "preflash" : "flash", c[0], c[1], c[2], total, cap, ms,
-		row, trg_rg, trg_bg, code, rc);
+		row, trg_rg, trg_bg, code, rc, status, prime);
 	if (!rc)
 		hw_fired++;
 	return rc;
+
+fault:
+	mutex_lock(&hw_lock);
+	hw_denied++;
+	mutex_unlock(&hw_lock);
+	pr_err("TALKMAN_HILL_WIN_DENY reason=%s\n", why);
+	return -EIO;
 
 deny:
 	hw_denied++;
@@ -293,8 +329,11 @@ static void hw_pre_tick(struct work_struct *w)
 			pr_info("TALKMAN_HILL_WIN preflash timeout after %d ticks (Windows 1.5*fps+3 frames)\n",
 				hw_pre_ticks);
 		} else {
+			int before = hw_fired;
+
 			hw_pre_ticks++;
-			if (hw_flash_pulse(f, true, false, false) < 0)
+			if (hw_flash_pulse(f, true, false, false, NULL) < 0 ||
+			    hw_fired == before)
 				hw_pre_active = false;
 			else
 				mod_delayed_work(system_wq, &hw_pre_work,
@@ -317,15 +356,17 @@ int hill_win_cfg(struct msm_flash_ctrl_t *f, uint32_t cfg_type, int *rc)
 
 	if (cfg_type == CFG_FLASH_HIGH && (mode & 2)) {
 		hill_win_cancel();
-		*rc = hw_flash_pulse(f, false, true, true);
+		*rc = hw_flash_pulse(f, false, true, true, NULL);
 		return 1;
 	}
 	if (cfg_type == CFG_FLASH_LOW && (mode & 4)) {
+		int before = hw_fired;
+
 		hill_win_cancel();
 		hw_pre_ctrl = f;
 		hw_pre_ticks = 1;
-		*rc = hw_flash_pulse(f, true, true, true);
-		if (*rc >= 0) {
+		*rc = hw_flash_pulse(f, true, true, true, NULL);
+		if (*rc >= 0 && hw_fired != before) {
 			hw_pre_active = true;
 			mod_delayed_work(system_wq, &hw_pre_work,
 				msecs_to_jiffies(clamp(READ_ONCE(hill_pre_period_ms), 20, 500)));
@@ -478,6 +519,7 @@ static int hw_fire_set(const char *val, const struct kernel_param *kp)
 {
 	struct msm_flash_ctrl_t *f = talkman_hill_ctrl;
 	int v, rc, held;
+	bool off_failed = false;
 
 	if (kstrtoint(val, 0, &v) || v != 1)
 		return -EINVAL;
@@ -492,9 +534,9 @@ static int hw_fire_set(const char *val, const struct kernel_param *kp)
 	rc = hw_bench_up(f, &held);
 	if (!rc) {
 		hill_win_cancel();
-		rc = hw_flash_pulse(f, false, true, true);
-		/* never drop CCI after a failed pulse: the standby write may still be needed */
-		if (held && rc >= 0)
+		rc = hw_flash_pulse(f, false, true, true, &off_failed);
+		/* Retain CCI only if standby could not be restored. */
+		if (held && !off_failed)
 			f->flash_i2c_client.i2c_func_tbl->i2c_util(&f->flash_i2c_client, MSM_CCI_RELEASE);
 	}
 	mutex_unlock(f->flash_mutex);
