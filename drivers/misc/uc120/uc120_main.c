@@ -1,0 +1,626 @@
+/*
+ * UC120 Type-C PHY (Lattice iCE5LP2K on SPI), Lumia 950 / 950 XL: kernel
+ * side of the state machine in uc120_core.c.
+ *
+ * Everything is off until the module parameter "mode" is raised:
+ *   0  nothing: no SPI traffic, no clock, no interrupt
+ *   1  read the PHY and log the CC state (no register writes; with
+ *      monitor_init=1 the PHY is initialised so that it reports events)
+ *   2  input current limit from the partner's Rp
+ *   3  VBUS and USB host for a sink
+ *   4  USB Power Delivery (role swaps)
+ * The multiplexer (HD3SS460) only carries SuperSpeed and DisplayPort and is
+ * never touched: USB 2.0 does not go through it.
+ *
+ * DT: "microsoft,uc120" on SPI, see
+ * Documentation/devicetree/bindings/misc/microsoft-uc120.txt
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2.
+ */
+
+#include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/device.h>
+#include <linux/freezer.h>
+#include <linux/gpio.h>
+#include <linux/interrupt.h>
+#include <linux/jiffies.h>
+#include <linux/kthread.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/of_gpio.h>
+#include <linux/pm.h>
+#include <linux/power_supply.h>
+#include <linux/qpnp/qpnp-adc.h>
+#include <linux/regulator/consumer.h>
+#include <linux/slab.h>
+#include <linux/spi/spi.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
+
+#include "uc120_core.h"
+
+/* VBUS goes off by itself if the state machine stops looking for this long */
+#define UC120_WATCHDOG_MS	3000
+
+static struct uc120_params params = {
+	.max_input_ma = UC120_INPUT_MA_MAX,
+	.present_fault = true,
+};
+
+struct uc120 {
+	struct spi_device *spi;
+	struct uc120_core core;
+	struct mutex lock;		/* the core */
+	struct mutex vbus_lock;		/* the OTG boost, watchdog too */
+	struct task_struct *thread;
+	wait_queue_head_t wq;
+	bool kick;
+
+	struct clk *xtal;
+	bool xtal_on;
+	int irq_gpio, irq;
+	bool irq_on;
+
+	struct power_supply *usb_psy;
+	struct qpnp_vadc_chip *vadc;
+	struct regulator *vbus, *vconn;
+	bool vbus_enabled, vconn_enabled;
+	int switch_gpio;		/* -1: not requested yet */
+	struct delayed_work watchdog;
+
+	u8 *tx, *rx;			/* DMA safe */
+};
+
+static struct uc120 *uc120_dev;
+
+static void uc120_wake(void)
+{
+	struct uc120 *uc = ACCESS_ONCE(uc120_dev);
+
+	if (uc) {
+		uc->kick = true;
+		wake_up(&uc->wq);
+	}
+}
+
+static int uc120_set_mode_param(const char *val, const struct kernel_param *kp)
+{
+	int rc = param_set_uint(val, kp);
+
+	if (!rc)
+		uc120_wake();
+	return rc;
+}
+
+static struct kernel_param_ops uc120_mode_ops = {
+	.set = uc120_set_mode_param,
+	.get = param_get_uint,
+};
+
+module_param_cb(mode, &uc120_mode_ops, &params.mode, S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(mode, "0 off, 1 read CC, 2 input current limit, 3 USB host, 4 USB PD");
+module_param_named(monitor_init, params.monitor_init, bool, S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(monitor_init, "mode 1 also initialises the PHY (volatile registers)");
+module_param_named(max_input_ma, params.max_input_ma, uint, S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(max_input_ma, "ceiling of the input current limit, at most 1500");
+module_param_named(vconn, params.vconn, bool, S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(vconn, "supply VCONN to e-marked cables and adapters (unconfirmed path)");
+module_param_named(vbus_switch, params.vbus_switch, bool, S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(vbus_switch, "drive PMI8994 GPIO 5 high while source, as Windows (unconfirmed)");
+module_param_named(present_fault, params.present_fault, bool, S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(present_fault, "VBUS off when the charger reports external power while source");
+module_param_named(pr_swap, params.pr_swap, bool, S_IRUGO | S_IWUSR);
+module_param_named(ask_pr_swap, params.ask_pr_swap, bool, S_IRUGO | S_IWUSR);
+module_param_named(dr_swap, params.dr_swap, bool, S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(pr_swap, "mode 4: accept a swap to power sink");
+MODULE_PARM_DESC(ask_pr_swap, "mode 4: ask a powered partner to supply us");
+MODULE_PARM_DESC(dr_swap, "mode 4, as power sink: ask for the host role");
+
+/* ---- the ops of the core ---- */
+
+static int uc120_op_xfer(void *ctx, const u8 *tx, u8 *rx, int len)
+{
+	struct uc120 *uc = ctx;
+	struct spi_transfer t = {
+		.tx_buf = uc->tx,
+		.rx_buf = uc->rx,
+		.len = len,
+	};
+	struct spi_message m;
+	int rc;
+
+	if (len > UC120_FRAME)
+		return -EINVAL;
+	memcpy(uc->tx, tx, len);
+	memset(uc->rx, 0, len);
+	spi_message_init(&m);
+	spi_message_add_tail(&t, &m);
+	rc = spi_sync(uc->spi, &m);
+	memcpy(rx, uc->rx, len);
+	return rc;
+}
+
+static irqreturn_t uc120_irq(int irq, void *data)
+{
+	struct uc120 *uc = data;
+
+	uc->kick = true;
+	wake_up(&uc->wq);
+	return IRQ_HANDLED;
+}
+
+static int uc120_op_power(void *ctx, bool on)
+{
+	struct uc120 *uc = ctx;
+	int rc;
+
+	if (on) {
+		if (uc->xtal && !uc->xtal_on) {
+			rc = clk_prepare_enable(uc->xtal);
+			if (rc)
+				return rc;
+			uc->xtal_on = true;
+			msleep(10);
+		}
+		if (uc->irq && !uc->irq_on) {
+			rc = request_irq(uc->irq, uc120_irq,
+					 IRQF_TRIGGER_FALLING, "uc120", uc);
+			if (rc)
+				dev_warn(&uc->spi->dev, "no IRQ (%d), polling\n",
+					 rc);
+			else
+				uc->irq_on = true;
+		}
+		return 0;
+	}
+	if (uc->irq_on) {
+		free_irq(uc->irq, uc);
+		uc->irq_on = false;
+	}
+	if (uc->xtal_on) {
+		clk_disable_unprepare(uc->xtal);
+		uc->xtal_on = false;
+	}
+	return 0;
+}
+
+static struct power_supply *uc120_usb_psy(struct uc120 *uc)
+{
+	if (!uc->usb_psy)
+		uc->usb_psy = power_supply_get_by_name("usb");
+	return uc->usb_psy;
+}
+
+static int uc120_usb_get(struct uc120 *uc, enum power_supply_property psp)
+{
+	struct power_supply *psy = uc120_usb_psy(uc);
+	union power_supply_propval v = { .intval = 0 };
+	int rc;
+
+	if (!psy || !psy->get_property)
+		return -ENODEV;
+	rc = psy->get_property(psy, psp, &v);
+	if (rc)
+		return rc;
+	return v.intval < 0 ? -EIO : v.intval;
+}
+
+static int uc120_usb_set(struct uc120 *uc, enum power_supply_property psp,
+			 int val)
+{
+	struct power_supply *psy = uc120_usb_psy(uc);
+	union power_supply_propval v = { .intval = val };
+
+	if (!psy || !psy->set_property)
+		return -ENODEV;
+	return psy->set_property(psy, psp, &v);
+}
+
+static int uc120_op_usb_present(void *ctx)
+{
+	int v = uc120_usb_get(ctx, POWER_SUPPLY_PROP_PRESENT);
+
+	return v < 0 ? v : !!v;
+}
+
+static int uc120_op_vbus_uv(void *ctx)
+{
+	struct uc120 *uc = ctx;
+	struct qpnp_vadc_result res;
+	int rc;
+
+	/* not the VOLTAGE_NOW property: that one reads 0 on error */
+	if (!uc->vadc) {
+		struct qpnp_vadc_chip *vadc = qpnp_get_vadc(&uc->spi->dev,
+							    "usbin");
+
+		if (IS_ERR(vadc))
+			return PTR_ERR(vadc);
+		uc->vadc = vadc;
+	}
+	rc = qpnp_vadc_read(uc->vadc, USBIN, &res);
+	if (rc)
+		return rc < 0 ? rc : -EIO;
+	if (res.physical > INT_MAX)
+		return INT_MAX;
+	return res.physical < 0 ? 0 : (int)res.physical;
+}
+
+static int uc120_op_get_cc_limit(void *ctx)
+{
+	return uc120_usb_get(ctx, POWER_SUPPLY_PROP_INPUT_CURRENT_MAX);
+}
+
+static int uc120_op_set_cc_limit(void *ctx, int ma)
+{
+	return uc120_usb_set(ctx, POWER_SUPPLY_PROP_INPUT_CURRENT_MAX, ma);
+}
+
+/* vbus_lock held */
+static int __uc120_vbus_off(struct uc120 *uc)
+{
+	int rc;
+
+	if (!uc->vbus_enabled)
+		return 0;
+	rc = regulator_disable(uc->vbus);
+	if (rc) {
+		dev_err(&uc->spi->dev, "VBUS OFF FAILED: %d\n", rc);
+		return rc;
+	}
+	uc->vbus_enabled = false;
+	dev_info(&uc->spi->dev, "VBUS off\n");
+	return 0;
+}
+
+static int uc120_op_vbus_set(void *ctx, bool on)
+{
+	struct uc120 *uc = ctx;
+	int rc = 0;
+
+	mutex_lock(&uc->vbus_lock);
+	if (!on) {
+		rc = __uc120_vbus_off(uc);
+	} else if (!uc->vbus) {
+		rc = -ENODEV;
+	} else if (!uc->vbus_enabled) {
+		if (regulator_is_enabled(uc->vbus) != 0) {
+			/* somebody else drives it, or its state is unknown */
+			rc = -EBUSY;
+		} else {
+			rc = regulator_enable(uc->vbus);
+			if (!rc) {
+				uc->vbus_enabled = true;
+				dev_info(&uc->spi->dev, "VBUS on\n");
+			}
+		}
+	}
+	mutex_unlock(&uc->vbus_lock);
+	return rc;
+}
+
+static void uc120_watchdog_work(struct work_struct *work)
+{
+	struct uc120 *uc = container_of(work, struct uc120, watchdog.work);
+
+	mutex_lock(&uc->vbus_lock);
+	if (uc->vbus_enabled) {
+		dev_err(&uc->spi->dev, "watchdog: state machine stuck\n");
+		__uc120_vbus_off(uc);
+	}
+	mutex_unlock(&uc->vbus_lock);
+}
+
+static void uc120_op_watchdog(void *ctx, bool on)
+{
+	struct uc120 *uc = ctx;
+
+	if (on)
+		mod_delayed_work(system_nrt_wq, &uc->watchdog,
+				 msecs_to_jiffies(UC120_WATCHDOG_MS));
+	else
+		cancel_delayed_work(&uc->watchdog);
+}
+
+/* requested on first use only, so that mode 0 leaves the pin alone */
+static int uc120_op_vbus_switch(void *ctx, bool on)
+{
+	struct uc120 *uc = ctx;
+	int gpio, rc;
+
+	if (uc->switch_gpio < 0) {
+		if (!on)
+			return 0;
+		gpio = of_get_named_gpio(uc->spi->dev.of_node,
+					 "microsoft,vbus-switch-gpio", 0);
+		if (!gpio_is_valid(gpio))
+			return -ENODEV;
+		rc = gpio_request_one(gpio, GPIOF_OUT_INIT_LOW,
+				      "uc120-vbus-switch");
+		if (rc)
+			return rc;
+		uc->switch_gpio = gpio;
+	}
+	gpio_set_value_cansleep(uc->switch_gpio, on);
+	return 0;
+}
+
+static int uc120_op_vconn_supply(void *ctx, bool on)
+{
+	struct uc120 *uc = ctx;
+	int rc;
+
+	if (uc->vconn_enabled == on)
+		return 0;
+	if (!uc->vconn)
+		return -ENODEV;
+	rc = on ? regulator_enable(uc->vconn) : regulator_disable(uc->vconn);
+	if (rc)
+		dev_err(&uc->spi->dev, "VCONN supply %s failed: %d\n",
+			on ? "on" : "off", rc);
+	else
+		uc->vconn_enabled = on;
+	return rc;
+}
+
+static int uc120_op_set_host(void *ctx, bool on)
+{
+	/*
+	 * 2 = host without the boost (dwc3): VBUS is ours to switch, after
+	 * the checks in uc120_source.c
+	 */
+	return uc120_usb_set(ctx, POWER_SUPPLY_PROP_USB_OTG, on ? 2 : 0);
+}
+
+static int uc120_op_host_charge(void *ctx, int ma)
+{
+	return uc120_usb_set(ctx, POWER_SUPPLY_PROP_CURRENT_MAX, ma * 1000);
+}
+
+static void uc120_op_sleep_ms(void *ctx, int ms)
+{
+	msleep(ms);
+}
+
+static void uc120_op_delay_us(void *ctx, int us)
+{
+	usleep_range(us, us + us / 4 + 10);
+}
+
+static unsigned long uc120_op_now_ms(void *ctx)
+{
+	return jiffies_to_msecs(jiffies);
+}
+
+static void uc120_op_log(void *ctx, const char *fmt, ...)
+{
+	struct uc120 *uc = ctx;
+	struct va_format vaf;
+	va_list args;
+
+	va_start(args, fmt);
+	vaf.fmt = fmt;
+	vaf.va = &args;
+	dev_info(&uc->spi->dev, "%pV", &vaf);
+	va_end(args);
+}
+
+static const struct uc120_ops uc120_ops = {
+	.xfer		= uc120_op_xfer,
+	.power		= uc120_op_power,
+	.usb_present	= uc120_op_usb_present,
+	.vbus_uv	= uc120_op_vbus_uv,
+	.get_cc_limit	= uc120_op_get_cc_limit,
+	.set_cc_limit	= uc120_op_set_cc_limit,
+	.vbus_set	= uc120_op_vbus_set,
+	.vbus_switch	= uc120_op_vbus_switch,
+	.vconn_supply	= uc120_op_vconn_supply,
+	.set_host	= uc120_op_set_host,
+	.host_charge	= uc120_op_host_charge,
+	.watchdog	= uc120_op_watchdog,
+	.sleep_ms	= uc120_op_sleep_ms,
+	.delay_us	= uc120_op_delay_us,
+	.now_ms		= uc120_op_now_ms,
+	.log		= uc120_op_log,
+};
+
+/* ---- thread, sysfs, probe ---- */
+
+static int uc120_thread(void *data)
+{
+	struct uc120 *uc = data;
+	int ms = 0;
+
+	set_freezable();
+	while (!kthread_should_stop()) {
+		wait_event_freezable_timeout(uc->wq,
+			uc->kick || kthread_should_stop(),
+			ms ? msecs_to_jiffies(ms) : MAX_SCHEDULE_TIMEOUT);
+		uc->kick = false;
+		if (kthread_should_stop())
+			break;
+		mutex_lock(&uc->lock);
+		ms = uc120_core_step(&uc->core);
+		mutex_unlock(&uc->lock);
+	}
+	return 0;
+}
+
+static ssize_t uc120_status_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct uc120 *uc = dev_get_drvdata(dev);
+	ssize_t n;
+
+	mutex_lock(&uc->lock);
+	n = uc120_core_status(&uc->core, buf, PAGE_SIZE);
+	mutex_unlock(&uc->lock);
+	return n;
+}
+static DEVICE_ATTR(status, S_IRUGO, uc120_status_show, NULL);
+
+static int uc120_probe(struct spi_device *spi)
+{
+	static const u8 nominal[10] = { 0x0d, 0x7d, 0x32, 0x5f, 0x9e,
+					0x0d, 0x7d, 0x32, 0x5f, 0x9e };
+	struct device_node *np = spi->dev.of_node;
+	struct uc120 *uc;
+	int rc, gpio;
+
+	if (!np)
+		return -ENODEV;
+	uc = devm_kzalloc(&spi->dev, sizeof(*uc), GFP_KERNEL);
+	if (!uc)
+		return -ENOMEM;
+	uc->tx = devm_kzalloc(&spi->dev, UC120_FRAME, GFP_KERNEL | GFP_DMA);
+	uc->rx = devm_kzalloc(&spi->dev, UC120_FRAME, GFP_KERNEL | GFP_DMA);
+	if (!uc->tx || !uc->rx)
+		return -ENOMEM;
+	uc->spi = spi;
+	uc->switch_gpio = -1;
+	mutex_init(&uc->lock);
+	mutex_init(&uc->vbus_lock);
+	init_waitqueue_head(&uc->wq);
+	INIT_DELAYED_WORK(&uc->watchdog, uc120_watchdog_work);
+	spi_set_drvdata(spi, uc);
+
+	spi->mode = SPI_MODE_0;
+	spi->bits_per_word = 8;
+	rc = spi_setup(spi);
+	if (rc)
+		return rc;
+
+	if (of_property_read_u8_array(np, "microsoft,calibration", params.cal,
+				      sizeof(params.cal)))
+		memcpy(params.cal, nominal, sizeof(params.cal));
+
+	uc->xtal = devm_clk_get(&spi->dev, "xtal");
+	if (IS_ERR(uc->xtal)) {
+		if (PTR_ERR(uc->xtal) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		uc->xtal = NULL;
+		dev_warn(&spi->dev, "no xtal clock in DT\n");
+	}
+
+	/* never a dummy regulator: without the supply there is no VBUS */
+	if (of_find_property(np, "vbus-supply", NULL)) {
+		uc->vbus = devm_regulator_get(&spi->dev, "vbus");
+		if (IS_ERR(uc->vbus))
+			return PTR_ERR(uc->vbus);
+	}
+	if (of_find_property(np, "vconn-supply", NULL)) {
+		uc->vconn = devm_regulator_get(&spi->dev, "vconn");
+		if (IS_ERR(uc->vconn))
+			return PTR_ERR(uc->vconn);
+	}
+
+	gpio = of_get_named_gpio(np, "microsoft,irq-gpio", 0);
+	if (gpio == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
+	if (gpio_is_valid(gpio) && !devm_gpio_request_one(&spi->dev, gpio,
+						GPIOF_IN, "uc120-irq")) {
+		uc->irq_gpio = gpio;
+		rc = gpio_to_irq(gpio);
+		uc->irq = rc > 0 ? rc : 0;
+	}
+
+	uc120_core_init(&uc->core, &uc120_ops, uc, &params);
+	rc = device_create_file(&spi->dev, &dev_attr_status);
+	if (rc)
+		return rc;
+
+	uc->thread = kthread_run(uc120_thread, uc, "uc120");
+	if (IS_ERR(uc->thread)) {
+		device_remove_file(&spi->dev, &dev_attr_status);
+		return PTR_ERR(uc->thread);
+	}
+	uc120_dev = uc;
+	uc120_wake();
+	dev_info(&spi->dev, "UC120 Type-C PHY, mode %u\n", params.mode);
+	return 0;
+}
+
+static void uc120_quiesce(struct uc120 *uc, const char *why)
+{
+	uc120_dev = NULL;
+	kthread_stop(uc->thread);
+	mutex_lock(&uc->lock);
+	uc120_core_stop(&uc->core, why);
+	uc->core.suspended = true;
+	mutex_unlock(&uc->lock);
+	cancel_delayed_work_sync(&uc->watchdog);
+	mutex_lock(&uc->vbus_lock);
+	__uc120_vbus_off(uc);
+	mutex_unlock(&uc->vbus_lock);
+}
+
+static int uc120_remove(struct spi_device *spi)
+{
+	struct uc120 *uc = spi_get_drvdata(spi);
+
+	uc120_quiesce(uc, "remove");
+	uc120_op_vconn_supply(uc, false);
+	if (uc->switch_gpio >= 0) {
+		gpio_set_value_cansleep(uc->switch_gpio, 0);
+		gpio_free(uc->switch_gpio);
+	}
+	device_remove_file(&spi->dev, &dev_attr_status);
+	return 0;
+}
+
+/* reboot and power off: the PMIC would keep the boost on */
+static void uc120_shutdown(struct spi_device *spi)
+{
+	uc120_quiesce(spi_get_drvdata(spi), "shutdown");
+}
+
+#ifdef CONFIG_PM_SLEEP
+static int uc120_suspend(struct device *dev)
+{
+	struct uc120 *uc = dev_get_drvdata(dev);
+
+	mutex_lock(&uc->lock);
+	uc120_core_suspend(&uc->core);
+	mutex_unlock(&uc->lock);
+	return 0;
+}
+
+static int uc120_resume(struct device *dev)
+{
+	struct uc120 *uc = dev_get_drvdata(dev);
+
+	mutex_lock(&uc->lock);
+	uc120_core_resume(&uc->core);
+	mutex_unlock(&uc->lock);
+	uc->kick = true;
+	wake_up(&uc->wq);
+	return 0;
+}
+#endif
+
+static SIMPLE_DEV_PM_OPS(uc120_pm, uc120_suspend, uc120_resume);
+
+static const struct of_device_id uc120_of_match[] = {
+	{ .compatible = "microsoft,uc120" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, uc120_of_match);
+
+static struct spi_driver uc120_driver = {
+	.driver = {
+		.name = "uc120",
+		.owner = THIS_MODULE,
+		.of_match_table = uc120_of_match,
+		.pm = &uc120_pm,
+	},
+	.probe = uc120_probe,
+	.remove = uc120_remove,
+	.shutdown = uc120_shutdown,
+};
+module_spi_driver(uc120_driver);
+
+MODULE_DESCRIPTION("Microsoft UC120 USB Type-C PD PHY");
+MODULE_LICENSE("GPL v2");

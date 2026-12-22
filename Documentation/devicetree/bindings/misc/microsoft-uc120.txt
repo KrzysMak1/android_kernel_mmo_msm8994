@@ -1,0 +1,32 @@
+Microsoft UC120 USB Type-C / USB PD PHY (Lattice iCE5LP2K) on SPI
+
+Required properties:
+- compatible: "microsoft,uc120"
+- reg: chip select
+- spi-max-frequency
+
+Optional properties:
+- clock-names "xtal", clocks: reference clock of the FPGA
+- microsoft,irq-gpio: interrupt, falling edge
+- qcom,usbin-vadc: VADC that measures USBIN. Without it VBUS is never
+  enabled.
+- vbus-supply: the OTG boost. Without it VBUS is never enabled.
+- vconn-supply: 5 V behind VCONN, used only with the "vconn" parameter
+- microsoft,vbus-switch-gpio: pin Windows drives high while source, used
+  only with the "vbus_switch" parameter
+- microsoft,calibration: 10 bytes written to the PHY registers at init
+
+Example (Lumia 950):
+
+	uc120@0 {
+		compatible = "microsoft,uc120";
+		reg = <0>;
+		spi-max-frequency = <1000000>;
+		clock-names = "xtal";
+		clocks = <&clock_rpm clk_div_clk3>;
+		microsoft,irq-gpio = <&msm_gpio 95 0>;
+		qcom,usbin-vadc = <&pmi8994_vadc>;
+		vbus-supply = <&smbcharger_charger_otg>;
+		vconn-supply = <&pmi8994_boost_5v>;
+		microsoft,vbus-switch-gpio = <&pmi8994_gpios 5 0>;
+	};

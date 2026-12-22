@@ -69,3 +69,4 @@ obj-$(CONFIG_QPNP_MISC) += qpnp-misc.o
 obj-$(CONFIG_QCOM_LIQUID_DOCK)	+= qcom_liquid_dock.o
 obj-y				+= qcom/
 obj-$(CONFIG_TALKMAN_KLOG)	+= talkman_klog.o
+obj-$(CONFIG_USB_TYPEC_UC120)	+= uc120/

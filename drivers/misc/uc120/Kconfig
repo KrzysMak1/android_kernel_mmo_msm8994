@@ -1,0 +1,14 @@
+config USB_TYPEC_UC120
+	bool "Microsoft UC120 USB Type-C PHY (Lumia 950 / 950 XL)"
+	depends on SPI && OF && REGULATOR && POWER_SUPPLY
+	depends on THERMAL_QPNP_ADC_TM || SENSORS_QPNP_ADC_VOLTAGE
+	default n
+	help
+	  Driver for the UC120 (Lattice iCE5LP2K) Type-C port controller on
+	  SPI. It does nothing until the module parameter uc120.mode is
+	  raised: 1 reads the CC state, 2 sets the input current limit from
+	  Rp, 3 adds VBUS and USB host, 4 adds USB Power Delivery.
+
+	  Needs a device tree with a "microsoft,uc120" node.
+
+	  If unsure, say N.
