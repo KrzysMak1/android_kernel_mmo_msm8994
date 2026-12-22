@@ -241,17 +241,49 @@ static ssize_t bpf_dummy_write(struct file *filp, const char __user *buf,
 	return -EINVAL;
 }
 
+/* A freeze may not succeed while an admitted syscall write is in flight.
+ * The lock is not held over user copies or map operations.
+ */
+static bool map_write_begin(struct bpf_map *map)
+{
+	bool allowed;
+
+	spin_lock(&map->write_lock);
+	allowed = !map->frozen;
+	if (allowed)
+		map->active_writes++;
+	spin_unlock(&map->write_lock);
+	return allowed;
+}
+
+static void map_write_end(struct bpf_map *map)
+{
+	spin_lock(&map->write_lock);
+	map->active_writes--;
+	spin_unlock(&map->write_lock);
+}
+
 static void bpf_map_vma_open(struct vm_area_struct *vma)
 {
 	struct bpf_map *map = vma->vm_private_data;
 
 	/* Forked VMAs cannot fail open; their parent keeps the map alive. */
 	atomic_inc(&map->refcnt);
+	/* Splitting or copying a writable mapping keeps the map unfrozen. */
+	if (vma->vm_flags & VM_MAYWRITE) {
+		spin_lock(&map->write_lock);
+		map->active_writes++;
+		spin_unlock(&map->write_lock);
+	}
 }
 
 static void bpf_map_vma_close(struct vm_area_struct *vma)
 {
-	bpf_map_put(vma->vm_private_data);
+	struct bpf_map *map = vma->vm_private_data;
+
+	if (vma->vm_flags & VM_MAYWRITE)
+		map_write_end(map);
+	bpf_map_put(map);
 }
 
 static const struct vm_operations_struct bpf_map_vm_ops = {
@@ -262,6 +294,7 @@ static const struct vm_operations_struct bpf_map_vm_ops = {
 static int bpf_map_mmap(struct file *filp, struct vm_area_struct *vma)
 {
 	struct bpf_map *map = filp->private_data;
+	bool writable = vma->vm_flags & VM_WRITE;
 	int err;
 
 	if (!map->ops->map_mmap)
@@ -273,11 +306,17 @@ static int bpf_map_mmap(struct file *filp, struct vm_area_struct *vma)
 	vma->vm_flags &= ~VM_MAYEXEC;
 	if (!(vma->vm_flags & VM_WRITE))
 		vma->vm_flags &= ~VM_MAYWRITE;
+	/* A writable mapping counts as a syscall write until it is gone. */
+	if (writable && !map_write_begin(map))
+		return -EPERM;
 	err = map->ops->map_mmap(map, vma);
-	if (err)
+	if (!err && IS_ERR(bpf_map_inc(map, false)))
+		err = -EBUSY;
+	if (err) {
+		if (writable)
+			map_write_end(map);
 		return err;
-	if (IS_ERR(bpf_map_inc(map, false)))
-		return -EBUSY;
+	}
 	vma->vm_private_data = map;
 	vma->vm_ops = &bpf_map_vm_ops;
 	return 0;
@@ -410,6 +449,7 @@ static int map_create(union bpf_attr *attr)
 
 	atomic_set(&map->refcnt, 1);
 	atomic_set(&map->usercnt, 1);
+	spin_lock_init(&map->write_lock);
 
 	err = security_bpf_map_alloc(map);
 	if (err)
@@ -627,7 +667,7 @@ static int map_update_elem(union bpf_attr *attr)
 	if (IS_ERR(map))
 		return PTR_ERR(map);
 
-	if (!(f.file->f_mode & FMODE_WRITE)) {
+	if (!(f.file->f_mode & FMODE_WRITE) || !map_write_begin(map)) {
 		err = -EPERM;
 		goto err_put;
 	}
@@ -635,7 +675,7 @@ static int map_update_elem(union bpf_attr *attr)
 	err = -ENOMEM;
 	key = kmalloc(map->key_size, GFP_USER);
 	if (!key)
-		goto err_put;
+		goto end_write;
 
 	err = -EFAULT;
 	if (copy_from_user(key, ukey, map->key_size) != 0)
@@ -688,6 +728,8 @@ free_value:
 	kfree(value);
 free_key:
 	kfree(key);
+end_write:
+	map_write_end(map);
 err_put:
 	fdput(f);
 	return err;
@@ -712,7 +754,7 @@ static int map_delete_elem(union bpf_attr *attr)
 	if (IS_ERR(map))
 		return PTR_ERR(map);
 
-	if (!(f.file->f_mode & FMODE_WRITE)) {
+	if (!(f.file->f_mode & FMODE_WRITE) || !map_write_begin(map)) {
 		err = -EPERM;
 		goto err_put;
 	}
@@ -720,7 +762,7 @@ static int map_delete_elem(union bpf_attr *attr)
 	err = -ENOMEM;
 	key = kmalloc(map->key_size, GFP_USER);
 	if (!key)
-		goto err_put;
+		goto end_write;
 
 	err = -EFAULT;
 	if (copy_from_user(key, ukey, map->key_size) != 0)
@@ -740,6 +782,44 @@ static int map_delete_elem(union bpf_attr *attr)
 
 free_key:
 	kfree(key);
+end_write:
+	map_write_end(map);
+err_put:
+	fdput(f);
+	return err;
+}
+
+#define BPF_MAP_FREEZE_LAST_FIELD map_fd
+
+/* Make the map read-only for the syscall; programs may still write to it. */
+static int map_freeze(const union bpf_attr *attr)
+{
+	struct bpf_map *map;
+	struct fd f;
+	int err = 0;
+
+	if (CHECK_ATTR(BPF_MAP_FREEZE))
+		return -EINVAL;
+
+	f = fdget(attr->map_fd);
+	map = __bpf_map_get(f);
+	if (IS_ERR(map))
+		return PTR_ERR(map);
+
+	/* A frozen map has no syscall write access left to give up. */
+	if (!(f.file->f_mode & FMODE_WRITE) || READ_ONCE(map->frozen) ||
+	    !capable(CAP_SYS_ADMIN)) {
+		err = -EPERM;
+		goto err_put;
+	}
+
+	spin_lock(&map->write_lock);
+	if (map->active_writes || map->frozen)
+		err = -EBUSY;
+	else
+		WRITE_ONCE(map->frozen, true);
+	spin_unlock(&map->write_lock);
+
 err_put:
 	fdput(f);
 	return err;
@@ -903,8 +983,14 @@ static int bpf_map_do_batch(const union bpf_attr *attr,
 	}
 	ret = -ENOTSUPP;
 	if (do_delete) {
-		if (map->ops->map_lookup_and_delete_batch)
-			ret = map->ops->map_lookup_and_delete_batch(map, attr, uattr);
+		if (!map->ops->map_lookup_and_delete_batch)
+			goto out;
+		if (!map_write_begin(map)) {
+			ret = -EPERM;
+			goto out;
+		}
+		ret = map->ops->map_lookup_and_delete_batch(map, attr, uattr);
+		map_write_end(map);
 	} else if (map->ops->map_lookup_batch) {
 		ret = map->ops->map_lookup_batch(map, attr, uattr);
 	}
@@ -1689,6 +1775,9 @@ SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, siz
 		break;
 	case BPF_MAP_GET_NEXT_ID:
 		err = bpf_obj_get_next_id(&attr, uattr, &map_idr, &map_idr_lock);
+		break;
+	case BPF_MAP_FREEZE:
+		err = map_freeze(&attr);
 		break;
 	case BPF_OBJ_GET_INFO_BY_FD:
 		err = bpf_obj_get_info_by_fd(&attr, uattr);

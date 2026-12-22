@@ -10,6 +10,7 @@
 #include <uapi/linux/bpf.h>
 #include <linux/workqueue.h>
 #include <linux/file.h>
+#include <linux/spinlock.h>
 #include <linux/fs.h>
 #include <linux/percpu.h>
 #include <linux/err.h>
@@ -64,6 +65,10 @@ struct bpf_map {
 	u32 btf_key_type_id;
 	u32 btf_value_type_id;
 	bool unpriv_array;
+	/* Serialize syscall write admission and freezing on this object. */
+	bool frozen;
+	u32 active_writes;
+	spinlock_t write_lock;
 	struct user_struct *user;
 	const struct bpf_map_ops *ops;
 	struct work_struct work;
