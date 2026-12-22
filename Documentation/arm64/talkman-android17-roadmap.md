@@ -1268,6 +1268,65 @@ requires a real wake variant for default proximity, so keep that
 capability limitation visible rather than claiming wake behavior.
 No sensor HAL replacement, device test or protection changes.
 
+### Draft #43: real wipe-on-fork and API37 startup verified in QEMU
+
+[Draft #43](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/43),
+commit `9cc1f296c99ebdb9ec153612fc95641c8b8f60d3`, public tree
+`f5ff25a2de3b7e599a2557743e014100b45ba5cf`, stacks directly on #42.
+The genuine optional `CONFIG_TALKMAN_WIPEONFORK` feature adapts the
+official 3.10 donor and mandatory upstream lazy correction, retaining
+ordinary private anonymous fork memory semantics, including KEEP,
+without changing Bionic, randomness, policy or version. Default off.
+Actual tested production tree `166081e70eda9a023e3f252a80712a1b79d30092`;
+public adds only two test/documentation files. Independent review
+confirmed exact patch/source and actual artifacts.
+
+Pristine and candidate OFF generic tests on both ARM64 and AArch32
+retained old behavior, including the expected EINVAL for unavailable
+advice. Candidate ON passed ordinary owned nonsecret mapping tests:
+zero the marked region only in child/grandchild, parent and neighbors
+unchanged, KEEP subsequent inheritance, existing DONTFORK independence,
+ordinary shared mapping rejection. Actual exported UAPI headers
+compiled for both. Small-page tests do not establish THP/KSM coverage;
+both are disabled in the retained mmo product.
+
+Crucially, the exact same minimal static API37 Bionic programs that
+aborted before main on #42 actually entered main and exited zero on
+the ON candidate, both ABIs. The exact same R2 TinyALSA-source
+static API37 fixtures then passed on synthetic ALSA Dummy: 11 controls,
+48 kHz stereo playback 2048 frames and synthetic capture 1024,
+monotonic timestamps and hardware-pointer query on each ABI. This
+is a real application/library runtime compatibility improvement
+without altering protected userspace. It does not show real sound,
+actual selected vendor HAL, stock shared R2 or Android product boot.
+The same generic ON image repeats previous ordinary UHID,
+loop, close_range, FileObserver and owned tmpfs allocation/punch
+regressions on both ABIs. Generic ON Image SHA-256
+`4d9da7882fc9624e054ca5a930d7e40448ad47756fed630c6e4fcfe4ccf2cb99`;
+OFF `42fcaa6ed286e999f11b336f3b8659e86c065a701705f9b988ce54f68535b190`.
+No external network, physical devices or host disk used.
+
+Both full mmo product builds passed, and independent artifact review
+confirmed each config differs from previous #42 counterpart only
+the optional feature toggle; 17 module paths, exact both ordered
+original Talkman and Cityman DTBs, sys_madvise/loop handlers linked.
+Stock Image 8,976,888 bytes SHA-256
+`7cbd8a73757ed6b48cc0a30b232dcca5ee024e80bbc939a9e1ecebcb28e1291a`;
+opt-in 9,014,244 bytes
+`c6a61d9fc5529d55bf8e13a9748cef91e865c9627d4105b896438bc1635fe5b0`.
+No mmo or Android product boot, device testing, image publication or
+merge. This resolves the actual observed static API37 startup gate
+for tested applications, not the independent stock BPF loader,
+platform policy, VINTF, vendor/hardware or Android release gates.
+
+The pinned R2 dynamic startup source uses its actual runtime APEX
+and linker namespace configuration. A matching official generic
+system image is listed but its contents were not accessed or
+licensed/downloaded. An SDK shared stub, borrowed runtime snapshot,
+fallback namespace or manually simulated APEX is not proof of
+stock R2 activation. Keep dynamic ordinary process runtime as a
+separate test on a genuine authorized matching Android product/VM.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
