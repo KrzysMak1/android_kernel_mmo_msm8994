@@ -60,6 +60,25 @@ static void bpf_any_put(void *raw, enum bpf_type type)
 	}
 }
 
+/* A fresh pin must not turn a restricted descriptor into a read/write one. */
+static struct bpf_prog *bpf_prog_get_rw(u32 ufd)
+{
+	struct fd f = fdget(ufd);
+	struct bpf_prog *prog;
+
+	if (!f.file)
+		return ERR_PTR(-EBADF);
+	if (f.file->f_op != &bpf_prog_fops)
+		prog = ERR_PTR(-EINVAL);
+	else if (!bpf_file_rw(f.file))
+		prog = ERR_PTR(-EPERM);
+	else
+		prog = bpf_prog_inc(f.file->private_data);
+	fdput(f);
+
+	return prog;
+}
+
 static void *bpf_fd_probe_obj(u32 ufd, enum bpf_type *type)
 {
 	void *raw;
@@ -68,7 +87,7 @@ static void *bpf_fd_probe_obj(u32 ufd, enum bpf_type *type)
 	raw = bpf_map_get_with_uref(ufd);
 	if (IS_ERR(raw) && PTR_ERR(raw) == -EINVAL) {
 		*type = BPF_TYPE_PROG;
-		raw = bpf_prog_get(ufd);
+		raw = bpf_prog_get_rw(ufd);
 	}
 
 	return raw;
@@ -274,6 +293,7 @@ static void *bpf_obj_do_get(const struct filename *pathname,
 {
 	struct inode *inode;
 	struct path path;
+	int access = ACC_MODE(flags);
 	void *raw;
 	int ret;
 
@@ -282,18 +302,33 @@ static void *bpf_obj_do_get(const struct filename *pathname,
 		return ERR_PTR(ret);
 
 	inode = d_backing_inode(path.dentry);
-	ret = inode_permission(inode, ACC_MODE(flags));
-	if (ret)
-		goto out;
-
 	ret = bpf_inode_type(inode, type);
 	if (ret)
 		goto out;
 
-	raw = bpf_any_get(inode->i_private, *type);
-	if (!IS_ERR(raw))
-		touch_atime(&path);
+	if (*type == BPF_TYPE_PROG && flags == O_WRONLY) {
+		ret = -EINVAL;
+		goto out;
+	}
 
+	/* A writable fd cannot be opened through a read-only mount. */
+	if (access & MAY_WRITE) {
+		ret = mnt_want_write(path.mnt);
+		if (ret)
+			goto out;
+	}
+
+	ret = inode_permission(inode, access);
+	if (ret) {
+		raw = ERR_PTR(ret);
+	} else {
+		raw = bpf_any_get(inode->i_private, *type);
+		if (!IS_ERR(raw))
+			touch_atime(&path);
+	}
+
+	if (access & MAY_WRITE)
+		mnt_drop_write(path.mnt);
 	path_put(&path);
 	return raw;
 out:
@@ -324,7 +359,7 @@ int bpf_obj_get_user(const char __user *pathname, int flags)
 	}
 
 	if (type == BPF_TYPE_PROG)
-		ret = bpf_prog_new_fd(raw);
+		ret = bpf_prog_new_fd(raw, f_flags);
 	else if (type == BPF_TYPE_MAP)
 		ret = bpf_map_new_fd(raw, f_flags);
 	else

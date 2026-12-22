@@ -542,7 +542,7 @@ struct bpf_map *bpf_map_get_with_uref(u32 ufd)
 	map = __bpf_map_get(f);
 	if (IS_ERR(map))
 		return map;
-	if (!bpf_map_file_rw(f.file)) {
+	if (!bpf_file_rw(f.file)) {
 		fdput(f);
 		return ERR_PTR(-EPERM);
 	}
@@ -1111,7 +1111,7 @@ const struct file_operations bpf_prog_fops = {
 	.write		= bpf_dummy_write,
 };
 
-int bpf_prog_new_fd(struct bpf_prog *prog)
+int bpf_prog_new_fd(struct bpf_prog *prog, int flags)
 {
 	int ret;
 
@@ -1120,7 +1120,7 @@ int bpf_prog_new_fd(struct bpf_prog *prog)
 		return ret;
 
 	return anon_inode_getfd("bpf-prog", &bpf_prog_fops, prog,
-				O_RDWR | O_CLOEXEC);
+				flags | O_CLOEXEC);
 }
 
 static struct bpf_prog *____bpf_prog_get(struct fd f)
@@ -1368,7 +1368,7 @@ static int bpf_prog_load(union bpf_attr *attr)
 	if (err)
 		goto free_used_maps;
 
-	err = bpf_prog_new_fd(prog);
+	err = bpf_prog_new_fd(prog, O_RDWR);
 	if (err < 0)
 		/* failed to allocate fd */
 		goto free_id;

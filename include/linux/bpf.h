@@ -355,7 +355,7 @@ struct bpf_map *bpf_map_get_with_uref(u32 ufd);
 struct bpf_map *__bpf_map_get(struct fd f);
 struct bpf_map *bpf_map_inc(struct bpf_map *map, bool uref);
 
-static inline bool bpf_map_file_rw(const struct file *file)
+static inline bool bpf_file_rw(const struct file *file)
 {
 	return (file->f_mode & (FMODE_READ | FMODE_WRITE)) ==
 	       (FMODE_READ | FMODE_WRITE);
@@ -384,7 +384,7 @@ void bpf_map_area_free(void *base);
 extern int sysctl_unprivileged_bpf_disabled;
 
 int bpf_map_new_fd(struct bpf_map *map, int flags);
-int bpf_prog_new_fd(struct bpf_prog *prog);
+int bpf_prog_new_fd(struct bpf_prog *prog, int flags);
 
 int bpf_obj_pin_user(u32 ufd, const char __user *pathname);
 int bpf_obj_get_user(const char __user *pathname, int flags);
