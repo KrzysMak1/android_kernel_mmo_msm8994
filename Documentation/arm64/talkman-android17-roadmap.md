@@ -554,6 +554,14 @@ The older Qualcomm handle layout and ION import also need real
 matching gralloc/mapper and vendor evidence; a successful link alone
 would not verify that ABI.
 
+A small host metadata baseline compiled the exact public
+[Android 17 r2 C implementation](https://android.googlesource.com/platform/system/media/+/refs/tags/android-17.0.0_r2/camera/src/camera_metadata.c)
+on GNU/Linux x86-64. Typed synthetic tag/count lookup, clone
+independence and result-buffer lifetime passed under ASan/UBSan.
+Portability, leak checking under ptrace, ARM32 vendor graph,
+actual HAL3.2 binding, gralloc, ISP firmware and camera on the
+physical Talkman are not established. No vendor binaries were used.
+
 The current [Talkman patch set](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/patches/README.md#L25-L37)
 carries a legacy 32-bit camera path and
 [packages both camera modules](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/device.mk#L207-L216).
