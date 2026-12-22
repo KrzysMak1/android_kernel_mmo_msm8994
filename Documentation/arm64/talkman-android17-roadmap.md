@@ -897,6 +897,42 @@ disable/rebind need complete target-equivalent proof together. A dummy
 standalone g_ffs test alone is not the selected board driver. This
 remains held; no USB behavior, authentication or security policy changed.
 
+### Hardware-facing services and ordinary timers
+
+The exact R2 [AlarmManager JNI](https://android.googlesource.com/platform/frameworks/base/+/008444ab4b0b846a884dcbe6de97d8d5cd4e7451/apex/jobscheduler/service/jni/com_android_server_alarm_AlarmManagerService.cpp#L192)
+uses both ordinary and wake alarm clock IDs. The #40 kernel already has the
+timerfd clock paths, compat timerfd operations and the legacy alarmtimer/RTC
+path. Both exact product builds link QPNP RTC and have its node in the first
+appended Talkman FDT (not the Cityman FDT). In the exact #40 generic on/off
+images, an isolated ARM64 and AArch32 fixture passed timerfd absolute
+expiry/epoll/read on REALTIME, BOOTTIME and MONOTONIC, plus unarmed
+cancel-on-set setup. This did not test a privileged wake alarm, RTC
+adjustment, Android's Java/JNI service, or suspend/wake on Talkman.
+
+R2 MediaProvider's libfuse source still negotiates with Talkman's FUSE 7.23
+and has a fallback to its original mount descriptor when a clone is not
+available. No newer mandatory operation was established for ordinary
+storage. Actual Android mount and filesystem use remain untested. Existing
+evdev ordinary touch/key discovery, multitouch slot queries, and monotonic
+timestamps likewise do not require a new kernel ABI in the checked R2 path.
+The separately classified input sensor path can ask for BOOTTIME; that
+does not establish a Talkman touchscreen or GPIO-key dependency. The
+existing public Talkman sensor HAL uses I2C and Hall switch event queries
+rather than that input sensor path. First Talkman FDTs in both exact #40
+product builds retain the Synaptics touchscreen, GPIO keys, PM8994 power
+and volume input, and Hall switch wiring. No physical input event or device
+probe was observed.
+
+The R2 AIDL Wi-Fi provider can select the same qcwcn backend in the source
+graph. The legacy and AIDL providers must not be co-installed; a selected
+provider build, VINTF validation, driver probe and actual connection are
+still required. Stock R2's vendor ueventd configuration location differs
+from the historical public Talkman staging path. Verify the assembled
+product paths and normal policy rather than copying old rules or weakening
+protections. Thermal registration and correct temperature telemetry are
+independent release gates; an old HAL module on a file list does not prove
+working or trustworthy thermal reporting.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
