@@ -2094,6 +2094,9 @@ static int epoll_pwait2_deadline(const struct epoll_pwait2_timeout __user *u,
 	BUILD_BUG_ON(sizeof(user_time) != 16);
 	if (copy_from_user(&user_time, u, sizeof(user_time)))
 		return -EFAULT;
+	/* The upper half is padding in the 32-bit struct __kernel_timespec. */
+	if (is_compat_task())
+		user_time.tv_nsec &= 0xffffffffULL;
 	if (user_time.tv_sec < 0 || user_time.tv_nsec < 0 ||
 	    user_time.tv_nsec >= NSEC_PER_SEC)
 		return -EINVAL;

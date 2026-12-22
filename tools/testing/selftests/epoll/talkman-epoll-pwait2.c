@@ -84,6 +84,12 @@ int main(void)
 	CHECK(pwait2(ep, &event, &bad, NULL) == -1 && errno == EINVAL);
 	bad.sec = 0; bad.nsec = -1;
 	CHECK(pwait2(ep, &event, &bad, NULL) == -1 && errno == EINVAL);
+	/* The upper half of nsec is padding for 32-bit callers only. */
+	bad.sec = 0; bad.nsec = INT64_C(0x5a5a5a5a00000000);
+	if (sizeof(long) == 4)
+		CHECK(pwait2(ep, &event, &bad, NULL) == 0);
+	else
+		CHECK(pwait2(ep, &event, &bad, NULL) == -1 && errno == EINVAL);
 	bad.sec = 0; bad.nsec = 1000000000;
 	CHECK(pwait2(ep, &event, &bad, NULL) == -1 && errno == EINVAL);
 	CHECK(pwait2(-1, &event, &zero, NULL) == -1 && errno == EBADF);
