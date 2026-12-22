@@ -2336,7 +2336,13 @@ static int dwc3_msm_power_set_property_usb(struct power_supply *psy,
 			break;
 		}
 		mdwc->id_state = val->intval ? DWC3_ID_GROUND : DWC3_ID_FLOAT;
-		mdwc->ext_xceiv.ext_vbus = val->intval == 2;
+		/*
+		 * Not cleared while the host is being stopped: a start still
+		 * queued from before must not enable the boost against the
+		 * partner's VBUS. Every enable says afresh who supplies it.
+		 */
+		if (val->intval)
+			mdwc->ext_xceiv.ext_vbus = val->intval == 2;
 		if (mdwc->otg_xceiv)
 			queue_work(system_nrt_wq, &mdwc->id_work);
 		break;
@@ -2606,6 +2612,8 @@ static irqreturn_t dwc3_pmic_id_irq(int irq, void *data)
 	id = !!irq_read_line(irq);
 	if (mdwc->id_state != id) {
 		mdwc->id_state = id;
+		/* a cable on the ID pin: its VBUS is ours to supply */
+		mdwc->ext_xceiv.ext_vbus = false;
 		queue_work(system_nrt_wq, &mdwc->id_work);
 	}
 
@@ -2646,6 +2654,7 @@ static void dwc3_adc_notification(enum qpnp_tm_state state, void *ctx)
 		mdwc->adc_param.state_request = ADC_TM_LOW_THR_ENABLE;
 	} else {
 		mdwc->id_state = DWC3_ID_GROUND;
+		mdwc->ext_xceiv.ext_vbus = false;
 		mdwc->adc_param.state_request = ADC_TM_HIGH_THR_ENABLE;
 	}
 
