@@ -347,6 +347,14 @@ or refault counters. Local #31 integration tree
 passed regular no-swap tmpfs, process/memory fds and readonly-map
 boots separately. That clean image did not include the private
 leaf/slot fixture used on the exact #31 commit.
+[PR #32](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/32)
+moves the exact existing shmem page-vector compaction into an
+internal helper with only its original callers. No opaque entries
+are newly created and ordinary no-swap checks passed. The clean #32
+integration tree `e553fd80871ed6369ff5efca8d883bff43ed8d23` (QEMU
+Image SHA-256 `cac9a470f082e1373c208977b9c9630a032911c9def0b55564891b3ca256e385`)
+passed tmpfs, program readonly and process/memory fd regressions.
+Neither real swap nor working-set refault is established.
 [PR #25](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/25)
 adds the genuine network-order socket protocol field, as a single
 read-only 32-bit UAPI access backed by a zero-extended kernel scalar.
