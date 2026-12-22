@@ -347,6 +347,16 @@ option enabled in the experimental product. The phone did not run
 this image. The distinct #23 clean primitive passed its own QEMU
 functional test; the combined VM tests immediately above are #21/#22.
 
+### Combined #24/#25
+
+Local tree `3639b4babbb88fdbaa5d5275a00ba965868993ea`, QEMU Image
+SHA-256 `a34f4f3b77d42eb0d767c7f36fce91252de775dbe52158f8cd5e56b48770ba63`,
+passed four separate boots: network-order socket protocol on both
+ABIs, ordinary tmpfs without swap, socket UID and own-process fd
+operations. This does not test the actual swapped-entry path,
+complete Android networking, a full product build for this tree,
+or physical hardware.
+
 ### Combined product through #20
 
 The exact [integration checkpoint](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/commit/6e538a0f20e6d8b78f9178cdaca239173ee02bf9)
