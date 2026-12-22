@@ -488,6 +488,17 @@ Android ramdisk, real boot header/footer, actual on-device layout
 and packaging are unverified; this does not measure a boot.img
 or establish space for an Android 17 ROM.
 
+### Pinned Xtables attachments
+
+Pinned Android R2 [netd uses four object-pinned socket filters](https://android.googlesource.com/platform/system/netd/+/refs/tags/android-17.0.0_r2/server/BandwidthController.cpp#216).
+This vendor kernel's xt_bpf is classic-bytecode revision 0 and
+disabled in mmo. A modern revision requires separately audited
+native/compat rule serialization, proper pinned object lifetime and
+execution context, and genuine packet interface/socket metadata.
+Requiring these four filters is not equivalent to loading a BPF
+program or exposing an object in bpffs. No rule hooks, product
+configuration, permissions or policy were changed.
+
 ### Shared-memory path
 
 The pinned vendor 3.10 has native and AArch32 `memfd_create` and
