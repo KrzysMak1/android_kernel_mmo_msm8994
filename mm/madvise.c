@@ -20,6 +20,9 @@
 #include <linux/swap.h>
 #include <linux/swapops.h>
 #include <linux/mmu_notifier.h>
+#include <linux/huge_mm.h>
+#include <linux/mm_inline.h>
+#include <linux/pagevec.h>
 
 #include <asm/tlb.h>
 
@@ -35,6 +38,10 @@ static int madvise_need_mmap_write(int behavior)
 	case MADV_WILLNEED:
 	case MADV_DONTNEED:
 	case MADV_FREE:
+#ifdef CONFIG_TALKMAN_PROCESS_MADVISE
+	case MADV_COLD:
+	case MADV_PAGEOUT:
+#endif
 		return 0;
 	default:
 		/* be safe, default to 1. list exceptions explicitly */
@@ -488,6 +495,186 @@ static long madvise_dontneed(struct vm_area_struct * vma,
 	return 0;
 }
 
+#ifdef CONFIG_TALKMAN_PROCESS_MADVISE
+struct madvise_cold_walk {
+	struct mmu_gather *tlb;
+	struct vm_area_struct *vma;
+	bool pageout;
+	bool anon_only;
+};
+
+/*
+ * Break a huge page mapping so that its pages can be handled one by one,
+ * unless other mappings of it exist.
+ */
+static bool madvise_cold_split_huge(struct vm_area_struct *vma,
+				    unsigned long addr, pmd_t *pmd)
+{
+	bool exclusive = true;
+
+	if (pmd_trans_huge_lock(pmd, vma) == 1) {
+		exclusive = page_mapcount(pmd_page(*pmd)) == 1;
+		spin_unlock(&vma->vm_mm->page_table_lock);
+	}
+	if (exclusive)
+		split_huge_page_pmd(vma, addr, pmd);
+	return exclusive;
+}
+
+static int madvise_cold_pte_range(pmd_t *pmd, unsigned long addr,
+				  unsigned long end, struct mm_walk *walk)
+{
+	struct madvise_cold_walk *private = walk->private;
+	struct vm_area_struct *vma = private->vma;
+	struct mmu_gather *tlb = private->tlb;
+	struct mm_struct *mm = vma->vm_mm;
+	pte_t *orig_pte, *pte, ptent;
+	struct pagevec pvec;
+	LIST_HEAD(page_list);
+	struct page *page;
+	spinlock_t *ptl;
+
+	if (fatal_signal_pending(current))
+		return -EINTR;
+
+	if (pmd_trans_huge(*pmd) && !madvise_cold_split_huge(vma, addr, pmd))
+		return 0;
+	if (pmd_trans_unstable(pmd))
+		return 0;
+
+	pagevec_init(&pvec, 0);
+	orig_pte = pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
+	arch_enter_lazy_mmu_mode();
+	for (; addr != end; pte++, addr += PAGE_SIZE) {
+		ptent = *pte;
+		if (!pte_present(ptent))
+			continue;
+
+		page = vm_normal_page(vma, addr, ptent);
+		if (!page)
+			continue;
+		/* Driver pages and compound pages are not ours to move. */
+		if (PageCompound(page) || !PageLRU(page))
+			continue;
+		/* Do not interfere with other mappings of this page. */
+		if (page_mapcount(page) != 1)
+			continue;
+		if (private->anon_only && !PageAnon(page))
+			continue;
+
+		/* Reclaim would keep a page that looks recently used. */
+		if (pte_young(ptent)) {
+			ptent = ptep_get_and_clear_full(mm, addr, pte,
+							tlb->fullmm);
+			ptent = pte_mkold(ptent);
+			set_pte_at(mm, addr, pte, ptent);
+			tlb_remove_tlb_entry(tlb, pte, addr);
+		}
+		ClearPageReferenced(page);
+
+		if (private->pageout) {
+			if (isolate_lru_page(page))
+				continue;
+			if (PageUnevictable(page))
+				putback_lru_page(page);
+			else
+				list_add(&page->lru, &page_list);
+		} else if (PageActive(page) && !PageUnevictable(page)) {
+			get_page(page);
+			if (!pagevec_add(&pvec, page))
+				deactivate_mapped_pages(&pvec);
+		}
+	}
+	arch_leave_lazy_mmu_mode();
+	pte_unmap_unlock(orig_pte, ptl);
+
+	deactivate_mapped_pages(&pvec);
+	reclaim_isolated_pages(&page_list);
+	cond_resched();
+	return 0;
+}
+
+static void madvise_cold_page_range(struct vm_area_struct *vma,
+				    unsigned long start, unsigned long end,
+				    bool pageout, bool anon_only)
+{
+	struct mmu_gather tlb;
+	struct madvise_cold_walk private = {
+		.tlb = &tlb,
+		.vma = vma,
+		.pageout = pageout,
+		.anon_only = anon_only,
+	};
+	struct mm_walk walk = {
+		.pmd_entry = madvise_cold_pte_range,
+		.mm = vma->vm_mm,
+		.private = &private,
+	};
+
+	/* Pages still in this CPU's vectors are not on an LRU list yet. */
+	lru_add_drain();
+	tlb_gather_mmu(&tlb, vma->vm_mm, start, end);
+	tlb_start_vma(&tlb, vma);
+	walk_page_range(start, end, &walk);
+	tlb_end_vma(&tlb, vma);
+	tlb_finish_mmu(&tlb, start, end);
+}
+
+static bool madvise_can_cold(struct vm_area_struct *vma)
+{
+	return !(vma->vm_flags & (VM_LOCKED | VM_HUGETLB | VM_PFNMAP));
+}
+
+static long madvise_cold(struct vm_area_struct *vma,
+			 struct vm_area_struct **prev,
+			 unsigned long start, unsigned long end)
+{
+	*prev = vma;
+	if (!madvise_can_cold(vma))
+		return -EINVAL;
+
+	madvise_cold_page_range(vma, start, end, false, false);
+	return 0;
+}
+
+/*
+ * Page cache is shared with everyone who opens the file. Only a caller who
+ * could write the file may push it out, or this would be a side channel.
+ */
+static bool madvise_can_pageout_file(struct vm_area_struct *vma)
+{
+	struct file *file = vma->vm_file;
+
+	if (!file)
+		return false;
+	return inode_owner_or_capable(file_inode(file)) ||
+	       !inode_permission2(file->f_path.mnt, file_inode(file),
+				  MAY_WRITE);
+}
+
+static long madvise_pageout(struct vm_area_struct *vma,
+			    struct vm_area_struct **prev,
+			    unsigned long start, unsigned long end)
+{
+	bool anon_only;
+
+	*prev = vma;
+	if (!madvise_can_cold(vma))
+		return -EINVAL;
+
+	/*
+	 * A private file mapping may hold private dirty copies, which can
+	 * still go to swap when the page cache underneath must be left alone.
+	 */
+	anon_only = !vma_is_anonymous(vma) && !madvise_can_pageout_file(vma);
+	if (anon_only && (vma->vm_flags & VM_MAYSHARE))
+		return 0;
+
+	madvise_cold_page_range(vma, start, end, true, anon_only);
+	return 0;
+}
+#endif /* CONFIG_TALKMAN_PROCESS_MADVISE */
+
 /*
  * Application wants to free up the pages and associated backing store.
  * This is effectively punching a hole into the middle of a file.
@@ -577,6 +764,12 @@ madvise_vma(struct vm_area_struct *vma, struct vm_area_struct **prev,
 		return madvise_remove(vma, prev, start, end);
 	case MADV_WILLNEED:
 		return madvise_willneed(vma, prev, start, end);
+#ifdef CONFIG_TALKMAN_PROCESS_MADVISE
+	case MADV_COLD:
+		return madvise_cold(vma, prev, start, end);
+	case MADV_PAGEOUT:
+		return madvise_pageout(vma, prev, start, end);
+#endif
 	case MADV_FREE:
 		/*
 		 * XXX: In this implementation, MADV_FREE works like
@@ -605,6 +798,10 @@ madvise_behavior_valid(int behavior)
 	case MADV_WILLNEED:
 	case MADV_DONTNEED:
 	case MADV_FREE:
+#ifdef CONFIG_TALKMAN_PROCESS_MADVISE
+	case MADV_COLD:
+	case MADV_PAGEOUT:
+#endif
 #ifdef CONFIG_KSM
 	case MADV_MERGEABLE:
 	case MADV_UNMERGEABLE:
@@ -656,6 +853,8 @@ madvise_behavior_valid(int behavior)
  *  MADV_MERGEABLE - the application recommends that KSM try to merge pages in
  *		this area with pages of identical content from other such areas.
  *  MADV_UNMERGEABLE- cancel MADV_MERGEABLE: no longer merge pages with others.
+ *  MADV_COLD - the pages will not be used soon: reclaim them first.
+ *  MADV_PAGEOUT - reclaim these pages now, without losing their contents.
  *
  * return values:
  *  zero    - success

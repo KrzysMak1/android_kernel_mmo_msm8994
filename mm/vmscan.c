@@ -1294,6 +1294,66 @@ unsigned long reclaim_clean_pages_from_list(struct zone *zone,
 	return ret;
 }
 
+#ifdef CONFIG_TALKMAN_PROCESS_MADVISE
+/**
+ * reclaim_isolated_pages - reclaim pages isolated by MADV_PAGEOUT
+ * @page_list: pages taken off the LRU with isolate_lru_page()
+ *
+ * Every page is either freed or put back. Referenced pages are kept, so a
+ * page that is used again meanwhile is not thrown out.
+ */
+void reclaim_isolated_pages(struct list_head *page_list)
+{
+	struct scan_control sc = {
+		.gfp_mask = GFP_KERNEL,
+		.priority = DEF_PRIORITY,
+		.may_writepage = 1,
+		.may_unmap = 1,
+		.may_swap = 1,
+	};
+	unsigned long pflags = current->flags & PF_MEMALLOC;
+	unsigned long dummy1 = 0, dummy2 = 0, dummy3 = 0, dummy4 = 0,
+		      dummy5 = 0;
+	struct page *page, *next;
+
+	/* Writing out to swap must not recurse into direct reclaim. */
+	current->flags |= PF_MEMALLOC;
+
+	while (!list_empty(page_list)) {
+		struct zone *zone = page_zone(lru_to_page(page_list));
+		long nr[2] = { 0, 0 };	/* anonymous, file */
+		LIST_HEAD(zone_list);
+
+		list_for_each_entry_safe(page, next, page_list, lru) {
+			if (page_zone(page) != zone)
+				continue;
+			ClearPageActive(page);
+			nr[!!page_is_file_cache(page)]++;
+			list_move(&page->lru, &zone_list);
+		}
+
+		mod_zone_page_state(zone, NR_ISOLATED_ANON, nr[0]);
+		mod_zone_page_state(zone, NR_ISOLATED_FILE, nr[1]);
+
+		shrink_page_list(&zone_list, zone, &sc, TTU_UNMAP,
+				 &dummy1, &dummy2, &dummy3, &dummy4, &dummy5,
+				 false);
+
+		while (!list_empty(&zone_list)) {
+			page = lru_to_page(&zone_list);
+			list_del(&page->lru);
+			putback_lru_page(page);
+		}
+
+		mod_zone_page_state(zone, NR_ISOLATED_ANON, -nr[0]);
+		mod_zone_page_state(zone, NR_ISOLATED_FILE, -nr[1]);
+		cond_resched();
+	}
+
+	tsk_restore_flags(current, pflags, PF_MEMALLOC);
+}
+#endif
+
 #ifdef CONFIG_PROCESS_RECLAIM
 unsigned long reclaim_pages_from_list(struct list_head *page_list,
 					struct vm_area_struct *vma)

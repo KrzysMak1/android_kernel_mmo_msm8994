@@ -567,6 +567,16 @@ config PROCESS_RECLAIM
 
 	 Any other vaule is ignored.
 
+config TALKMAN_PROCESS_MADVISE
+	bool "MADV_COLD and MADV_PAGEOUT"
+	depends on ARM64 && MMU
+	default n
+	help
+	  Add the MADV_COLD and MADV_PAGEOUT advices of Linux 5.4, with which
+	  Android compacts the memory of cached applications.
+
+	  If unsure, say N.
+
 config ZPOOL
 	tristate "Common API for compressed memory storage"
 	default n

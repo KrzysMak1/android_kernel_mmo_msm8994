@@ -289,6 +289,11 @@ extern void lru_add_drain_cpu(int cpu);
 extern int lru_add_drain_all(void);
 extern void rotate_reclaimable_page(struct page *page);
 extern void deactivate_page(struct page *page);
+#ifdef CONFIG_TALKMAN_PROCESS_MADVISE
+struct pagevec;
+extern void deactivate_mapped_pages(struct pagevec *pvec);
+extern void reclaim_isolated_pages(struct list_head *page_list);
+#endif
 extern void swap_setup(void);
 
 extern void add_page_to_unevictable_list(struct page *page);

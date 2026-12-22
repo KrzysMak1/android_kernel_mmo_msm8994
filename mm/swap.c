@@ -665,6 +665,40 @@ static void lru_deactivate_fn(struct page *page, struct lruvec *lruvec,
 	update_page_reclaim_stat(lruvec, file, 0);
 }
 
+#ifdef CONFIG_TALKMAN_PROCESS_MADVISE
+static void lru_cold_fn(struct page *page, struct lruvec *lruvec, void *arg)
+{
+	int lru, file;
+
+	if (!PageLRU(page) || !PageActive(page) || PageUnevictable(page))
+		return;
+
+	file = page_is_file_cache(page);
+	lru = page_lru_base_type(page);
+
+	del_page_from_lru_list(page, lruvec, lru + LRU_ACTIVE);
+	ClearPageActive(page);
+	ClearPageReferenced(page);
+	add_page_to_lru_list(page, lruvec, lru);
+
+	__count_vm_event(PGDEACTIVATE);
+	update_page_reclaim_stat(lruvec, file, 0);
+}
+
+/**
+ * deactivate_mapped_pages - move active pages to the inactive list
+ * @pvec: pages, each with a reference that is dropped here
+ *
+ * Unlike deactivate_page(), which only acts on unmapped page cache, this is
+ * for pages that are still mapped (MADV_COLD).
+ */
+void deactivate_mapped_pages(struct pagevec *pvec)
+{
+	if (pagevec_count(pvec))
+		pagevec_lru_move_fn(pvec, lru_cold_fn, NULL);
+}
+#endif
+
 /*
  * Drain pages out of the cpu's pagevecs.
  * Either "cpu" is the current CPU, and preemption has already been
