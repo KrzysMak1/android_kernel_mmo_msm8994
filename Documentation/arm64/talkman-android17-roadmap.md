@@ -1461,6 +1461,66 @@ successful partition scanning, not a response to failure. Historical
 board evidence is cold card detection, not live hotplug or a
 measured R2 physical FAT32 mount. No card/host storage operated on.
 
+### Draft #44: actual ION UAPI export destination and Qualcomm layout
+
+[Draft #44](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/44),
+commit `27e350ee417819bc6e7f57552ae3bd6c6cf152ee`, public tree
+`4bf3880a8f4cd3a8b3780b5e567830bdc519dd82`, stacks directly on #43.
+This is a genuine host-side build packaging correction, not a
+runtime kernel or new ION operation. Exact #43 custom
+INSTALL_HDR_PATH made headers_install report success while
+putting its staging ION dependencies in unintended sibling
+objtree/usr instead of the selected root. The generated wrapper
+then failed to compile for both ARM/ARM64. Using the existing
+local Kbuild destination-y override fixes the requested export.
+No actual UAPI file content, ioctl number, driver, product config,
+permissions or runtime change.
+
+Default pristine and corrected default/custom header installs
+and actual GCC + official Android Clang compile PASS for both
+ABIs. Per ABI all 792 installed header paths and SHA-256 contents
+are identical to pristine default, and actual test objects are
+byte-identical per ABI across baseline default and both corrected
+styles. No misplaced nested staging files in fresh custom exports.
+The included standalone host regression script itself completed
+all four runs. Independent source/evidence review confirmed actual
+files. Historical board uses default KERNEL_OBJ/usr/include, so
+this is not evidence that the actual stock R2 HAL build is
+unblocked. No mmo rebuild or Android runtime is implied.
+
+Separately, original public Qualcomm donor private_handle_t at
+[exact historical source](https://github.com/LineageOS/android_hardware_qcom_display/blob/bce1c8a57eb18150f50313093550ff32e7cf84a1/msm8994/libgralloc/gralloc_priv.h)
+compiled with actual R2 libhardware, libcutils, graphics and NDK
+API37 target headers. Actual compiler record dumps show both
+ARM64/AArch32 native_handle 12 bytes, private_handle 112 bytes,
+alignment 8, 2 ordered FDs + 23 integer slots; all field offsets
+equal, including fd12, metadata fd16, size28, offset32,
+base40, metadata offset48, gpuaddr56, format64, widths68/72,
+producer/consumer usage84/88, backing_store96, metadata base104.
+This is an important wire layout prerequisite for the candidate
+32-bit camera provider, not an actual buffer transport, allocation,
+cache-coherency, import/free, protected access or display test.
+The stock R2 Mapper4+ selection remains a separate provider
+blocker. Its device API condition uses real ro.build.version.sdk
+and the inherited public CP4A flag is enabled read-only; old
+Talkman shipping API metadata does not change this. No version,
+policy, gralloc or provider workaround.
+
+### Conditional newer native-service process creation
+
+Exact R2 includes a real native-service Zygote provider which calls
+clone3 without a fallback on that native path. #44 retains old
+ordinary clone/fork/waitid and lacks the newer full clone3 ABI.
+Public native-framework flags are enabled, but ordinary managed
+apps use managed Zygote; the identified image decoder sandbox
+stock consumer is conditional on a separate default-disabled HWUI
+flag. This is a genuine omitted capability for that native-service
+path, not a demonstrated stock baseline managed-app boot failure.
+A real complete clone3 backport needs architecture thread-copy,
+versioned arguments and process/PID-fd lifetime semantics, not
+advertising a one-shape implementation. No patch or runtime
+experiment in this area.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
