@@ -1391,6 +1391,37 @@ predicate-based exchange of known nonsecret values, thread-local
 storage and join. This is native C++ runtime behavior, not ART,
 vendor camera scheduling, performance or Android boot.
 
+An additional genuine R2 `libsync/sync.c` test uses the real
+Android API37 static Bionic rather than the earlier static Musl.
+A separate exact #43 clean generic test configuration adds only
+the software synchronization test requirements (not the product
+config, which keeps SW_SYNC_USER disabled). Actual generic
+Image SHA-256
+`cf9ec1654a18d7bb592f71fdca83aad3fbe7ae55ec9b1d67048763117dd0a4a1`.
+Exact #37 fixture four distinct processes, both ABI and both
+merge-first/info-first orders, verify owned synthetic point counts
+0/2 pending, 1/2 pending and 2/2 signaled, ordinary polling and
+legacy-to-modern info timestamps; all passed. No hardware fences,
+GPU or actual display. Existing kernel path, not a feature patch.
+
+A concrete camera provider architectural boundary remains.
+Historical public Talkman packages an AArch32 vendor camera HAL 3.2
+and declares legacy HIDL provider 2.4 passthrough, alongside
+its actual historical 32-bit cameraserver override. Stock R2
+cameraserver is built for the primary ABI, 64-bit on this ARM64
+product, and cannot directly load the old 32-bit module. The exact
+R2 genuine binderized legacy 32-bit provider target
+`android.hardware.camera.provider@2.4-service` (distinct from
+the `_64` target) exists and could own the real A32 module in its
+vendor process with ordinary hwbinder framework communication.
+This is a candidate source architecture, not a built or selected
+service. The historical vendor module also directly links
+system-only libcamera_client while R2 does not declare a vendor
+variant; resolving the real supported dependency remains necessary.
+No replacement camera HAL, placeholder, renumber or policy change
+is proposed. Preserve exact existing camera quality/calibration
+and actual hardware test gates.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
