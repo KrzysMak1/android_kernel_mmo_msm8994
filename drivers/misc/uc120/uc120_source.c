@@ -166,6 +166,7 @@ void uc120_source_attach(struct uc120_core *c, bool cable)
 		return;
 	}
 	c->vbus_on = true;
+	c->vbus_low = false;
 	c->usb_seen = 0;
 	c->verified = c->ops->now_ms(c->ctx);
 	c->ops->sleep_ms(c->ctx, 100);
@@ -180,6 +181,22 @@ void uc120_source_attach(struct uc120_core *c, bool cable)
 	uc120_source_check(c);
 	if (c->vbus_on && uc120_mode(c) >= UC120_MODE_PD)
 		uc120_pd_source(c);
+}
+
+static bool uc120_vbus_collapsed(struct uc120_core *c, int uv)
+{
+	unsigned long now;
+
+	if (uv >= UC120_VBUS_MIN_UV) {
+		c->vbus_low = false;
+		return false;
+	}
+	now = c->ops->now_ms(c->ctx);
+	if (!c->vbus_low) {
+		c->vbus_low = true;
+		c->low_since = now;
+	}
+	return (u32)(now - c->low_since) >= UC120_VBUS_LOW_MS;
 }
 
 /* every step while we drive VBUS */
@@ -212,6 +229,8 @@ void uc120_source_check(struct uc120_core *c)
 		 * telling the two apart, so this errs towards off.
 		 */
 		why = "external power";
+	else if (uc120_vbus_collapsed(c, uv))
+		why = "VBUS not held up";
 	if (!why)
 		return;
 	uc120_log(c, "VBUS off: %s (%d uV, usb present %d)\n", why, uv, v);

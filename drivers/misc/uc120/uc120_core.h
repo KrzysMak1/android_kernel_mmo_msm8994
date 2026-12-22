@@ -69,6 +69,9 @@
 #define UC120_INPUT_MA_MAX	1500
 #define UC120_VSAFE0V_UV	800000
 #define UC120_VBUS_MAX_UV	5500000
+/* below this for so long the boost does not hold VBUS: short or overload */
+#define UC120_VBUS_MIN_UV	4400000
+#define UC120_VBUS_LOW_MS	300
 #define UC120_HW_TRIES		30
 #define UC120_SOURCE_FAULTS	3
 #define UC120_INT_ROUNDS	4
@@ -185,6 +188,8 @@ struct uc120_core {
 	int attach_rp;
 	bool blocked;		/* no VBUS until the next detach */
 	bool off_failed;	/* the boost would not switch off */
+	bool vbus_low;		/* USBIN under UC120_VBUS_MIN_UV ... */
+	unsigned long low_since;	/* ... since then, ms */
 	int source_faults;
 	int usb_seen;		/* devices on our port at the last look */
 	unsigned long verified;	/* ms, the sink was last known to be there */
