@@ -1605,6 +1605,59 @@ runtime vendor tags, full product Soong integration, actual device,
 camera quality or hardware PASS. Public device checkout unchanged.
 This is meaningful source eligibility, not completion of camera port.
 
+### Draft #46: real optional evdev BOOTTIME and queue semantics
+
+[Draft #46](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/46)
+`c2ccc36d8bf01f1f8d6bd05af344ae0968877574`, exact #45 parent, default
+off and built-in ARM64 evdev only. Authentic upstream BOOTTIME selector
+aac8bcf1 and follow-ups for sequence-protected conversion, pending queue
+reset, empty queue and same-clock handling. Existing MONOTONIC batch
+sample and real sequence-protected sleep offset are used, with existing
+REALTIME/default-MONOTONIC and legacy old↔old queue behavior preserved.
+Only BOOT-involving pending queue transitions reset unread events under
+existing lock, insert one SYN_DROPPED before next complete packet; no
+marker for empty/same-clock requests and no changes elsewhere. Existing
+vendor last-complete-packet wake accounting source-reviewed, not tested
+with physical suspend. Genuine R2 EventHub requests BOOTTIME on ordinary
+evdev SENSOR class. Actual Talkman direct sensor HAL already timestamps
+BOOTTIME; no claimed onboard sensor failure.
+
+Same actual API37 Bionic A32/A64 private synthetic own one-button UHID
+test on pristine #45 and candidate OFF/ON: default and explicit mono
+same batch, REAL correct range, invalid ID rejected, pending old↔old
+retained; baseline/OFF BOOT EINVAL, ON accepts. Both BOOT-involving
+pending transition directions produce exactly one marker then the new
+packet, other opens unchanged, duplicate and empty switch no marker.
+Exact own scan output and lifecycle/QMP pass. 14 previous normal
+regressions plus actual #45 available memory dual ABI pass on ON.
+Both full stock and opt-in mmo builds passed, only one option, 17 module
+paths and exact both ordered FDT bytes preserved. No nonzero suspend
+offset measured and no actual phone, hardware, Android product or boot.
+
+### Real additional camera public C-loader and official support objects
+
+All six real public mmcamera, seven mmjpeg and one qomx C TUs compiled
+unchanged for genuine API37 ARM32, verified actual msm8992 board flags
+(including JPEG pipeline/concurrency=1), with byte-identical selected
+additional CAF kernel exports of media/sensor/V4L2 headers. Real 14-C
+partial link exports camera_open/jpeg_open/jpegdec_open/OMX_Init.
+Combined previous 22-TU partial and actual 14 C TUs plus three actual
+vendor helpers: SHA256
+`650303bb12af745296ff08432f4411d2be2cc040bb8e90cc5e54caf0780858d4`,
+227 remaining references. Actual stock source qdMetaData and R2 real
+Fence, libutils, C metadata, native_handle, libsync, logging, properties,
+trace support also compiled/partially linked privately, no fake.
+No daemon, JPEG plugin, shared HAL or native provider ran. Public codec
+plugins are dynamically loaded; compile alone does not establish them.
+
+Important ABI gate: real platform R2 clang prebuilts
+`f2a51799…/clang-r596125/android_libc++/platform/arm/include/c++/v1/__config_site`
+officially sets `std::__1`, while the existing API37 NDK preflight objects
+use actual `std::__ndk1`. The two cannot be mixed into final vendor product;
+need coherent genuine R2 platform vendor toolchain and actual Soong
+variants, not symbol renaming or stub shared libraries. All physical
+camera, provider, ION, gralloc, tag and feature gates remain.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
