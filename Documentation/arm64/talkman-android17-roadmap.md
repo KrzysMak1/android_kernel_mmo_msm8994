@@ -373,6 +373,14 @@ image digests were unchanged. This tested ordinary bare-kernel
 read behavior only; on-device partitions, writes and journal
 recovery, FUSE/sdcardfs, and the future working-set exit/ownership
 logic were not tested. No product, device or policy change.
+
+Ordered ext4 baseline on the same exact clean QEMU Image used a
+new synthetic volume. A normal create/write, file fsync, rename,
+directory fsync and clean unmount completed in data=ordered mode.
+A second boot mounted the disk with host-enforced read-only
+access, read back the exact renamed file and unmounted cleanly.
+No crash replay, device write, encrypted storage, pressure, or
+future mapping-exit/reclaim behavior was tested.
 [PR #25](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/25)
 adds the genuine network-order socket protocol field, as a single
 read-only 32-bit UAPI access backed by a zero-extended kernel scalar.
