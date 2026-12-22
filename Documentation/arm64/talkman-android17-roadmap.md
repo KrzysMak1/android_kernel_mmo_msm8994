@@ -382,6 +382,35 @@ access, read back the exact renamed file and unmounted cleanly.
 No crash replay, device write, encrypted storage, pressure, or
 future mapping-exit/reclaim behavior was tested.
 
+### Event wait and VFAT through #34
+
+[Draft #33](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/33)
+adds genuine optional `epoll_pwait2` at canonical syscall 441 on ARM64 and
+AArch32. Android 17 r2 Bionic calls the entry point directly. Disabled
+or unpatched guests return `ENOSYS`; earlier syscall slots are unchanged.
+Isolated enabled guests passed the ordinary eventfd readiness, timeout
+and temporary signal-mask cases on both ABIs. The separate cumulative QEMU
+tree passed an ordinary own-child exit through `pidfd_open` and
+`epoll_pwait2` on both ABIs. No SELinux policy, boot gate, defconfig,
+vendor driver, device-tree, or Android settings are changed.
+
+[Draft #34](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/34)
+backports the upstream VFAT `time_offset` parser range ±1440 minutes.
+Android 17 r2 vold can generate +840 minutes for UTC+14, previously
+rejected by this kernel's ±720 bound. Exact standalone and cumulative
+ARM64 QEMU guests with a host-enforced read-only synthetic VFAT disk
+accepted +840 and ±1440 with the correct timestamp deltas, rejected
+±1441 and left ordinary old offsets and all disk bytes unchanged. This
+does not exercise Android vold, encryption, or phone storage.
+
+The full combined [#34 experiment](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/tree/experiment/talkman-310-integration-34)
+is commit `7aebf7f086b494d268b4b6468c3ea50892eb7296` and tree
+`44a16558c6d84a3202a15c7f360859a8133f8b59`. The real mmo product
+target linked 17 modules and preserved both DTB payloads byte for byte.
+Cumulative bare QEMU passed the VFAT and both-ABI fd tests. These are
+build and isolated normal-path test gates, not an Android image,
+device-parity result, or authorization to flash.
+
 ### Storage userspace boundary
 
 The public Talkman [runtime fstab](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/rootdir/etc/fstab.talkman#L13-L27)
