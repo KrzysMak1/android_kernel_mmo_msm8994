@@ -1,0 +1,24 @@
+Host-side legacy ION headers_install regression
+==============================================
+
+Use a disposable build workspace with make, Python 3 and actual ARM64/ARM
+GCC-compatible cross compilers. This test never boots a kernel, opens a
+physical device, allocates ION memory or issues an ioctl. The deliberately
+old vendor ION ABI is only compiled from the sanitized exported headers.
+
+Example from the kernel tree (compilers must exist):
+
+  CC_A64=aarch64-linux-gnu-gcc CC_A32=arm-linux-gnueabihf-gcc \
+  CFLAGS_A32='-march=armv7-a -mfloat-abi=hard -mfpu=vfpv3-d16' \
+  bash tools/testing/selftests/ion/talkman-headers-install.sh "$PWD"
+
+Both default and explicit custom INSTALL_HDR_PATH are tested in fresh
+object directories for each ABI. The wrappers and two nested staging
+headers must reside in the selected destination, with no misplaced ION
+headers in the custom tree's sibling usr directory. Every installed
+public header file path and digest must be identical across the two
+styles. The default tree's native allocation structure layout differs
+by ABI (32 bytes AArch64, 20 ARM) as it did before this export fix.
+
+The original kernel defect is in install destination, not ION runtime.
+This does not validate real allocator, gralloc, VINTF or Android build.
