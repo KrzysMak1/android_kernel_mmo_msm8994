@@ -1713,6 +1713,50 @@ no manual alias, no actual assembled ueventd/libcutils test. Existing
 product ASHMEM already enabled. No new kernel patch for these confirmed
 ordinary capabilities.
 
+### Additional physical-facing ABI and removable-storage gates
+
+Exact #46 opt-in actual mmo vmlinux SHA256
+`b72a24044abba3a68b7fda3f8bd3b65856f0b1429821d7697f95629d10d26f43`
+DWARF was read for compiled ARM64 kernel compat V4L2 and sensor init
+structures. Real API37 A32 Bionic compile with actual selected CAF
+exported headers generated constant-object records SHA
+`0c7fa22b2a5e12ff189d782289f02ad14ef7ed791340afe0af79eae63d6adb8d`.
+14 actual struct sizes, 89 top-level member offsets, all 16 actual
+public camera loader ioctl command encodings and relevant two CAF
+payload extents match. v4l2_buffer compat68, plane60, event128,
+format204, sensor init compat180, media device/entity fixed256 bytes;
+CAF format overlay52 B fits actual raw field200 and pix_mp compat
+copy192, actual event payload64. Independent Astra read exact compiled
+stock kernel DWARF and actual A32 public C-loader call immediates also
+confirm command layouts. Stock camera/media/UAPI source unchanged
+between #42 and #46. Actual front/rear discovery depends on the real
+sensor driver media entity flags/group and loader decoding; source
+bridge exists, no camera module probe/order/hardware validation.
+No actual ioctl or device, pointer/USERPTR copy/lifetime/ION/daemon
+or closed ISP commands, image capture or calibration proven.
+
+R2 vold uses BLKGETSIZE64 for ordinary removable capacity, gptfdisk
+also uses logical/physical sectors. Actual API37 Bionic A64/A32
+readers on one tiny read-only RAM-backed private guest loop of known
+1048576 bytes verify BLKSSZGET=512, BLKPBSZGET=512 and full real
+64-bit count, including A32's different ioctl encoding and cleared
+nonzero preseeded high word. No actual vold, partition discovery,
+physical card or host disk. Separately genuine official dosfstools/mtools
+created an owned FAT32 regular 64 MiB image with known long filename
+and actual read-only fsck success; same #46 generic ON in isolated
+guest mounted it via its own loop with vfat utf8=1,shortname=mixed,
+time_offset=0. Both Bionic ABIs read known file, created own long-name
+file, wrote/fsync/renamed, set/read known even FAT mtime, unmounted
+and remounted read-only, verified both file contents and timestamps.
+No physical slot/SD, stock vold fsck/partition tooling, hotplug,
+exFAT or hardware claim. Existing FAT32 kernel support verified.
+
+In addition actual R2 TinyALSA API37 static both ABI synthetic Dummy
+Master Volume stereo read/set one channel/read/restored exact
+original verified; no actual microphone/loudspeaker/hardware.
+All these are proofs of existing functionality, not new kernel
+patches or completed system.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
