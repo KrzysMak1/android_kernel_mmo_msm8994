@@ -407,7 +407,14 @@ struct sock {
 	int			(*sk_backlog_rcv)(struct sock *sk,
 						  struct sk_buff *skb);
 	void                    (*sk_destruct)(struct sock *sk);
+#ifdef CONFIG_TALKMAN_SOCK_COOKIE
+	atomic64_t		sk_cookie;	/* Full sockets only; zero until read. */
+#endif
 };
+
+#ifdef CONFIG_TALKMAN_SOCK_COOKIE
+u64 sock_gen_cookie(struct sock *sk);
+#endif
 
 /*
  * SK_CAN_REUSE and SK_NO_REUSE on a socket mean that the socket is OK

@@ -116,7 +116,7 @@ int inet_sk_diag_fill(struct sock *sk, struct inet_connection_sock *icsk,
 	r->idiag_retrans = 0;
 
 	r->id.idiag_if = sk->sk_bound_dev_if;
-	sock_diag_save_cookie(sk, r->id.idiag_cookie);
+	sock_diag_save_full_cookie(sk, r->id.idiag_cookie);
 
 	r->id.idiag_sport = inet->inet_sport;
 	r->id.idiag_dport = inet->inet_dport;
@@ -338,7 +338,13 @@ struct sock *inet_diag_find_one_icsk(struct net *net,
 	if (!sk)
 		return ERR_PTR(-ENOENT);
 
+#ifdef CONFIG_TALKMAN_SOCK_COOKIE
+	if (sk->sk_state != TCP_TIME_WAIT ?
+	    sock_diag_check_full_cookie(sk, req->id.idiag_cookie) :
+	    sock_diag_check_cookie(sk, req->id.idiag_cookie)) {
+#else
 	if (sock_diag_check_cookie(sk, req->id.idiag_cookie)) {
+#endif
 		/* NOTE: forward-ports should use sock_gen_put(sk) instead. */
 		if (sk->sk_state == TCP_TIME_WAIT)
 			inet_twsk_put((struct inet_timewait_sock *)sk);

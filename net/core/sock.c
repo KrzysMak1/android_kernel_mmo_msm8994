@@ -980,6 +980,29 @@ void cred_to_ucred(struct pid *pid, const struct cred *cred,
 }
 EXPORT_SYMBOL_GPL(cred_to_ucred);
 
+#ifdef CONFIG_TALKMAN_SOCK_COOKIE
+static atomic64_t sock_cookie_gen = ATOMIC64_INIT(0);
+
+u64 sock_gen_cookie(struct sock *sk)
+{
+	u64 cookie = atomic64_read(&sk->sk_cookie);
+
+	while (!cookie) {
+		u64 new = atomic64_inc_return(&sock_cookie_gen);
+
+		/* Zero is uninitialized; all ones is the SOCK_DIAG wildcard. */
+		if (!new || new == U64_MAX)
+			continue;
+
+		cookie = atomic64_cmpxchg(&sk->sk_cookie, 0, new);
+		if (!cookie)
+			cookie = new;
+	}
+
+	return cookie;
+}
+#endif
+
 int sock_getsockopt(struct socket *sock, int level, int optname,
 		    char __user *optval, int __user *optlen)
 {
@@ -989,6 +1012,9 @@ int sock_getsockopt(struct socket *sock, int level, int optname,
 		int val;
 		struct linger ling;
 		struct timeval tm;
+#ifdef CONFIG_TALKMAN_SOCK_COOKIE
+		u64 cookie;
+#endif
 	} v;
 
 	int lv = sizeof(int);
@@ -1217,6 +1243,15 @@ int sock_getsockopt(struct socket *sock, int level, int optname,
 		v.val = sk->sk_max_pacing_rate;
 		break;
 
+#ifdef CONFIG_TALKMAN_SOCK_COOKIE
+	case SO_COOKIE:
+		lv = sizeof(v.cookie);
+		if (len < lv)
+			return -EINVAL;
+		v.cookie = sock_gen_cookie(sk);
+		break;
+#endif
+
 	default:
 		return -ENOPROTOOPT;
 	}
@@ -1259,6 +1294,11 @@ static void sock_copy(struct sock *nsk, const struct sock *osk)
 
 	memcpy(&nsk->sk_dontcopy_end, &osk->sk_dontcopy_end,
 	       osk->sk_prot->obj_size - offsetof(struct sock, sk_dontcopy_end));
+
+#ifdef CONFIG_TALKMAN_SOCK_COOKIE
+	/* The new full socket must not inherit its parent's identity. */
+	atomic64_set(&nsk->sk_cookie, 0);
+#endif
 
 #ifdef CONFIG_SECURITY_NETWORK
 	nsk->sk_security = sptr;
@@ -1305,6 +1345,9 @@ static struct sock *sk_prot_alloc(struct proto *prot, gfp_t priority,
 		sk = kmalloc(prot->obj_size, priority);
 
 	if (sk != NULL) {
+#ifdef CONFIG_TALKMAN_SOCK_COOKIE
+		atomic64_set(&sk->sk_cookie, 0);
+#endif
 		kmemcheck_annotate_bitfield(sk, flags);
 
 		if (security_sk_alloc(sk, family, priority))

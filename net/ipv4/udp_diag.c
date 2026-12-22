@@ -59,7 +59,7 @@ static int udp_dump_one(struct udp_table *tbl, struct sk_buff *in_skb,
 	if (sk == NULL)
 		goto out_nosk;
 
-	err = sock_diag_check_cookie(sk, req->id.idiag_cookie);
+	err = sock_diag_check_full_cookie(sk, req->id.idiag_cookie);
 	if (err)
 		goto out;
 

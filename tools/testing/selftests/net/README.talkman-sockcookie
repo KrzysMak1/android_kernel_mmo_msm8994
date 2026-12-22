@@ -1,0 +1,35 @@
+Talkman full-socket SO_COOKIE regression
+========================================
+
+The optional CONFIG_TALKMAN_SOCK_COOKIE target retains the canonical
+SOL_SOCKET/SO_COOKIE number and fixed-width u64 value for file-backed
+full sockets on ARM64, including AArch32 compat. It reports the same
+nonzero, non-wildcard identity through their normal socket diagnostic
+interfaces. Request and TIME_WAIT diagnostic classes retain their
+legacy behavior; this patch does not change LSM/access checks or add
+BPF helpers. The option defaults off and requires ARM64. The main
+Talkman kernel defconfig is untouched.
+
+Use a disposable ARM64 QEMU guest with AArch32 compat, loopback and
+built-in INET/TCP diagnostics. Do not run this init on a live phone or
+attach a network adapter. Cross-compile the test as ordinary static
+ARM64 and ARMv7 EABI programs using this kernel's installed UAPI
+headers and a test libc. The recorded test used GCC and static musl.
+Place the native binary at /init and compat binary at /arm-client.
+Normal positive checks use only their own UDP and localhost TCP
+sockets. Tests cover duplicate/first-reader identity, separate/new
+owned sockets, the inherited listener versus accepted child, and an
+exact own TCP SOCK_DIAG query matching SO_COOKIE. Never infer Android
+sepolicy, another process's traffic, a BPF helper, or hardware from
+a synthetic guest pass.
+
+With the option enabled, both must print GREEN PASS and the
+pair marker. With it disabled (or on the unpatched baseline), option 57
+is normally unavailable; add the empty file /expect-off to the test
+initramfs when checking the expected STOCK OFF markers. QEMU may quit
+via its management interface after the pair marker. Run both cases
+with no physical NIC or external traffic.
+
+Upstream ABI and identity references: 5daab9db7b65df87da26fd8cfa695fb9546a1ddb
+and 33cf7c90fe2f97afb1cadaa0cfb782cb9d1b9ee2. This scope uses typed full-
+socket diag calls; it does not import the newer request socket layout.

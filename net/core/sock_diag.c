@@ -32,6 +32,32 @@ void sock_diag_save_cookie(void *sk, __u32 *cookie)
 }
 EXPORT_SYMBOL_GPL(sock_diag_save_cookie);
 
+#ifdef CONFIG_TALKMAN_SOCK_COOKIE
+void sock_diag_save_full_cookie(struct sock *sk, __u32 *cookie)
+{
+	u64 id = sock_gen_cookie(sk);
+
+	cookie[0] = lower_32_bits(id);
+	cookie[1] = upper_32_bits(id);
+}
+EXPORT_SYMBOL_GPL(sock_diag_save_full_cookie);
+
+int sock_diag_check_full_cookie(struct sock *sk, __u32 *cookie)
+{
+	__u32 actual[2];
+
+	if (cookie[0] == INET_DIAG_NOCOOKIE && cookie[1] == INET_DIAG_NOCOOKIE)
+		return 0;
+
+	sock_diag_save_full_cookie(sk, actual);
+	if (cookie[0] != actual[0] || cookie[1] != actual[1])
+		return -ESTALE;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(sock_diag_check_full_cookie);
+#endif
+
 int sock_diag_put_meminfo(struct sock *sk, struct sk_buff *skb, int attrtype)
 {
 	u32 mem[SK_MEMINFO_VARS];

@@ -126,7 +126,7 @@ static int sk_diag_fill(struct sock *sk, struct sk_buff *skb, struct unix_diag_r
 	rep->udiag_state = sk->sk_state;
 	rep->pad = 0;
 	rep->udiag_ino = sk_ino;
-	sock_diag_save_cookie(sk, rep->udiag_cookie);
+	sock_diag_save_full_cookie(sk, rep->udiag_cookie);
 
 	if ((req->udiag_show & UDIAG_SHOW_NAME) &&
 	    sk_diag_dump_name(sk, skb))
@@ -257,7 +257,7 @@ static int unix_diag_get_exact(struct sk_buff *in_skb,
 	if (sk == NULL)
 		goto out_nosk;
 
-	err = sock_diag_check_cookie(sk, req->udiag_cookie);
+	err = sock_diag_check_full_cookie(sk, req->udiag_cookie);
 	if (err)
 		goto out;
 

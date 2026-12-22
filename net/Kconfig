@@ -45,6 +45,15 @@ config COMPAT_NETLINK_MESSAGES
 
 menu "Networking options"
 
+config TALKMAN_SOCK_COOKIE
+	bool "Talkman full socket SO_COOKIE compatibility"
+	depends on ARM64
+	help
+	  Allow SOL_SOCKET/SO_COOKIE on full sockets and report the same
+	  identity through their existing socket diagnostic interfaces.
+	  Request and TIME_WAIT socket diagnostics retain their legacy
+	  identity. This does not enable BPF socket cookie helpers.
+
 source "net/packet/Kconfig"
 source "net/unix/Kconfig"
 source "net/xfrm/Kconfig"
