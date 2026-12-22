@@ -1,0 +1,35 @@
+Talkman ALSA UAPI smoke test
+===========================
+
+This standalone test checks the kernel control and PCM ABI on a synthetic
+ALSA Dummy card. It checks control enumeration and 48 kHz stereo S16_LE
+interleaved PCM playback and capture through ordinary ioctls. Playback
+passes zeros and capture is from the synthetic card; this is not a test of
+signal content, audio quality, a Lumia, or an Android audio HAL.
+
+Use a disposable ARM64 QEMU guest with AArch32 compatibility and devtmpfs.
+For audio, enable SOUND, SND, SND_DRIVERS and SND_DUMMY in its temporary QEMU
+build config; SND_PCM is selected automatically. Do not edit the device
+defconfig, introduce a hardware sound card, or attach a host audio backend.
+The test refuses PCM operations unless control card 0 reports "Dummy".
+The guest needs /dev/snd/controlC0, pcmC0D0p and pcmC0D0c normally populated
+by devtmpfs for the built-in Dummy driver.
+
+Choose ARM64 and ARMv7 EABI Linux compilers with a static libc and use
+this source file with that toolchain's public ALSA UAPI headers:
+
+    $CC_A64 -std=gnu99 -O2 -Wall -Wextra -Werror -static \
+        -o alsa-uapi-a64 talkman-alsa-uapi.c
+    $CC_A32 -std=gnu99 -O2 -Wall -Wextra -Werror -static \
+        -o alsa-uapi-a32 talkman-alsa-uapi.c
+
+The recorded cross-ABI check used the exported Android 17 R2 Bionic
+sound/asound.h, with a static test libc. To reproduce that header choice,
+place it at PATH/sound/asound.h and add -I PATH to both compiler commands.
+It is intentionally not bundled:
+https://android.googlesource.com/platform/bionic/+/1e1721d77f0129d8c097bc7a745c65cece499ae1/libc/kernel/uapi/sound/asound.h
+
+Place both binaries in the same disposable guest and run them separately,
+limiting each run to a few seconds. Each must print the three PASS lines
+(control, PCM playback and PCM capture) and exit 0. No Android policy,
+audio service, codec, DSP, calibration file, or phone is used.
