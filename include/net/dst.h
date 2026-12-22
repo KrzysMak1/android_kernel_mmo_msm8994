@@ -293,6 +293,36 @@ static inline void skb_dst_copy(struct sk_buff *nskb, const struct sk_buff *oskb
 }
 
 /**
+ * dst_hold_safe - take a reference on a dst if possible
+ * @dst: pointer to dst entry
+ *
+ * An uncached entry whose count reached zero is already queued for
+ * destruction and must not be used again. Call under rcu_read_lock().
+ */
+static inline bool dst_hold_safe(struct dst_entry *dst)
+{
+	if (dst->flags & DST_NOCACHE)
+		return atomic_inc_not_zero(&dst->__refcnt);
+	dst_hold(dst);
+	return true;
+}
+
+/**
+ * skb_dst_force_safe - makes sure skb dst is refcounted, or drops it
+ * @skb: buffer
+ */
+static inline void skb_dst_force_safe(struct sk_buff *skb)
+{
+	if (skb_dst_is_noref(skb)) {
+		struct dst_entry *dst = skb_dst(skb);
+
+		if (!dst_hold_safe(dst))
+			dst = NULL;
+		skb->_skb_refdst = (unsigned long)dst;
+	}
+}
+
+/**
  * skb_dst_force - makes sure skb dst is refcounted
  * @skb: buffer
  *
