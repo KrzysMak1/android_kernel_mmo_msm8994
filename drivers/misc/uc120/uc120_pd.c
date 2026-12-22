@@ -248,8 +248,6 @@ static bool uc120_swap_allowed(struct uc120_core *c)
 			PD_SWAP_HOLDOFF_MS);
 }
 
-static void uc120_handle_msg(struct uc120_core *c, struct uc120_msg *m);
-
 /* Source_Capabilities as sink: ask for object 1, always 5 V */
 static void uc120_sink_request(struct uc120_core *c, struct uc120_msg *caps)
 {
@@ -290,19 +288,30 @@ static void uc120_sink_request(struct uc120_core *c, struct uc120_msg *caps)
 	uc120_apply_limit(c);
 	uc120_log(c, "PD sink contract 5 V %d mA, source %08x\n", ma, pdo);
 
-	if (!c->pd.dfp && c->p->dr_swap) {
-		/* give the dock time to swap by itself, then ask */
-		while (!c->pd.dfp && uc120_recv(c, &m, 300) > 0)
-			uc120_handle_msg(c, &m);
-		if (!c->pd.dfp && uc120_pd_alive(c) &&
-		    !uc120_send(c, PD_CTRL_DR_SWAP, NULL, 0)) {
-			rc = uc120_wait_ctrl(c, &m, 100);
-			if (rc > 0 && msg_is(&m, PD_CTRL_ACCEPT, false))
-				uc120_become_dfp(c);
-			else
-				uc120_log(c, "DR_Swap refused (%d)\n", rc);
-		}
+	/*
+	 * Give the dock time to swap by itself, then ask: from
+	 * uc120_pd_run(), this function is called from the message handler.
+	 */
+	if (!c->pd.dfp && c->p->dr_swap && !c->pd.dr_asked) {
+		c->pd.dr_asked = true;
+		c->pd.dr_ask = true;
+		c->pd.dr_at = c->ops->now_ms(c->ctx);
 	}
+}
+
+static void uc120_ask_dr_swap(struct uc120_core *c)
+{
+	struct uc120_msg m;
+	int rc;
+
+	if (c->pd.dfp || c->state != ST_SINK || !c->pd.contract ||
+	    !uc120_pd_alive(c) || uc120_send(c, PD_CTRL_DR_SWAP, NULL, 0))
+		return;
+	rc = uc120_wait_ctrl(c, &m, 100);
+	if (rc > 0 && msg_is(&m, PD_CTRL_ACCEPT, false))
+		uc120_become_dfp(c);
+	else
+		uc120_log(c, "DR_Swap refused (%d)\n", rc);
 }
 
 /* messages while PD is on */
@@ -455,6 +464,8 @@ static void uc120_pd_hard_reset(struct uc120_core *c)
 			(c->ops->now_ms(c->ctx) + PD_GRACE_MS) | 1;
 		uc120_host_stop(c);
 		c->pd.dfp = false;
+		c->pd.dr_asked = false;
+		c->pd.dr_ask = false;
 		uc120_set_role(c, 0, ROLE_DFP);
 		uc120_apply_limit(c);
 		return;
@@ -492,5 +503,10 @@ void uc120_pd_run(struct uc120_core *c)
 		if (uc120_recv(c, &m, 0) <= 0)
 			break;
 		uc120_handle_msg(c, &m);
+	}
+	if (c->pd.on && c->pd.dr_ask &&
+	    (u32)(c->ops->now_ms(c->ctx) - c->pd.dr_at) >= UC120_DR_SWAP_MS) {
+		c->pd.dr_ask = false;
+		uc120_ask_dr_swap(c);
 	}
 }

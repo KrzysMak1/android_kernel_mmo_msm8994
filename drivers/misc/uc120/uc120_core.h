@@ -76,6 +76,7 @@
 #define UC120_SOURCE_FAULTS	3
 #define UC120_INT_ROUNDS	4
 #define UC120_MSG_Q		8
+#define UC120_DR_SWAP_MS	300
 #define UC120_FRAME		40
 
 struct uc120_params {
@@ -153,6 +154,9 @@ struct uc120_pd {
 	int hard_resets;
 	unsigned long swap_failed;	/* ms, 0 = never */
 	unsigned long vbus_grace;	/* ms, partner VBUS rising */
+	bool dr_asked;		/* as sink: DR_Swap wanted once ... */
+	bool dr_ask;		/* ... still to be sent ... */
+	unsigned long dr_at;	/* ... UC120_DR_SWAP_MS after this */
 };
 
 struct uc120_core {

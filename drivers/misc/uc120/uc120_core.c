@@ -590,6 +590,8 @@ int uc120_core_step(struct uc120_core *c)
 			c->ops->watchdog(c->ctx, true);
 		return 100;
 	}
+	if (c->pd.dr_ask)
+		return 100;
 	return c->state == ST_DETACHED ? 1000 : 500;
 
 fail:
