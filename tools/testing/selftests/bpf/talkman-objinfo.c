@@ -215,7 +215,7 @@ static void len_tests(int fd, int pfd, uint32_t map_id)
 	a.info.bpf_fd = fd;
 	a.info.info = PTR(&buf);
 	a.info.info_len = sizeof(buf.info);
-	EXPECT_ERR(syscall(__NR_bpf, BPF_OBJ_GET_INFO_BY_FD, &a, 8), EINVAL);
+	EXPECT_ERR(syscall(__NR_bpf, BPF_OBJ_GET_INFO_BY_FD, &a, 8), EFAULT);
 	CHECK(syscall(__NR_bpf, BPF_OBJ_GET_INFO_BY_FD, &a, 16) == 0);
 	a.log_level = 1; /* outside the info command's 16-byte request */
 	EXPECT_ERR(cmd(BPF_OBJ_GET_INFO_BY_FD, &a), EINVAL);
