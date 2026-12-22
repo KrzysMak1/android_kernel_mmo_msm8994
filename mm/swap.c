@@ -873,6 +873,25 @@ void __pagevec_lru_add(struct pagevec *pvec, enum lru_list lru)
 EXPORT_SYMBOL(__pagevec_lru_add);
 
 /**
+ * pagevec_remove_exceptionals - compact a vector before page-only operations
+ * @pvec: vector containing pages and opaque exceptional entries
+ *
+ * Keep ordinary pages in their existing order and adjust the count. The
+ * vector does not hold a page reference for an exceptional entry.
+ */
+void pagevec_remove_exceptionals(struct pagevec *pvec)
+{
+	int i, j;
+
+	for (i = 0, j = 0; i < pagevec_count(pvec); i++) {
+		struct page *page = pvec->pages[i];
+		if (!radix_tree_exceptional_entry(page))
+			pvec->pages[j++] = page;
+	}
+	pvec->nr = j;
+}
+
+/**
  * pagevec_lookup - gang pagecache lookup
  * @pvec:	Where the resulting pages are placed
  * @mapping:	The address_space to search
