@@ -1,6 +1,6 @@
 config USB_TYPEC_UC120
 	bool "Microsoft UC120 USB Type-C PHY (Lumia 950 / 950 XL)"
-	depends on SPI && OF && REGULATOR && POWER_SUPPLY
+	depends on SPI && OF && REGULATOR && POWER_SUPPLY && USB
 	depends on THERMAL_QPNP_ADC_TM || SENSORS_QPNP_ADC_VOLTAGE
 	default n
 	help

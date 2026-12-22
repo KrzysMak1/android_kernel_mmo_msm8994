@@ -37,6 +37,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
+#include <linux/usb.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
@@ -47,6 +48,7 @@
 
 static struct uc120_params params = {
 	.max_input_ma = UC120_INPUT_MA_MAX,
+	.source_recheck_s = 30,
 	.present_fault = true,
 };
 
@@ -118,6 +120,9 @@ module_param_named(vbus_switch, params.vbus_switch, bool, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(vbus_switch, "drive PMI8994 GPIO 5 high while source, as Windows (unconfirmed)");
 module_param_named(present_fault, params.present_fault, bool, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(present_fault, "VBUS off when the charger reports external power while source");
+module_param_named(source_recheck_s, params.source_recheck_s, uint,
+		   S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(source_recheck_s, "mode 3: VBUS off and detect again after this long without a USB device, 0 = never");
 module_param_named(pr_swap, params.pr_swap, bool, S_IRUGO | S_IWUSR);
 module_param_named(ask_pr_swap, params.ask_pr_swap, bool, S_IRUGO | S_IWUSR);
 module_param_named(dr_swap, params.dr_swap, bool, S_IRUGO | S_IWUSR);
@@ -410,6 +415,45 @@ static int uc120_op_host_charge(void *ctx, int ma)
 	return rc;
 }
 
+/* USB devices on the port of the dwc3 controller, the root hub not counted */
+static atomic_t uc120_usb_count = ATOMIC_INIT(0);
+
+static bool uc120_on_our_port(struct usb_device *udev)
+{
+	struct device *d;
+
+	if (!udev->parent)
+		return false;		/* a root hub */
+	for (d = udev->bus->controller; d; d = d->parent)
+		if (d->of_node && of_device_is_compatible(d->of_node,
+							  "qcom,dwc-usb3-msm"))
+			return true;
+	return false;
+}
+
+static int uc120_usb_notify(struct notifier_block *nb, unsigned long action,
+			    void *data)
+{
+	if ((action != USB_DEVICE_ADD && action != USB_DEVICE_REMOVE) ||
+	    !uc120_on_our_port(data))
+		return NOTIFY_DONE;
+	if (action == USB_DEVICE_ADD)
+		atomic_inc(&uc120_usb_count);
+	else
+		atomic_dec(&uc120_usb_count);
+	uc120_wake();
+	return NOTIFY_OK;
+}
+
+static struct notifier_block uc120_usb_nb = {
+	.notifier_call = uc120_usb_notify,
+};
+
+static int uc120_op_usb_devices(void *ctx)
+{
+	return atomic_read(&uc120_usb_count);
+}
+
 static void uc120_op_sleep_ms(void *ctx, int ms)
 {
 	msleep(ms);
@@ -450,6 +494,7 @@ static const struct uc120_ops uc120_ops = {
 	.vconn_supply	= uc120_op_vconn_supply,
 	.set_host	= uc120_op_set_host,
 	.host_charge	= uc120_op_host_charge,
+	.usb_devices	= uc120_op_usb_devices,
 	.watchdog	= uc120_op_watchdog,
 	.sleep_ms	= uc120_op_sleep_ms,
 	.delay_us	= uc120_op_delay_us,
@@ -570,6 +615,7 @@ static int uc120_probe(struct spi_device *spi)
 		return PTR_ERR(uc->thread);
 	}
 	uc120_dev = uc;
+	usb_register_notify(&uc120_usb_nb);
 	uc120_wake();
 	dev_info(&spi->dev, "UC120 Type-C PHY, mode %u\n", params.mode);
 	return 0;
@@ -593,6 +639,7 @@ static int uc120_remove(struct spi_device *spi)
 {
 	struct uc120 *uc = spi_get_drvdata(spi);
 
+	usb_unregister_notify(&uc120_usb_nb);
 	uc120_quiesce(uc, "remove");
 	uc120_op_vconn_supply(uc, false);
 	if (uc->switch_gpio >= 0) {

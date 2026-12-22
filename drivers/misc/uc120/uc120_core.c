@@ -101,16 +101,15 @@ int uc120_set_ctrl(struct uc120_core *c, u8 set, u8 clr)
 
 /* ---- events ---- */
 
-void uc120_poll(struct uc120_core *c)
+/* what one read of UC120_INT said; false when the PHY did not answer */
+static bool uc120_events(struct uc120_core *c, int s)
 {
-	int s = uc120_rd(c, UC120_INT), s1, r7, ev, code, len;
+	int s1, r7, ev, code, len;
 
-	if (s <= 0)
-		return;
 	if (s & 0x03) {
 		s1 = uc120_rd(c, UC120_STATUS);
 		if (s1 < 0)
-			return;
+			return false;
 		code = s1 >> 5;
 		len = s1 & 0x1f;
 		if ((s & 2) && (code == 0 || code == 7) && len >= 2 &&
@@ -133,7 +132,7 @@ void uc120_poll(struct uc120_core *c)
 		ev = (s >> 2) & 0xf;
 		r7 = uc120_rd(c, UC120_CONN);
 		if (r7 < 0)
-			return;
+			return false;
 		c->rp = (r7 >> 4) & 3;
 		if (ev)
 			c->orient = (r7 & 0x40) ? 2 : 1;
@@ -167,7 +166,25 @@ void uc120_poll(struct uc120_core *c)
 		uc120_log(c, "int %02x conn %02x: event %d, rp %d, CC%d\n",
 			  s, r7, ev, c->rp, c->orient);
 	}
-	uc120_wr(c, UC120_INT, 0xff);
+	return true;
+}
+
+/*
+ * Acknowledge only the bits that were read, so that an event arriving in
+ * between (a detach while a message is being handled) is still there, and
+ * read again. Should the write leave the register as it was, clear it all.
+ */
+void uc120_poll(struct uc120_core *c)
+{
+	int s, prev = 0, i;
+
+	for (i = 0; i < UC120_INT_ROUNDS; i++) {
+		s = uc120_rd(c, UC120_INT);
+		if (s <= 0 || !uc120_events(c, s))
+			return;
+		uc120_wr(c, UC120_INT, s == prev ? 0xff : s);
+		prev = s;
+	}
 }
 
 /* ---- input current ---- */
@@ -255,6 +272,40 @@ static void uc120_detach(struct uc120_core *c)
 	uc120_set_role(c, 0, ROLE_SOURCE | ROLE_DFP | ROLE_VCONN |
 		       ROLE_VBUS_IN);
 	uc120_log(c, "detached\n");
+}
+
+/*
+ * No register of the PHY is known to say "a sink is still there", so a lost
+ * detach event would leave VBUS on a bare connector. While we are the source
+ * the partner shows itself by a USB device on our port: when that goes away,
+ * or none shows up for source_recheck_s, VBUS goes off and the PHY has to
+ * report the sink again.
+ */
+static void uc120_source_presence(struct uc120_core *c)
+{
+	unsigned long now;
+	int n;
+
+	if (c->state != ST_SOURCE || !c->vbus_on || c->off_failed ||
+	    c->pd.swapping)
+		return;
+	now = c->ops->now_ms(c->ctx);
+	n = c->ops->usb_devices(c->ctx);
+	if (n < 0)
+		n = 0;
+	if (n >= c->usb_seen) {
+		c->usb_seen = n;
+		if (n) {
+			c->verified = now;
+			return;
+		}
+		if (!c->p->source_recheck_s ||
+		    (u32)(now - c->verified) / 1000 < c->p->source_recheck_s)
+			return;
+	}
+	uc120_log(c, "%s: checking the sink is still there\n",
+		  n < c->usb_seen ? "USB device gone" : "no USB device");
+	uc120_detach(c);
 }
 
 static void uc120_attach_sink(struct uc120_core *c)
@@ -530,6 +581,7 @@ int uc120_core_step(struct uc120_core *c)
 		uc120_pd_run(c);
 	if (c->io_err)
 		goto fail;
+	uc120_source_presence(c);
 	uc120_apply_limit(c);
 	uc120_host_update(c);
 	if (c->vbus_on) {

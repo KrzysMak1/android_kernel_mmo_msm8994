@@ -28,7 +28,11 @@
 /* registers: one SPI frame per access, command byte reg << 3 | write */
 #define UC120_TX_CMD		0	/* write: length starts TX */
 #define UC120_STATUS		1	/* rx length [4:0], status [7:5] */
-#define UC120_INT		2	/* events, write 0xff to clear */
+/*
+ * Events. Windows writes 0xff back after handling; whether a write clears the
+ * bits written (assumed) or everything is not documented.
+ */
+#define UC120_INT		2
 #define UC120_INT_MASK		3
 #define UC120_CTRL		4
 #define  CTRL_IRQ_EN		BIT(0)
@@ -67,6 +71,7 @@
 #define UC120_VBUS_MAX_UV	5500000
 #define UC120_HW_TRIES		30
 #define UC120_SOURCE_FAULTS	3
+#define UC120_INT_ROUNDS	4
 #define UC120_MSG_Q		8
 #define UC120_FRAME		40
 
@@ -80,6 +85,7 @@ struct uc120_params {
 	bool ask_pr_swap;		/* ask a powered partner to charge us */
 	bool dr_swap;			/* as sink, ask for the host role */
 	unsigned int max_input_ma;
+	unsigned int source_recheck_s;	/* 0: no periodic check */
 	u8 cal[10];
 };
 
@@ -109,6 +115,8 @@ struct uc120_ops {
 	int (*set_host)(void *ctx, bool on);
 	/* charge current while host on the partner's VBUS, -1: as before */
 	int (*host_charge)(void *ctx, int ma);
+	/* devices enumerated on our USB port, the root hub not counted */
+	int (*usb_devices)(void *ctx);
 	/* VBUS goes off unless this is called again within a few seconds */
 	void (*watchdog)(void *ctx, bool on);
 	void (*sleep_ms)(void *ctx, int ms);
@@ -178,6 +186,8 @@ struct uc120_core {
 	bool blocked;		/* no VBUS until the next detach */
 	bool off_failed;	/* the boost would not switch off */
 	int source_faults;
+	int usb_seen;		/* devices on our port at the last look */
+	unsigned long verified;	/* ms, the sink was last known to be there */
 
 	struct uc120_pd pd;
 

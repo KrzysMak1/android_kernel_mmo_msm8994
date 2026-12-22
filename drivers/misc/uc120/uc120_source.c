@@ -166,6 +166,8 @@ void uc120_source_attach(struct uc120_core *c, bool cable)
 		return;
 	}
 	c->vbus_on = true;
+	c->usb_seen = 0;
+	c->verified = c->ops->now_ms(c->ctx);
 	c->ops->sleep_ms(c->ctx, 100);
 	if (uc120_gone(c)) {
 		uc120_vbus_drop(c);
