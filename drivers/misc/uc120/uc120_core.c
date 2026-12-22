@@ -640,10 +640,14 @@ void uc120_core_suspend(struct uc120_core *c)
 	c->suspended = true;
 	if (!c->active || !c->hw_ok)
 		return;
-	if (c->state == ST_SOURCE || c->vbus_on || c->host_on)
+	if (c->state == ST_SOURCE || c->vbus_on || c->host_on) {
+		bool blocked = c->blocked;
+
 		uc120_detach(c);
-	else
+		c->blocked = blocked;	/* a fault is not slept off */
+	} else {
 		uc120_apply_limit(c);
+	}
 	c->io_err = false;
 }
 
