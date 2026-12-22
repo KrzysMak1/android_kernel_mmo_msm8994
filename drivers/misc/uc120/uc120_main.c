@@ -27,6 +27,7 @@
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/kthread.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -464,9 +465,10 @@ static void uc120_op_delay_us(void *ctx, int us)
 	usleep_range(us, us + us / 4 + 10);
 }
 
-static unsigned long uc120_op_now_ms(void *ctx)
+/* not jiffies_to_msecs(): that wraps five minutes after boot */
+static u32 uc120_op_now_ms(void *ctx)
 {
-	return jiffies_to_msecs(jiffies);
+	return (u32)ktime_to_ms(ktime_get());
 }
 
 static void uc120_op_log(void *ctx, const char *fmt, ...)

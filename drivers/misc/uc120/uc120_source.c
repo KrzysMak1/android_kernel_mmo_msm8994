@@ -185,7 +185,7 @@ void uc120_source_attach(struct uc120_core *c, bool cable)
 
 static bool uc120_vbus_collapsed(struct uc120_core *c, int uv)
 {
-	unsigned long now;
+	u32 now;
 
 	if (uv >= UC120_VBUS_MIN_UV) {
 		c->vbus_low = false;

@@ -83,6 +83,8 @@
 #define UC120_PD_STEP_MS	10000
 #define UC120_PD_STEP_MSGS	32
 #define UC120_DR_SWAP_MS	300
+/* after a power role swap: how long VBUS may be missing */
+#define UC120_GRACE_MS		1500
 #define UC120_FRAME		40
 
 struct uc120_params {
@@ -131,7 +133,11 @@ struct uc120_ops {
 	void (*watchdog)(void *ctx, bool on);
 	void (*sleep_ms)(void *ctx, int ms);
 	void (*delay_us)(void *ctx, int us);
-	unsigned long (*now_ms)(void *ctx);
+	/*
+	 * Monotonic milliseconds, wrapping. Only ever compare by the time
+	 * passed: (u32)(now - then).
+	 */
+	u32 (*now_ms)(void *ctx);
 	void (*log)(void *ctx, const char *fmt, ...)
 		__attribute__((format(printf, 2, 3)));
 };
@@ -158,11 +164,13 @@ struct uc120_pd {
 	bool swapping;		/* power role swap: Type-C events are noise */
 	bool hard_reset_rx;
 	int hard_resets;
-	unsigned long swap_failed;	/* ms, 0 = never */
-	unsigned long vbus_grace;	/* ms, partner VBUS rising */
+	bool swap_failed;	/* a PR_Swap went wrong ... */
+	u32 swap_failed_at;	/* ... then */
+	bool vbus_grace;	/* partner VBUS rising ... */
+	u32 vbus_grace_at;	/* ... since then */
 	bool dr_asked;		/* as sink: DR_Swap wanted once ... */
 	bool dr_ask;		/* ... still to be sent ... */
-	unsigned long dr_at;	/* ... UC120_DR_SWAP_MS after this */
+	u32 dr_at;		/* ... UC120_DR_SWAP_MS after this */
 };
 
 struct uc120_core {
@@ -173,7 +181,7 @@ struct uc120_core {
 	bool active;		/* mode > 0: clock and interrupt on */
 	bool suspended;
 	bool abort;		/* set without the lock: stop waiting */
-	unsigned long step_start;	/* ms ... */
+	u32 step_start;		/* ms ... */
 	int step_msgs;		/* ... and PD messages of this step */
 	bool hw_ok;		/* PHY initialised and answering */
 	bool dumped;
@@ -202,10 +210,10 @@ struct uc120_core {
 	bool blocked;		/* no VBUS until the next detach */
 	bool off_failed;	/* the boost would not switch off */
 	bool vbus_low;		/* USBIN under UC120_VBUS_MIN_UV ... */
-	unsigned long low_since;	/* ... since then, ms */
+	u32 low_since;		/* ... since then, ms */
 	int source_faults;
 	int usb_seen;		/* devices on our port at the last look */
-	unsigned long verified;	/* ms, the sink was last known to be there */
+	u32 verified;		/* ms, the sink was last known to be there */
 
 	struct uc120_pd pd;
 

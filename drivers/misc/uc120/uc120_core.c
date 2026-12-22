@@ -283,7 +283,7 @@ static void uc120_detach(struct uc120_core *c)
  */
 static void uc120_source_presence(struct uc120_core *c)
 {
-	unsigned long now;
+	u32 now;
 	int n;
 
 	if (c->state != ST_SOURCE || !c->vbus_on || c->off_failed ||
@@ -336,7 +336,8 @@ static void uc120_vbus_in(struct uc120_core *c)
 		return;
 	/* power role swap: the charger has not seen the new VBUS yet */
 	if (!present && c->pd.vbus_grace &&
-	    (long)(c->pd.vbus_grace - c->ops->now_ms(c->ctx)) > 0)
+	    (u32)(c->ops->now_ms(c->ctx) - c->pd.vbus_grace_at) <
+			UC120_GRACE_MS)
 		return;
 	uc120_log(c, "external VBUS %s\n", present ? "on" : "off");
 	if (present) {

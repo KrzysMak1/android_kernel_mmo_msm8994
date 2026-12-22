@@ -35,7 +35,6 @@
 
 #define PD_SRC_CAP_TRIES	25
 #define PD_SWAP_HOLDOFF_MS	30000
-#define PD_GRACE_MS		1500
 
 static int msg_hdr(const struct uc120_msg *m)
 {
@@ -63,10 +62,12 @@ static bool msg_is(const struct uc120_msg *m, int type, bool data)
 
 void uc120_pd_reset(struct uc120_core *c)
 {
-	unsigned long failed = c->pd.swap_failed;
+	bool failed = c->pd.swap_failed;
+	u32 at = c->pd.swap_failed_at;
 
 	memset(&c->pd, 0, sizeof(c->pd));
 	c->pd.swap_failed = failed;
+	c->pd.swap_failed_at = at;
 }
 
 /* from uc120_poll(): a message is waiting in the RX FIFO */
@@ -123,7 +124,7 @@ static bool uc120_pd_alive(struct uc120_core *c)
 static int uc120_send(struct uc120_core *c, u16 hdr, const u32 *dos, int nd)
 {
 	int len = 2 + 4 * nd, i, try;
-	unsigned long end;
+	u32 start;
 
 	/* PD 2.0, our data role (bit 5) and power role (bit 8) */
 	hdr |= 0x0040 | (c->pd.dfp ? 0x0020 : 0) |
@@ -142,9 +143,9 @@ static int uc120_send(struct uc120_core *c, u16 hdr, const u32 *dos, int nd)
 		}
 		if (uc120_xfer(c, len + 1) || uc120_wr(c, UC120_TX_CMD, len))
 			return -EIO;
-		end = c->ops->now_ms(c->ctx) + 25;
+		start = c->ops->now_ms(c->ctx);
 		while (c->pd.tx_status < 0 && !c->io_err &&
-		       (long)(end - c->ops->now_ms(c->ctx)) > 0) {
+		       (u32)(c->ops->now_ms(c->ctx) - start) < 25) {
 			c->ops->delay_us(c->ctx, 300);
 			uc120_poll(c);
 		}
@@ -159,7 +160,7 @@ static int uc120_send(struct uc120_core *c, u16 hdr, const u32 *dos, int nd)
 
 static int uc120_recv(struct uc120_core *c, struct uc120_msg *m, int ms)
 {
-	unsigned long end = c->ops->now_ms(c->ctx) + ms;
+	u32 start = c->ops->now_ms(c->ctx);
 
 	for (;;) {
 		if (!uc120_pd_alive(c))
@@ -170,7 +171,7 @@ static int uc120_recv(struct uc120_core *c, struct uc120_msg *m, int ms)
 			c->step_msgs++;
 			return 1;
 		}
-		if ((long)(end - c->ops->now_ms(c->ctx)) <= 0)
+		if ((u32)(c->ops->now_ms(c->ctx) - start) >= (u32)ms)
 			return 0;
 		c->ops->delay_us(c->ctx, 500);
 		uc120_poll(c);
@@ -184,7 +185,7 @@ static int uc120_recv(struct uc120_core *c, struct uc120_msg *m, int ms)
 static int uc120_wait_msg(struct uc120_core *c, struct uc120_msg *m, int type,
 			  bool data, int ms)
 {
-	unsigned long start = c->ops->now_ms(c->ctx);
+	u32 start = c->ops->now_ms(c->ctx);
 	int left, rc;
 
 	for (;;) {
@@ -200,12 +201,11 @@ static int uc120_wait_msg(struct uc120_core *c, struct uc120_msg *m, int type,
 /* the next control message within ms; data messages are skipped */
 static int uc120_wait_ctrl(struct uc120_core *c, struct uc120_msg *m, int ms)
 {
-	unsigned long end = c->ops->now_ms(c->ctx) + ms;
-	long left;
-	int rc;
+	u32 start = c->ops->now_ms(c->ctx);
+	int left, rc;
 
 	for (;;) {
-		left = (long)(end - c->ops->now_ms(c->ctx));
+		left = ms - (int)(u32)(c->ops->now_ms(c->ctx) - start);
 		if (left <= 0)
 			return 0;
 		rc = uc120_recv(c, m, left);
@@ -256,7 +256,8 @@ static void uc120_pr_swap_to_sink(struct uc120_core *c, bool asked)
 	c->state = ST_SINK;
 	c->pd.contract = false;
 	c->pd.sink_ma = 0;
-	c->pd.vbus_grace = (c->ops->now_ms(c->ctx) + PD_GRACE_MS) | 1;
+	c->pd.vbus_grace = true;
+	c->pd.vbus_grace_at = c->ops->now_ms(c->ctx);
 	if (uc120_send(c, PD_CTRL_PS_RDY, NULL, 0))
 		goto fail;
 	rc = uc120_wait_msg(c, &m, PD_CTRL_PS_RDY, false, 600); /* tPSSourceOn */
@@ -267,7 +268,8 @@ static void uc120_pr_swap_to_sink(struct uc120_core *c, bool asked)
 fail:
 	/* without VBUS from the partner, uc120_vbus_in() detaches us */
 	uc120_log(c, "power role swap failed (%d)\n", rc);
-	c->pd.swap_failed = c->ops->now_ms(c->ctx) | 1;
+	c->pd.swap_failed = true;
+	c->pd.swap_failed_at = c->ops->now_ms(c->ctx);
 	if (c->state == ST_SOURCE)
 		c->ev_detach = true;
 out:
@@ -281,7 +283,7 @@ static bool uc120_swap_allowed(struct uc120_core *c)
 {
 	return c->p->pr_swap && c->state == ST_SOURCE && c->pd.contract &&
 	       (!c->pd.swap_failed ||
-		(long)(c->ops->now_ms(c->ctx) - c->pd.swap_failed) >
+		(u32)(c->ops->now_ms(c->ctx) - c->pd.swap_failed_at) >
 			PD_SWAP_HOLDOFF_MS);
 }
 
@@ -400,8 +402,7 @@ static void uc120_handle_msg(struct uc120_core *c, struct uc120_msg *m)
 static void uc120_ask_pr_swap(struct uc120_core *c)
 {
 	struct uc120_msg m;
-	unsigned long start;
-	u32 pdo;
+	u32 start, pdo;
 	int left, rc;
 
 	if (!c->p->ask_pr_swap || !uc120_swap_allowed(c) ||
@@ -498,8 +499,8 @@ static void uc120_pd_hard_reset(struct uc120_core *c)
 	c->pd.qh = c->pd.qt;
 	if (c->state == ST_SINK) {
 		/* the source takes VBUS away for a moment and starts over */
-		c->pd.vbus_grace =
-			(c->ops->now_ms(c->ctx) + PD_GRACE_MS) | 1;
+		c->pd.vbus_grace = true;
+		c->pd.vbus_grace_at = c->ops->now_ms(c->ctx);
 		uc120_host_stop(c);
 		c->pd.dfp = false;
 		c->pd.dr_asked = false;
