@@ -336,6 +336,12 @@ existing call sites into a built-in helper. Ordinary tmpfs
 and reviewed private sparse-page fixtures passed, and the
 `CONFIG_SHMEM=n` image linked. No active swap or typed shadow
 entries were generated; real refault remains unimplemented.
+[PR #31](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/31)
+adds only internal occupied slot observation under the existing
+writer serialization, with no callers or address output.
+A private validated tree and no-swap QEMU checks passed.
+It adds no ownership, node-retirement machinery, shadow data,
+or refault counters.
 [PR #25](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/25)
 adds the genuine network-order socket protocol field, as a single
 read-only 32-bit UAPI access backed by a zero-extended kernel scalar.
