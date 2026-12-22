@@ -1200,6 +1200,74 @@ Exact R2 libsync retains a legacy fence fallback verified earlier;
 normal touchscreen uses CLOCK_MONOTONIC already supported. Actual
 SurfaceFlinger, HALs, on-device rendering and hardware remain untested.
 
+### Authentic Android API37 userspace startup blocked on #42
+
+The exact R2 TinyALSA v2 library source
+[23f505e9](https://android.googlesource.com/platform/external/tinyalsa_new/+/23f505e9e9550524a21b6188850a2bdafd0a6117)
+was compiled and statically linked without modifications, using the
+actual pinned R2 platform Clang/LLD r596125 (22.0.2) and official
+NDK r30 API37 static Bionic (the official NDK ALSA UAPI header
+matches the exact platform R2 Bionic public header byte for byte).
+Both ARM64 and AArch32 executables are genuine static Android API37
+ELFs with no interpreter or dynamic dependencies. This is not a
+complete R2 Soong product or installed audio service.
+
+On exact #42 clean generic ALSA Dummy (see previous image digest),
+the ARM64 fixture terminated in Bionic startup without entering
+the audio test. An independent no-library minimal API37 program
+on each ABI printed no main marker and aborted in startup with the
+same mandatory MADV_WIPEONFORK error. The second PID1 harness remained
+alive, recorded both child abort statuses and exited QEMU cleanly.
+This proves a real startup dependency, not an audio incompatibility.
+The exact R2 platform [Bionic source](https://android.googlesource.com/platform/bionic/+/1e1721d77f0129d8c097bc7a745c65cece499ae1/libc/upstream-openbsd/android/include/arc4random.h#57)
+also requires successful WIPEONFORK in its ordinary initialization;
+actual stock shared R2 executable remains untested.
+
+A real, protective kernel implementation is being assessed from the
+[official ChromiumOS 3.10 backport](https://chromium.googlesource.com/chromiumos/third_party/kernel/+/ca6ad94e109c66045d75d6a432fdfc64244102b0)
+and its necessary [upstream lazy-anon correction](https://github.com/torvalds/linux/commit/93949bb21b52aae924fd26f9775c8655dd9e885e).
+The earlier donor alone is not suitable. Ordinary owned nonsecret
+memory fixtures show the existing kernel rejects the unimplemented
+advice on both ABIs and retains normal fork behavior. Any new
+protected fork behavior must be real and verified, not a bypass;
+no runtime Bionic, randomness, policy or version changes. No
+candidate has yet been published or validated.
+
+### Ordinary allocation, removable storage and sensors
+
+The exact #42 isolated generic kernel passed mode-0 preallocation
+and aligned PUNCH_HOLE|KEEP_SIZE on owned tmpfs files in both ABI
+tests: all unaffected bytes and logical size preserved on reopen.
+The separately created synthetic ext4 image copied into guest-only
+RAM and mounted with ordered data mode passed native allocation
+and writes, but returned EOPNOTSUPP for aligned hole punching.
+The vendor tree explicitly disables ext4 punch-hole; leave that
+disabled path unchanged. Actual R2
+[NativeLibraryHelper](https://android.googlesource.com/platform/frameworks/base/+/008444ab4b0b846a884dcbe6de97d8d5cd4e7451/core/jni/com_android_internal_content_NativeLibraryHelper.cpp#262)
+treats that operation as optional space saving, logging failure
+while completing installation. This is neither physical storage
+testing nor proof of an Android install. No AArch32 ext4 result.
+Existing FAT32 removable-media support is a distinct ordinary path;
+stock [vold](https://android.googlesource.com/platform/system/vold/+/acd816a6c5b84cc0db29a5d86bc4f70d1a7fa208/model/PublicVolume.cpp#114)
+mounts according to detected filesystem and never silently converts
+exFAT to FAT32. No maintained compatible 3.10 exFAT donor established;
+no unsafe driver transplant. MediaProvider libfuse already falls back
+from missing descriptor clone ioctl.
+
+Historical Talkman Sensors HIDL 1.0 passthrough and native device
+ABI1.3 remain candidates in the R2 sensor wrapper source. Actual
+same #42 Talkman FDT has enabled I2C bus aliases 4/7 and Hall
+gpio-keys; legacy module directly uses I2C_RDWR and its own
+CLOCK_BOOTTIME, and Hall state via EVIOCGSW, not sensor-class
+EventHub clocks. No mandatory missing ordinary kernel UAPI found.
+The historic v27 report lists awake accelerometer/gyro/magnetic/
+pressure/lux/proximity operation, not calibration or step counter
+parity. The old APDS proximity backend advertises WAKE_UP but polls
+in userspace; no real suspend wake interrupt was established. R2
+requires a real wake variant for default proximity, so keep that
+capability limitation visible rather than claiming wake behavior.
+No sensor HAL replacement, device test or protection changes.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
