@@ -11,7 +11,9 @@ Changes, and nothing else:
    and loses BAM and bus sharing, as in the tested Lumia 950 XL node;
  * its pins TLMM 53-56 use function 2, as the Windows PEP of this phone
    sets SPI10 (the 950 XL uses function 3 on 53/54);
- * the charger gets qcom,otg-without-usbid.
+ * the charger gets qcom,otg-without-usbid;
+ * usb-otg-switch, the regulator on PMI8994 GPIO 5, gets a phandle so that
+   the new node can refer to it.
 
 usage: make-talkman-usbc-dtb.py <dtc> <in.dtb> <out.dtb>
 """
@@ -63,6 +65,24 @@ gpio = prop(spi, "qcom,gpio-mosi")[0]	# the GPIO controller of TLMM
 new_ph = "0x%x" % (max(int(x, 16) for x in
                        re.findall(r"phandle = <(0x[0-9a-f]+)>;", text)) + 1)
 
+# the pinned DTB already has the VBUS switch as a fixed regulator, which
+# claims the pin: go through it rather than asking for the GPIO
+s, e, ind = node("usb-otg-switch")
+sw = text[s:e]
+once(r'regulator-name = "usb_otg_vreg";', sw)
+once(r'gpio = <%s 0x05 0x00>;|gpio = <%s 0x5 0x0>;' % (pmi_gpio, pmi_gpio), sw)
+once(r'status = "ok(ay)?";', sw)
+if "phandle" in sw:
+    die("usb-otg-switch already has a phandle")
+new_ph2 = "0x%x" % (int(new_ph, 16) + 1)
+last = sw.rindex("\n" + ind + "};")
+sw = sw[:last] + "\n%s\tlinux,phandle = <%s>;\n%s\tphandle = <%s>;" % (
+    ind, new_ph2, ind, new_ph2) + sw[last:]
+text = text[:s] + sw + text[e:]
+
+s, e, ind = node("spi@f9966000")	# moved by the above
+spi = text[s:e]
+
 # --- the PHY in place of the MTP child ---------------------------------------
 child = once(r"\n\t+lattice,spi-usb@0 \{\n.*?\n\t+\};\n", spi)
 uc = [
@@ -75,7 +95,7 @@ uc = [
     "qcom,usbin-vadc = <%s>;" % vadc,
     "vbus-supply = <%s>;" % vbus,
     "vconn-supply = <%s>;" % vconn,
-    "microsoft,vbus-switch-gpio = <%s 5 0x00>;" % pmi_gpio,
+    "vbus-switch-supply = <%s>;" % new_ph2,
 ]
 uc_node = "\n%s\tuc120@0 {\n%s%s\t};\n" % (
     ind, "".join("%s\t\t%s\n" % (ind, p) for p in uc), ind)

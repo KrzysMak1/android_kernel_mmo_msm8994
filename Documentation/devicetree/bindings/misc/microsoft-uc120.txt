@@ -12,8 +12,8 @@ Optional properties:
   enabled.
 - vbus-supply: the OTG boost. Without it VBUS is never enabled.
 - vconn-supply: 5 V behind VCONN, used only with the "vconn" parameter
-- microsoft,vbus-switch-gpio: pin Windows drives high while source, used
-  only with the "vbus_switch" parameter
+- vbus-switch-supply: regulator of the VBUS switch on PMI8994 GPIO 5, which
+  Windows enables while source. Used only with the "vbus_switch" parameter
 - microsoft,calibration: 10 bytes written to the PHY registers at init,
   measured for this unit. Without them (here or in the "calibration"
   parameter) nominal values are written and the input current is left alone.
@@ -30,5 +30,5 @@ Example (Lumia 950):
 		qcom,usbin-vadc = <&pmi8994_vadc>;
 		vbus-supply = <&smbcharger_charger_otg>;
 		vconn-supply = <&pmi8994_boost_5v>;
-		microsoft,vbus-switch-gpio = <&pmi8994_gpios 5 0>;
+		vbus-switch-supply = <&usb_otg_switch>;
 	};

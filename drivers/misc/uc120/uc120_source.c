@@ -48,29 +48,34 @@ static const char *uc120_vbus_refuse(struct uc120_core *c)
 }
 
 /* boost off and nothing else: no SPI, so it works with a dead PHY */
+/* the boost and, where it is used, the switch behind it */
 void uc120_vbus_drop(struct uc120_core *c)
 {
 	int rc;
 
-	if (!c->vbus_on)
+	if (!c->vbus_on && !c->switch_on)
 		return;
-	rc = c->ops->vbus_set(c->ctx, false);
-	if (rc) {
-		/* retried every step, and left to the watchdog */
-		uc120_log(c, "VBUS off failed: %d\n", rc);
-		c->off_failed = true;
-		return;
+	if (c->vbus_on) {
+		rc = c->ops->vbus_set(c->ctx, false);
+		if (rc) {
+			/* retried every step, and left to the watchdog */
+			uc120_log(c, "VBUS off failed: %d\n", rc);
+			c->off_failed = true;
+		} else {
+			c->off_failed = false;
+			c->vbus_on = false;
+		}
 	}
-	c->off_failed = false;
-	c->vbus_on = false;
-	c->ops->watchdog(c->ctx, false);
+	/* also beside a boost that stays on: it cuts the connector off */
+	if (c->switch_on && !c->ops->vbus_switch(c->ctx, false))
+		c->switch_on = false;
+	if (!c->vbus_on && !c->switch_on)
+		c->ops->watchdog(c->ctx, false);
 }
 
 void uc120_source_off(struct uc120_core *c)
 {
 	uc120_vbus_drop(c);
-	if (c->switch_on && !c->ops->vbus_switch(c->ctx, false))
-		c->switch_on = false;
 	if (c->vconn_on) {
 		if (!c->ops->vconn_supply(c->ctx, false))
 			c->vconn_on = false;
@@ -151,13 +156,6 @@ void uc120_source_attach(struct uc120_core *c, bool cable)
 		c->vconn_on = true;
 		uc120_set_role(c, ROLE_VCONN, 0);
 	}
-	if (c->p->vbus_switch) {
-		if (c->ops->vbus_switch(c->ctx, true)) {
-			uc120_source_abort(c, "VBUS switch GPIO");
-			return;
-		}
-		c->switch_on = true;
-	}
 	c->ops->sleep_ms(c->ctx, 100);
 	if (uc120_gone(c)) {
 		if (!c->io_err)
@@ -172,6 +170,18 @@ void uc120_source_attach(struct uc120_core *c, bool cable)
 		return;
 	}
 	c->ops->watchdog(c->ctx, true);
+	/*
+	 * Only now: the supply of the switch takes the charger input down,
+	 * the look above would see less with it on.
+	 */
+	if (c->p->vbus_switch) {
+		if (c->ops->vbus_switch(c->ctx, true)) {
+			c->ops->watchdog(c->ctx, false);
+			uc120_source_abort(c, "VBUS switch");
+			return;
+		}
+		c->switch_on = true;
+	}
 	if (c->ops->vbus_set(c->ctx, true)) {
 		c->ops->watchdog(c->ctx, false);
 		uc120_source_abort(c, "OTG boost");
