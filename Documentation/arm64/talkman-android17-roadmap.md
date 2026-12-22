@@ -355,6 +355,15 @@ integration tree `e553fd80871ed6369ff5efca8d883bff43ed8d23` (QEMU
 Image SHA-256 `cac9a470f082e1373c208977b9c9630a032911c9def0b55564891b3ca256e385`)
 passed tmpfs, program readonly and process/memory fd regressions.
 Neither real swap nor working-set refault is established.
+
+### Combined product through #32
+
+The [exact clean source](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/commit/469afb32f37772028afb6c8e7b84ab73819f6c97)
+(tree `e553fd80871ed6369ff5efca8d883bff43ed8d23`) passed full opt-in
+mmo with all 17 modules. `Image.gz-dtb` was 9,013,535 bytes,
+SHA-256 `d11a9748032943bc01ecaf3c612a34d9f330506e14bf998fcb193b1e82bdcb2b`.
+Both respective stock/opt-in configs, module paths and both DTBs
+matched the previous product. Neither image was booted on a phone.
 [PR #25](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/25)
 adds the genuine network-order socket protocol field, as a single
 read-only 32-bit UAPI access backed by a zero-extended kernel scalar.
