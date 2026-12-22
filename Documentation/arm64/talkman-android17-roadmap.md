@@ -1327,6 +1327,63 @@ fallback namespace or manually simulated APEX is not proof of
 stock R2 activation. Keep dynamic ordinary process runtime as a
 separate test on a genuine authorized matching Android product/VM.
 
+### Additional genuine API37 Bionic library checks after #43
+
+The successful actual static NDK r30 API37 process startup enables
+further real library checks, separate from previous Musl fixtures
+and from the unbuilt Android product. All use exact #43 optional ON
+generic Image `4d9da7882fc9624e054ca5a930d7e40448ad47756fed630c6e4fcfe4ccf2cb99`,
+no NIC, physical device, host volume or passthrough. Both ABI
+clients run as unprivileged user on their own guest RAM scratch.
+
+- Actual Bionic ordinary file metadata and watch fixture: mkdirat,
+  openat, fstatat/fstat, data readback/inode identity, utimensat
+  known timestamp, readdir, inotify create/close/delete and ordinary
+  Unix socketpair plus poll all PASS on both ABI. The first test
+  harness omitted standard guest devtmpfs; using the real normal
+  kernel-populated guest devtmpfs fixed that setup error with the
+  same executables and kernel, without any random/kernel/permission
+  change. This is native libc, not Java or MediaProvider execution.
+- Actual Bionic normal timerfd/epoll_pwait2: ordinary CLOCK_MONOTONIC
+  and CLOCK_BOOTTIME relative expiration, readiness, read and
+  disarm, finite empty timeout, both ABI PASS. No privileged alarm,
+  clock setting, real wakeup, RTC or Android AlarmManager test.
+- Actual unchanged R2 camera_metadata source, exact authentic five
+  R2 logging writer-closure source files, verified official Bionic
+  and static libc++ archives: four ARM64/AArch32 API37 static ELFs
+  linked real logging symbols from their source objects, not a
+  wrapper or an SDK stub. Both ABI typed synthetic BYTE/INT64/FLOAT[4]
+  reads, missing tag, clone independence and append ownership passed;
+  compact synthetic 120-byte public packet ARM64-to-AArch32 and
+  AArch32-to-ARM64 both passed. The previous synthetic Musl test is
+  now complemented with genuine Bionic execution. No logd delivery,
+  product HAL/CameraProvider, image, live metadata or camera quality
+  claim. This is an existing functionality test, no new kernel patch.
+
+Separately, stock R2 Java NIO metadata and directory paths source use
+regular stat/fstatat, getdents64 and normal inotify/socketpair/poll,
+with creation-time fallback and no demonstrated mandatory statx or
+openat2. Native AlarmManager has actual required timer clocks whose
+kernel paths exist, but real wake support remains unverified.
+
+### Additional GNSS and NFC source boundaries
+
+Historical Talkman GNSS packages its custom 1.0 implementation, HIDL
+daemon and CAF `gps.msm8992`, with actual product SMD/QMI/modem
+paths present in the selected FDT, config and linked kernel.
+R2 still has HIDL1.0 ordinary discovery fallback after later
+interfaces; newer FCM and the exact installed vendor graph remain
+independent. Historical v27 engine work is not proof of GNSS fix.
+
+The #42/#43 retained board data has PN547 on I2C6 and compiled
+legacy NQ driver exposing `/dev/pn547` ordinary operations.
+Pinned R2 NFC's C++ stack retains HIDL1.0 discovery, while its
+alternative Rust stack discovers AIDL only. Actual selected product
+runtime flag remains unverified; the old community libraries and
+firmware packaging recipe alone do not prove compatibility. No
+firmware, private blobs, physical tag/HCE or NFC operation tested.
+No new mandatory kernel ABI established by these checks.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
