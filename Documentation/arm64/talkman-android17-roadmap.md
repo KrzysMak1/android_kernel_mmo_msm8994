@@ -324,6 +324,12 @@ adopts exact-entry deletion only in the existing shmem swap-removal
 path. Synthetic matching, mismatch and release-order tests passed;
 native targeted object and normal tmpfs QEMU checks passed without
 active swap. No real swap or workingset-refault claim.
+[PR #27](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/27)
+adds a v3.15-style built-in bounded queue for future bookkeeping.
+Both default-off and opt-in QEMU states passed; the enabled test
+checked private items, exact walk budgets and legal lock-drop
+restarts. No production callers, shadow data, shrinker, or runtime
+working-set counters were added.
 [PR #25](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/25)
 adds the genuine network-order socket protocol field, as a single
 read-only 32-bit UAPI access backed by a zero-extended kernel scalar.
