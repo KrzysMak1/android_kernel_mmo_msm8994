@@ -364,6 +364,15 @@ mmo with all 17 modules. `Image.gz-dtb` was 9,013,535 bytes,
 SHA-256 `d11a9748032943bc01ecaf3c612a34d9f330506e14bf998fcb193b1e82bdcb2b`.
 Both respective stock/opt-in configs, module paths and both DTBs
 matched the previous product. Neither image was booted on a phone.
+
+Read-only ext4/VFAT baseline on exact standalone #32 source:
+two synthetic scratch volumes were attached host-enforced read-only.
+The guest checked read-only block state, mounted each filesystem,
+listed and read its known test file, closed and unmounted. Host
+image digests were unchanged. This tested ordinary bare-kernel
+read behavior only; on-device partitions, writes and journal
+recovery, FUSE/sdcardfs, and the future working-set exit/ownership
+logic were not tested. No product, device or policy change.
 [PR #25](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/25)
 adds the genuine network-order socket protocol field, as a single
 read-only 32-bit UAPI access backed by a zero-extended kernel scalar.
