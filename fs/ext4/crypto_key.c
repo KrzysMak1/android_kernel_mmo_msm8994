@@ -15,6 +15,9 @@
 #include <uapi/linux/keyctl.h>
 #include <linux/hashtable.h>
 #include <crypto/algapi.h>
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+#include <linux/fscrypt.h>
+#endif
 
 #include "ext4.h"
 #include "xattr.h"
@@ -131,6 +134,9 @@ void ext4_free_crypt_info(struct ext4_crypt_info *ci)
 	else
 		crypto_free_ablkcipher(ci->ci_ctfm);
 
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	ext4_fskey_detach(ci);
+#endif
 	kmem_cache_free(ext4_crypt_info_cachep, ci);
 }
 
@@ -360,6 +366,52 @@ static int setup_crypto_transform(struct ext4_crypt_info *ci,
 	return 0;
 }
 
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+/*
+ * Set up ci from a key in the filesystem keyring.  Returns 1 if there is no
+ * such key, so the process keyrings have to be searched.
+ *
+ * On success the key is returned in *keyp with its sem still held: the caller
+ * releases it once ci is installed and listed.
+ */
+static int ext4_setup_from_fskey(struct inode *inode, struct ext4_crypt_info *ci,
+				 struct ext4_crypt_mode *mode,
+				 struct ext4_fskey **keyp)
+{
+	struct ext4_fskey *key;
+	char raw_key[EXT4_MAX_KEY_SIZE];
+	int res;
+
+	key = ext4_fskey_get_read(inode->i_sb, FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR,
+				  (const u8 *)ci->ci_master_key_descriptor);
+	if (!key)
+		return 1;
+
+	res = -ENOKEY;
+	if (key->size < mode->keysize)	/* also: secret wiped */
+		goto out;
+
+	if (ci->ci_flags & EXT4_POLICY_FLAG_DIRECT_KEY) {
+		memcpy(raw_key, key->raw, sizeof(raw_key));
+		res = 0;
+	} else {
+		res = ext4_derive_key_aes(ci->ci_nonce, (char *)key->raw,
+					  raw_key);
+	}
+	if (!res)
+		res = setup_crypto_transform(ci, mode, (u8 *)raw_key, inode);
+	if (!res) {
+		ext4_fskey_attach(key, ci, inode);
+		*keyp = key;
+	}
+out:
+	if (res)
+		ext4_fskey_put_read(key);
+	memzero_explicit(raw_key, sizeof(raw_key));
+	return res;
+}
+#endif
+
 int _ext4_get_encryption_info(struct inode *inode)
 {
 	struct ext4_inode_info *ei = EXT4_I(inode);
@@ -375,6 +427,9 @@ int _ext4_get_encryption_info(struct inode *inode)
 	struct ext4_crypt_mode *mode;
 	int res = 0;
 	unsigned char isDirectKey = 0;
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	struct ext4_fskey *fskey;
+#endif
 
 	if (!ext4_read_workqueue) {
 		res = ext4_init_crypto();
@@ -383,6 +438,9 @@ int _ext4_get_encryption_info(struct inode *inode)
 	}
 
 retry:
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	fskey = NULL;
+#endif
 	crypt_info = ACCESS_ONCE(ei->i_crypt_info);
 	if (crypt_info) {
 		if (!crypt_info->ci_keyring_key ||
@@ -429,6 +487,15 @@ retry:
 		memset(raw_key, 0x42, EXT4_AES_256_XTS_KEY_SIZE);
 		goto got_key;
 	}
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	res = ext4_setup_from_fskey(inode, crypt_info, mode, &fskey);
+	if (res != 1) {
+		if (res)
+			goto out;
+		goto install;
+	}
+	res = 0;
+#endif
 	memcpy(full_key_descriptor, EXT4_KEY_DESC_PREFIX,
 	       EXT4_KEY_DESC_PREFIX_SIZE);
 	sprintf(full_key_descriptor + EXT4_KEY_DESC_PREFIX_SIZE,
@@ -484,12 +551,25 @@ got_key:
 	res = setup_crypto_transform(crypt_info, mode, isDirectKey ? master_key->raw : raw_key, inode);
 	if (res)
 		goto out;
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+install:
+#endif
 	if(!isDirectKey)
 		memzero_explicit(raw_key, sizeof(raw_key));
 	if (cmpxchg(&ei->i_crypt_info, NULL, crypt_info) != NULL) {
 		ext4_free_crypt_info(crypt_info);
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+		if (fskey)
+			ext4_fskey_put_read(fskey);
+#endif
 		goto retry;
 	}
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	if (fskey) {
+		ext4_fskey_link(crypt_info);
+		ext4_fskey_put_read(fskey);
+	}
+#endif
 	return 0;
 
 out:

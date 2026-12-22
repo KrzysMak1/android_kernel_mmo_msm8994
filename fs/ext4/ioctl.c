@@ -17,6 +17,9 @@
 #include <linux/random.h>
 #include <linux/quotaops.h>
 #include <asm/uaccess.h>
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+#include <linux/fscrypt.h>
+#endif
 #include "ext4_jbd2.h"
 #include "ext4.h"
 #include "ext4_extents.h"
@@ -849,7 +852,9 @@ resizefs_out:
 		return 0;
 	}
 	case EXT4_IOC_SET_ENCRYPTION_POLICY: {
-#ifdef CONFIG_EXT4_FS_ENCRYPTION
+#if defined(CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING)
+		return ext4_ioc_set_policy(filp, (const void __user *)arg);
+#elif defined(CONFIG_EXT4_FS_ENCRYPTION)
 		struct ext4_encryption_policy policy;
 		int err = 0;
 
@@ -923,6 +928,16 @@ encryption_policy_out:
 		return -EOPNOTSUPP;
 #endif
 	}
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	case FS_IOC_ADD_ENCRYPTION_KEY:
+		return ext4_ioc_add_key(filp, (void __user *)arg);
+	case FS_IOC_REMOVE_ENCRYPTION_KEY:
+		return ext4_ioc_remove_key(filp, (void __user *)arg, false);
+	case FS_IOC_REMOVE_ENCRYPTION_KEY_ALL_USERS:
+		return ext4_ioc_remove_key(filp, (void __user *)arg, true);
+	case FS_IOC_GET_ENCRYPTION_KEY_STATUS:
+		return ext4_ioc_get_key_status(filp, (void __user *)arg);
+#endif
 	default:
 		return -ENOTTY;
 	}
@@ -989,6 +1004,13 @@ long ext4_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case EXT4_IOC_SET_ENCRYPTION_POLICY:
 	case EXT4_IOC_GET_ENCRYPTION_PWSALT:
 	case EXT4_IOC_GET_ENCRYPTION_POLICY:
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	/* same layout for 32-bit and 64-bit callers */
+	case FS_IOC_ADD_ENCRYPTION_KEY:
+	case FS_IOC_REMOVE_ENCRYPTION_KEY:
+	case FS_IOC_REMOVE_ENCRYPTION_KEY_ALL_USERS:
+	case FS_IOC_GET_ENCRYPTION_KEY_STATUS:
+#endif
 		break;
 	default:
 		return -ENOIOCTLCMD;

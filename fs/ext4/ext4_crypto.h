@@ -95,7 +95,56 @@ struct ext4_crypt_info {
 	struct key	*ci_keyring_key;
 	char ci_master_key_descriptor[EXT4_KEY_DESCRIPTOR_SIZE];
 	char ci_nonce[EXT4_KEY_DERIVATION_NONCE_SIZE];
+
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	/* Set if the key came from the filesystem keyring. */
+	struct ext4_fskey *ci_fskey;
+	struct list_head ci_fskey_node;	/* in ci_fskey->inodes */
+	struct inode *ci_inode;
+#endif
 };
+
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+struct ext4_sb_info;
+
+/*
+ * A master key added to one filesystem with FS_IOC_ADD_ENCRYPTION_KEY.
+ *
+ * References: one while the secret is present, one for every inode that has
+ * a key derived from it, and temporary ones.  After removal the structure
+ * stays, without the secret, until the last inode is gone.
+ */
+struct ext4_fskey {
+	struct list_head list;		/* sbi->s_fskeys */
+	struct ext4_sb_info *sbi;
+	atomic_t refcount;
+	struct rw_semaphore sem;	/* protects the secret */
+	u32 type;			/* FSCRYPT_KEY_SPEC_TYPE_* */
+	u8 id[EXT4_KEY_DESCRIPTOR_SIZE];
+	u32 size;			/* 0 once the secret is wiped */
+	u8 raw[EXT4_MAX_KEY_SIZE];	/* zero padded */
+	spinlock_t inodes_lock;
+	struct list_head inodes;
+};
+
+/* crypto_keyring.c */
+struct ext4_fskey *ext4_fskey_get_read(struct super_block *sb, u32 type,
+				       const u8 *id);
+void ext4_fskey_put_read(struct ext4_fskey *key);
+void ext4_fskey_attach(struct ext4_fskey *key, struct ext4_crypt_info *ci,
+		       struct inode *inode);
+void ext4_fskey_link(struct ext4_crypt_info *ci);
+void ext4_fskey_detach(struct ext4_crypt_info *ci);
+int ext4_fskey_drop_inode(struct inode *inode);
+void ext4_fskey_init_sb(struct ext4_sb_info *sbi);
+void ext4_fskey_destroy_sb(struct ext4_sb_info *sbi);
+int ext4_ioc_add_key(struct file *filp, void __user *arg);
+int ext4_ioc_remove_key(struct file *filp, void __user *arg, bool all_users);
+int ext4_ioc_get_key_status(struct file *filp, void __user *arg);
+
+/* crypto_policy.c */
+int ext4_ioc_set_policy(struct file *filp, const void __user *arg);
+#endif
 
 #define EXT4_CTX_REQUIRES_FREE_ENCRYPT_FL             0x00000001
 #define EXT4_WRITE_PATH_FL			      0x00000002

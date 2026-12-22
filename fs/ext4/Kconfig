@@ -87,6 +87,20 @@ config EXT4_FS_ENCRYPTION
 	default y
 	depends on EXT4_ENCRYPTION
 
+config TALKMAN_EXT4_FSCRYPT_KEYRING
+	bool "ext4 encryption: filesystem keyring"
+	depends on EXT4_FS_ENCRYPTION
+	default n
+	help
+	  Adds the fscrypt ioctls of newer kernels to ext4: keys are added to
+	  and removed from the filesystem itself (FS_IOC_ADD_ENCRYPTION_KEY
+	  and friends) instead of only "logon" keys in process keyrings.
+	  Android 15 and later need this for file-based encryption.
+
+	  Existing v1 encrypted directories and "logon" keys keep working.
+
+	  If unsure, say N.
+
 config EXT4_DEBUG
 	bool "EXT4 debugging support"
 	depends on EXT4_FS

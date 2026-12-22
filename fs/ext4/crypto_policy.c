@@ -11,6 +11,8 @@
 #include <linux/random.h>
 #include <linux/string.h>
 #include <linux/types.h>
+#include <linux/mount.h>
+#include <linux/uaccess.h>
 
 #include "ext4_jbd2.h"
 #include "ext4.h"
@@ -120,8 +122,54 @@ int ext4_process_policy(const struct ext4_encryption_policy *policy,
 
 	printk(KERN_WARNING "%s: Policy inconsistent with encryption context\n",
 	       __func__);
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	return -EEXIST;
+#else
 	return -EINVAL;
+#endif
 }
+
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+int ext4_ioc_set_policy(struct file *filp, const void __user *arg)
+{
+	struct inode *inode = file_inode(filp);
+	struct ext4_encryption_policy policy;
+	int err;
+
+	if (copy_from_user(&policy, arg, sizeof(policy)))
+		return -EFAULT;
+
+	err = mnt_want_write_file(filp);
+	if (err)
+		return err;
+	/* two setters must not both find the directory unencrypted */
+	mutex_lock(&inode->i_mutex);
+	err = ext4_process_policy(&policy, inode);
+	mutex_unlock(&inode->i_mutex);
+	mnt_drop_write_file(filp);
+	return err;
+}
+
+/* Compare what is on disk; used when a key is missing for one of the two. */
+static int ext4_contexts_match(struct inode *parent, struct inode *child)
+{
+	struct ext4_encryption_context p, c;
+
+	if (ext4_xattr_get(parent, EXT4_XATTR_INDEX_ENCRYPTION,
+			   EXT4_XATTR_NAME_ENCRYPTION_CONTEXT,
+			   &p, sizeof(p)) != sizeof(p) ||
+	    ext4_xattr_get(child, EXT4_XATTR_INDEX_ENCRYPTION,
+			   EXT4_XATTR_NAME_ENCRYPTION_CONTEXT,
+			   &c, sizeof(c)) != sizeof(c))
+		return 0;
+
+	return !memcmp(p.master_key_descriptor, c.master_key_descriptor,
+		       EXT4_KEY_DESCRIPTOR_SIZE) &&
+		p.contents_encryption_mode == c.contents_encryption_mode &&
+		p.filenames_encryption_mode == c.filenames_encryption_mode &&
+		p.flags == c.flags;
+}
+#endif
 
 int ext4_get_policy(struct inode *inode, struct ext4_encryption_policy *policy)
 {
@@ -174,6 +222,15 @@ int ext4_is_child_context_consistent_with_parent(struct inode *parent,
 		return 0;
 	parent_ci = EXT4_I(parent)->i_crypt_info;
 	child_ci = EXT4_I(child)->i_crypt_info;
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	/*
+	 * After a key removal an inode that is in use keeps its key while
+	 * others lose theirs, so a missing key says nothing about the policy.
+	 */
+	if ((!parent_ci || !child_ci) &&
+	    !DUMMY_ENCRYPTION_ENABLED(EXT4_SB(parent->i_sb)))
+		return ext4_contexts_match(parent, child);
+#endif
 	if (!parent_ci && !child_ci)
 		return 1;
 	if (!parent_ci || !child_ci)
@@ -231,6 +288,11 @@ int ext4_inherit_context(struct inode *parent, struct inode *child)
 		ext4_set_inode_flag(child, EXT4_INODE_ENCRYPT);
 		ext4_clear_inode_state(child, EXT4_STATE_MAY_INLINE_DATA);
 		res = ext4_get_encryption_info(child);
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+		/* the key of a busy directory has been removed */
+		if (!res && ci->ci_fskey && !EXT4_I(child)->i_crypt_info)
+			res = -ENOKEY;
+#endif
 	}
 	return res;
 }

@@ -1340,6 +1340,12 @@ struct ext4_sb_info {
 	unsigned int s_mount_opt;
 	unsigned int s_mount_opt2;
 	unsigned int s_mount_flags;
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	/* Encryption master keys added to this filesystem. */
+	struct list_head s_fskeys;
+	spinlock_t s_fskeys_lock;
+	struct mutex s_fskey_add_mutex;
+#endif
 	unsigned int s_def_mount_opt;
 	ext4_fsblk_t s_sb_block;
 	atomic64_t s_resv_clusters;

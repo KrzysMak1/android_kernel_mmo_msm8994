@@ -780,6 +780,10 @@ static void ext4_put_super(struct super_block *sb)
 
 	ext4_unregister_li_request(sb);
 	dquot_disable(sb, -1, DQUOT_USAGE_ENABLED | DQUOT_LIMITS_ENABLED);
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	/* all inodes are evicted by now */
+	ext4_fskey_destroy_sb(sbi);
+#endif
 
 	flush_workqueue(sbi->dio_unwritten_wq);
 	destroy_workqueue(sbi->dio_unwritten_wq);
@@ -909,6 +913,11 @@ static int ext4_drop_inode(struct inode *inode)
 {
 	int drop = generic_drop_inode(inode);
 
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	/* evict at once if the key of this inode has been removed */
+	if (!drop)
+		drop = ext4_fskey_drop_inode(inode);
+#endif
 	trace_ext4_drop_inode(inode, drop);
 	return drop;
 }
@@ -3406,6 +3415,9 @@ static int ext4_fill_super(struct super_block *sb, void *data, int silent)
 		goto out_free_base;
 
 	sb->s_fs_info = sbi;
+#ifdef CONFIG_TALKMAN_EXT4_FSCRYPT_KEYRING
+	ext4_fskey_init_sb(sbi);
+#endif
 	sbi->s_sb = sb;
 	sbi->s_inode_readahead_blks = EXT4_DEF_INODE_READAHEAD_BLKS;
 	sbi->s_sb_block = sb_block;
