@@ -1439,6 +1439,17 @@ config EPOLL_PWAIT2
 	  AArch32 compatibility tasks. Existing epoll interfaces are kept.
 	  Leave this disabled unless testing a userspace that requires it.
 
+config TALKMAN_WIPEONFORK
+	bool "Experimental Talkman MADV_WIPEONFORK support"
+	depends on ARM64 && MMU
+	default n
+	help
+	  Preserve ordinary private anonymous memory in the parent and
+	  create a zero-filled range in fork children when userspace
+	  requests MADV_WIPEONFORK. MADV_KEEPONFORK restores the normal
+	  inherited contents for subsequent forks. Keep this disabled
+	  for the legacy product until runtime validation is complete.
+
 config TALKMAN_CLOSE_RANGE
 	bool "Optional close_range() support (ARM64)"
 	depends on ARM64
