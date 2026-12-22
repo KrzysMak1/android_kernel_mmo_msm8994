@@ -624,6 +624,51 @@ the resulting kernel/framework/vendor stack. Do not infer this from
 the manifest alone or replace the existing processing path without
 comparing the same camera modes and image quality.
 
+### Audio, display, input and power preflight
+
+[Draft #35](https://github.com/KrzysMak1/android_kernel_mmo_msm8994/pull/35)
+adds only an ALSA regression test. A clean generic QEMU build from the exact
+#34 production source passed ordinary control enumeration, 48 kHz stereo
+playback and synthetic capture on the Dummy card, for ARM64 and AArch32.
+The test refuses PCM on a non-Dummy card. It establishes no physical
+codec, microphone, amplifier, modem-call route, DSP, HAL or media-policy
+behavior. No audio driver, kernel config, device tree, or policy changed.
+
+The [Talkman manifest](https://github.com/KrzysMak1/android_device_msft_talkman/blob/baccc18e6f9352a66cc8651234cbcf8fc5bf80ec/manifest.xml)
+declares framework compatibility level 3.
+[Stock R2 system matrices](https://android.googlesource.com/platform/hardware/interfaces/+/ad6c3f901a7d9bcd7129c59c6b2bd59348c8e356/compatibility_matrices/Android.bp#45)
+have no level 3, while
+[R2 libvintf's deprecation check](https://android.googlesource.com/platform/system/libvintf/+/4bb656a28cd971ec7577415d5b473624f9443075/VintfObject.cpp#1018)
+requires an exact target-level matrix. This is a confirmed stock-source
+contract mismatch, not a check of the actual merged artifacts of a custom
+ROM. It is not removal of audio HIDL 6: R2 still has the adapter and the
+published level-7 matrix includes both audio HIDL 6 interfaces. The
+normal `checkvintf` host target and genuine assembled vendor/system
+artifacts are needed, without relabelling or a policy exception.
+
+R2 still has discovery paths for the declared composer 2.1 and Sensors
+HIDL 1.0; this is not physical validation or a guarantee of VINTF match.
+[R2's mapper](https://android.googlesource.com/platform/frameworks/native/+/refs/tags/android-17.0.0_r2/libs/ui/GraphicBufferMapper.cpp#56)
+can reject fallback to the declared Mapper 2.0 when the current build
+device SDK is >=36 and `require_gralloc4_or_newer` is active. The actual
+assembled product flag and vendor mapper remain unverified. The
+ordinary touch path requests a monotonic clock that this public evdev
+supports; that alone does not establish rotation, touch accuracy or
+wake behavior. The
+[R2 health wrapper](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-17.0.0_r2/services/core/java/com/android/server/health/HealthServiceWrapper.java#98)
+can use HIDL for ordinary readings, but its richer `BatteryHealthData`
+has no HIDL implementation. Physical readings or a legitimate migration
+are required; do not fake fields, change charging controls, or override
+mapper/FCM checks for this experiment.
+
+The exact #34 source also passed the full regenerated default product
+build with the opt-in syscall features disabled (same 17 module paths
+and unchanged DTBs). Independent QEMU with PIDFD enabled but epoll2
+disabled retained older waits and PIDFD; new epoll entries were
+unavailable as intended. A separate disposable opt-in #34 VM passed
+the normal ext4 ordered fsync/rename/clean-reopen round trip. None of
+these replaces the same-phone baseline and hardware matrix below.
+
 ## Mandatory hardware parity gate
 
 "Complete" means preserving every function that works on the current Talkman
