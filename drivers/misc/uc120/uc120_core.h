@@ -175,7 +175,6 @@ struct uc120_core {
 	bool host_on;
 	int host_ma;		/* charge current set while host, -1 none */
 	int attach_rp;
-	bool present_base;	/* PMIC saw our own boost */
 	bool blocked;		/* no VBUS until the next detach */
 	bool off_failed;	/* the boost would not switch off */
 	int source_faults;

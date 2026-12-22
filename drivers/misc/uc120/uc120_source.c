@@ -63,7 +63,6 @@ void uc120_vbus_drop(struct uc120_core *c)
 	}
 	c->off_failed = false;
 	c->vbus_on = false;
-	c->present_base = false;
 	c->ops->watchdog(c->ctx, false);
 }
 
@@ -167,18 +166,17 @@ void uc120_source_attach(struct uc120_core *c, bool cable)
 		return;
 	}
 	c->vbus_on = true;
-	c->present_base = false;
 	c->ops->sleep_ms(c->ctx, 100);
 	if (uc120_gone(c)) {
 		uc120_vbus_drop(c);
 		return;
 	}
-	/* does the charger count our own boost as external power? */
 	v = c->ops->usb_present(c->ctx);
-	c->present_base = v == 1;
 	uv = c->ops->vbus_uv(c->ctx);
 	uc120_log(c, "VBUS enabled: %d uV on USBIN, usb present %d\n", uv, v);
-	if (uc120_mode(c) >= UC120_MODE_PD)
+	/* power that arrived while the boost came up */
+	uc120_source_check(c);
+	if (c->vbus_on && uc120_mode(c) >= UC120_MODE_PD)
 		uc120_pd_source(c);
 }
 
@@ -205,10 +203,13 @@ void uc120_source_check(struct uc120_core *c)
 		why = "charger or voltage unreadable";
 	else if (uv > UC120_VBUS_MAX_UV)
 		why = "overvoltage";
-	else if (v && !c->present_base && c->p->present_fault)
+	else if (v && c->p->present_fault)
+		/*
+		 * Also what we would see if the charger counted our own
+		 * boost as external power: unconfirmed, and there is no
+		 * telling the two apart, so this errs towards off.
+		 */
 		why = "external power";
-	if (v == 0)
-		c->present_base = false;
 	if (!why)
 		return;
 	uc120_log(c, "VBUS off: %s (%d uV, usb present %d)\n", why, uv, v);
