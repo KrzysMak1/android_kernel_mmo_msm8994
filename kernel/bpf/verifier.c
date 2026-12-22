@@ -3490,6 +3490,13 @@ static int check_map_prog_compatibility(struct bpf_map *map,
 		verbose("perf_event programs can only use preallocated hash map\n");
 		return -EINVAL;
 	}
+	/* These take a lock that is not safe from NMI context. */
+	if (prog->type == BPF_PROG_TYPE_PERF_EVENT &&
+	    (map->map_type == BPF_MAP_TYPE_LPM_TRIE ||
+	     map->map_type == BPF_MAP_TYPE_LRU_HASH)) {
+		verbose("perf_event programs cannot use this map type\n");
+		return -EINVAL;
+	}
 	return 0;
 }
 
