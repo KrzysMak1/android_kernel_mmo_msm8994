@@ -2693,6 +2693,7 @@ static int smbchg_set_cfg_vfloat(struct smbchg_chip *chip, int vfloat_mv)
  * only here.
  */
 #define POLICY_SLEEP_S		60
+#define RESTART_OFF_MS		200
 
 static void smbchg_policy_skin(int *skin, bool *ok)
 {
@@ -2725,6 +2726,8 @@ static void smbchg_policy_float(struct smbchg_chip *chip, int ceiling_mv,
 	 */
 	if (powered && chip->vfloat_mv > old) {
 		smbchg_battchg_en(chip, false, REASON_BATTCHG_STEP, &unused);
+		/* as long as the other restarts of this driver wait */
+		msleep(RESTART_OFF_MS);
 		smbchg_battchg_en(chip, true, REASON_BATTCHG_STEP, &unused);
 	}
 }
