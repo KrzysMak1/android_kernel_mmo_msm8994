@@ -319,13 +319,20 @@ static ssize_t comp_algorithm_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t len)
 {
 	struct zram *zram = dev_to_zram(dev);
+	const char *name;
+
 	down_write(&zram->init_lock);
 	if (init_done(zram)) {
 		up_write(&zram->init_lock);
 		pr_info("Can't change algorithm for initialized device\n");
 		return -EBUSY;
 	}
-	strlcpy(zram->compressor, buf, sizeof(zram->compressor));
+	name = zcomp_algorithm_name(buf);
+	if (!name) {
+		up_write(&zram->init_lock);
+		return -EINVAL;
+	}
+	strlcpy(zram->compressor, name, sizeof(zram->compressor));
 	up_write(&zram->init_lock);
 	return len;
 }
