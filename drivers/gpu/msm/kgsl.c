@@ -1683,6 +1683,9 @@ static void kgsl_cmdbatch_sync_event_destroy(struct kref *kref)
 	struct kgsl_cmdbatch_sync_event *event = container_of(kref,
 		struct kgsl_cmdbatch_sync_event, refcount);
 
+	/* Keep timestamp contexts alive until every event owner is done. */
+	if (event->type == KGSL_CMD_SYNCPOINT_TYPE_TIMESTAMP)
+		kgsl_context_put(event->context);
 	kgsl_cmdbatch_put(event->cmdbatch);
 	kfree(event);
 }
@@ -1782,7 +1785,6 @@ static void kgsl_cmdbatch_sync_func(struct kgsl_device *device,
 		event->context, event->timestamp);
 
 	kgsl_cmdbatch_sync_expire(device, event);
-	kgsl_context_put(event->context);
 	/* Put events that have signaled */
 	kgsl_cmdbatch_sync_event_put(event);
 }
@@ -2048,14 +2050,14 @@ static int kgsl_cmdbatch_add_sync_timestamp(struct kgsl_device *device,
 	event->device = device;
 
 	/*
-	 * Two krefs are required to support events. The first kref is for
-	 * the synclist which holds the event in the cmdbatch. The second
-	 * kref is for the callback which can be asynchronous and be called
-	 * after kgsl_cmdbatch_destroy. The kref should be put when the event
-	 * is removed from the synclist, if the callback is successfully
-	 * canceled or when the callback is signaled.
+	 * Keep a caller reference through registration and tracing: the
+	 * timestamp callback may run before kgsl_add_event returns.
+	 * The other references belong to the synclist and the callback.
+	 * The event owns the context reference until the last put, so
+	 * cancellation can still use the context after the callback runs.
 	 */
 	kref_init(&event->refcount);
+	kref_get(&event->refcount);
 	kref_get(&event->refcount);
 
 	/* non-bh because, we haven't started cmdbatch timer yet */
@@ -2071,16 +2073,19 @@ static int kgsl_cmdbatch_add_sync_timestamp(struct kgsl_device *device,
 		list_del(&event->node);
 		spin_unlock(&cmdbatch->lock);
 
-		kgsl_cmdbatch_put(cmdbatch);
-		kfree(event);
-	} else {
-		trace_syncpoint_timestamp(cmdbatch, context, sync->timestamp);
+		/* No callback registered: drop list, callback and caller refs. */
+		kgsl_cmdbatch_sync_event_put(event);
+		kgsl_cmdbatch_sync_event_put(event);
+		kgsl_cmdbatch_sync_event_put(event);
+		return ret;
 	}
 
-done:
-	if (ret)
-		kgsl_context_put(context);
+	trace_syncpoint_timestamp(cmdbatch, context, sync->timestamp);
+	kgsl_cmdbatch_sync_event_put(event);
+	return 0;
 
+done:
+	kgsl_context_put(context);
 	return ret;
 }
 
@@ -3297,6 +3302,14 @@ long kgsl_ioctl_map_user_mem(struct kgsl_device_private *dev_priv,
 				"Secure buffer size %zx must be 1MB aligned",
 				entry->memdesc.size);
 		result = -EINVAL;
+		goto error_attach;
+	}
+
+	/* A DMA-BUF maps the whole backing; the returned offset must fit. */
+	if (kgsl_memdesc_usermem_type(&entry->memdesc) == KGSL_MEM_ENTRY_ION &&
+		param->offset &&
+		(param->offset & PAGE_MASK) >= entry->memdesc.size) {
+		result = -ERANGE;
 		goto error_attach;
 	}
 

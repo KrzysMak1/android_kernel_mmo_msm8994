@@ -30,7 +30,7 @@ valid shared backing, GPU address/CPU cache/producer synchronization
 contracts remain unqualified. Existing ION and KGSL validation remain
 unchanged.
 
-Current exact compiled source tree ac4b00880213c43788d6fbb61158972aa09d7348:
+Prior exact compiled source tree ac4b00880213c43788d6fbb61158972aa09d7348:
 - clean standalone mmo GCC4.9 ARM64 Image.gz-dtb and modules, exit 0
   in 128 seconds; Image.gz-dtb SHA256:
   d6612708bdea1de192f86e6c01aa783943a7c305c7004d5bb3dec3bce8f7f2b8
@@ -40,6 +40,19 @@ Current exact compiled source tree ac4b00880213c43788d6fbb61158972aa09d7348:
 - actual linked mask guard, remap reset, heap callbacks and native/compat
   ioctl plus current standard KGSL/mutex/exFAT objects verified.
 This documents compiler proof only, not hardware interoperability.
+
+Current exact compiled source tree 54c7542a5ea359494e7bdaf96d71b16d319e7a4b:
+- clean standalone mmo GCC4.9 ARM64 Image.gz-dtb and modules, exit 0
+  in 129 seconds; Image.gz-dtb SHA256:
+  9ab8e6ca2895a5d731825b083f2475e25df97c889361e794645edce28eaadaf5
+- same explicit enabled configuration, both pinned DTBs, all 8369
+  previous enabled symbol records/CRCs, 17 rebuilt modules with 806
+  imports / 489 distinct and 823 matching version records;
+- latest ordinary KGSL offset and timestamp context ownership,
+  plus PCC redraw request correction linked; actual private MDSS
+  layout and display operation call counts agree with the normal build.
+  The optional exporter still rejects the old maskless KGSL class device.
+No device execution, GPU retirement, DMA coherency or optical proof.
 
 This is not evidence that the hardware or Android ROM works. There
 has been no device boot, real heap allocation, DMA, CPU cache test or

@@ -1241,8 +1241,9 @@ static void __overlay_pipe_cleanup(struct msm_fb_data_type *mfd,
  *
  * Goes through destroy_pipes list and ensures they are ready to be destroyed
  * and cleaned up. Also cleanup of any pipe buffers after flip.
+ * Returns whether a fetch halt failure required the existing recovery path.
  */
-static void mdss_mdp_overlay_cleanup(struct msm_fb_data_type *mfd,
+static bool mdss_mdp_overlay_cleanup(struct msm_fb_data_type *mfd,
 		struct list_head *destroy_pipes)
 {
 	struct mdss_mdp_pipe *pipe, *tmp;
@@ -1296,6 +1297,7 @@ static void mdss_mdp_overlay_cleanup(struct msm_fb_data_type *mfd,
 			ctl->mixer_right->next_pipe_map &= ~pipe->ndx;
 	}
 	mutex_unlock(&mdp5_data->list_lock);
+	return recovery_mode;
 }
 
 void mdss_mdp_handoff_cleanup_pipes(struct msm_fb_data_type *mfd,
@@ -1450,7 +1452,8 @@ static void mdss_mdp_overlay_update_pm(struct mdss_overlay_private *mdp5_data)
 	activate_event_timer(mdp5_data->cpu_pm_hdl, wakeup_time);
 }
 
-static int __overlay_queue_pipes(struct msm_fb_data_type *mfd)
+static int __overlay_queue_pipes(struct msm_fb_data_type *mfd,
+		bool *queue_failed)
 {
 	struct mdss_overlay_private *mdp5_data = mfd_to_mdp5_data(mfd);
 	struct mdss_mdp_pipe *pipe;
@@ -1565,6 +1568,8 @@ static int __overlay_queue_pipes(struct msm_fb_data_type *mfd)
 			ret = mdss_mdp_pipe_queue_data(pipe, buf);
 
 		if (IS_ERR_VALUE(ret)) {
+			if (queue_failed)
+				*queue_failed = true;
 			pr_warn("Unable to queue data for pnum=%d\n",
 					pipe->num);
 			mdss_mdp_mixer_pipe_unstage(pipe, pipe->mixer_left);
@@ -1592,7 +1597,7 @@ static void __overlay_kickoff_requeue(struct msm_fb_data_type *mfd)
 	mdss_mdp_mixer_unstage_all(ctl->mixer_left);
 	mdss_mdp_mixer_unstage_all(ctl->mixer_right);
 
-	__overlay_queue_pipes(mfd);
+	__overlay_queue_pipes(mfd, NULL);
 
 	mdss_mdp_display_commit(ctl, NULL,  NULL);
 	mdss_mdp_display_wait4comp(ctl);
@@ -1793,7 +1798,7 @@ int mdss_mode_switch_post(struct msm_fb_data_type *mfd, u32 mode)
 	return rc;
 }
 
-static void __validate_and_set_roi(struct msm_fb_data_type *mfd,
+static bool __validate_and_set_roi(struct msm_fb_data_type *mfd,
 	struct mdp_display_commit *commit)
 {
 	struct mdss_mdp_pipe *pipe;
@@ -1801,14 +1806,15 @@ static void __validate_and_set_roi(struct msm_fb_data_type *mfd,
 	struct mdss_overlay_private *mdp5_data = mfd_to_mdp5_data(mfd);
 	struct mdss_rect l_roi, r_roi;
 	bool skip_partial_update = true;
+	bool pcc_full_frame =
+		atomic_xchg(&mdp5_data->talkman_pcc_full_frame, 0);
 
 	/*
 	 * Talkman: after a PCC change the panel's frame memory outside the
 	 * next partial ROI still holds pixels processed with the old PCC.
 	 * Send one full frame so the whole screen uses the new colours.
 	 */
-	if (mdp5_data->talkman_pcc_full_frame) {
-		mdp5_data->talkman_pcc_full_frame = false;
+	if (pcc_full_frame) {
 		goto set_roi;
 	}
 
@@ -1878,6 +1884,7 @@ set_roi:
 		}
 	}
 	mdss_mdp_set_roi(ctl, &l_roi, &r_roi);
+	return pcc_full_frame;
 }
 
 int mdss_mdp_overlay_kickoff(struct msm_fb_data_type *mfd,
@@ -1889,6 +1896,8 @@ int mdss_mdp_overlay_kickoff(struct msm_fb_data_type *mfd,
 	int ret = 0;
 	int sd_in_pipe = 0;
 	bool need_cleanup = false;
+	bool pcc_full_frame;
+	bool pcc_frame_failed = false;
 	struct mdss_mdp_commit_cb commit_cb;
 	LIST_HEAD(destroy_pipes);
 
@@ -1952,7 +1961,7 @@ int mdss_mdp_overlay_kickoff(struct msm_fb_data_type *mfd,
 	mdss_mdp_clk_ctrl(MDP_BLOCK_POWER_ON);
 
 	__vsync_set_vsync_handler(mfd);
-	__validate_and_set_roi(mfd, data);
+	pcc_full_frame = __validate_and_set_roi(mfd, data);
 
 	if (ctl->ops.wait_pingpong && mdp5_data->mdata->serialize_wait4pp)
 		mdss_mdp_display_wait4pingpong(ctl, true);
@@ -1962,7 +1971,8 @@ int mdss_mdp_overlay_kickoff(struct msm_fb_data_type *mfd,
 	 * to ensure no fetches are happening after dettach or reattach.
 	 */
 	list_for_each_entry_safe(pipe, tmp, &mdp5_data->pipes_cleanup, list) {
-		mdss_mdp_pipe_queue_data(pipe, NULL);
+		if (IS_ERR_VALUE(mdss_mdp_pipe_queue_data(pipe, NULL)))
+			pcc_frame_failed = true;
 		mdss_mdp_mixer_pipe_unstage(pipe, pipe->mixer_left);
 		mdss_mdp_mixer_pipe_unstage(pipe, pipe->mixer_right);
 		list_move(&pipe->list, &destroy_pipes);
@@ -1970,7 +1980,10 @@ int mdss_mdp_overlay_kickoff(struct msm_fb_data_type *mfd,
 	}
 
 	ATRACE_BEGIN("sspp_programming");
-	ret = __overlay_queue_pipes(mfd);
+	ret = __overlay_queue_pipes(mfd,
+			pcc_full_frame ? &pcc_frame_failed : NULL);
+	if (IS_ERR_VALUE(ret))
+		pcc_frame_failed = true;
 	ATRACE_END("sspp_programming");
 	mutex_unlock(&mdp5_data->list_lock);
 
@@ -2011,6 +2024,8 @@ int mdss_mdp_overlay_kickoff(struct msm_fb_data_type *mfd,
 
 	ATRACE_BEGIN("display_wait4comp");
 	ret = mdss_mdp_display_wait4comp(mdp5_data->ctl);
+	if (ret)
+		pcc_frame_failed = true;
 	ATRACE_END("display_wait4comp");
 	mutex_lock(&mdp5_data->ov_lock);
 
@@ -2028,8 +2043,12 @@ int mdss_mdp_overlay_kickoff(struct msm_fb_data_type *mfd,
 	mdss_fb_update_notify_update(mfd);
 commit_fail:
 	ATRACE_BEGIN("overlay_cleanup");
-	mdss_mdp_overlay_cleanup(mfd, &destroy_pipes);
+	if (mdss_mdp_overlay_cleanup(mfd, &destroy_pipes))
+		pcc_frame_failed = true;
 	ATRACE_END("overlay_cleanup");
+	/* Retry only a claimed PCC request on an observed failure. */
+	if (pcc_full_frame && (pcc_frame_failed || IS_ERR_VALUE(ret)))
+		atomic_xchg(&mdp5_data->talkman_pcc_full_frame, 1);
 	mdss_mdp_clk_ctrl(MDP_BLOCK_POWER_OFF);
 	mdss_mdp_ctl_notify(ctl, MDP_NOTIFY_FRAME_FLUSHED);
 	if (!mdp5_data->kickoff_released)
@@ -3038,9 +3057,9 @@ static int talkman_pcc_apply(struct msm_fb_data_type *mfd)
 
 	cfg.ops = MDP_PP_OPS_WRITE |
 		(identity ? MDP_PP_OPS_DISABLE : MDP_PP_OPS_ENABLE);
-	if (mdp5_data)
-		mdp5_data->talkman_pcc_full_frame = true;
 	ret = mdss_mdp_pcc_config(&cfg, &copyback);
+	if (!ret && mdp5_data)
+		atomic_xchg(&mdp5_data->talkman_pcc_full_frame, 1);
 	if (ret)
 		pr_err("talkman pcc: config failed %d\n", ret);
 	return ret;
@@ -5338,6 +5357,7 @@ int mdss_mdp_overlay_init(struct msm_fb_data_type *mfd)
 	mutex_init(&mdp5_data->list_lock);
 	mutex_init(&mdp5_data->ov_lock);
 	mutex_init(&mdp5_data->dfps_lock);
+	atomic_set(&mdp5_data->talkman_pcc_full_frame, 0);
 	mdp5_data->hw_refresh = true;
 	mdp5_data->overlay_play_enable = true;
 	mdp5_data->cursor_ndx[CURSOR_PIPE_LEFT] = MSMFB_NEW_REQUEST;
