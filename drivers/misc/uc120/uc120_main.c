@@ -49,7 +49,7 @@
 #define UC120_WATCHDOG_MS	3000
 
 static struct uc120_params params = {
-	.max_input_ma = UC120_INPUT_MA_MAX,
+	.max_input_ma = UC120_INPUT_MA_DEFAULT,
 	.source_recheck_s = 30,
 	.present_fault = true,
 };
@@ -115,7 +115,7 @@ module_param_array_named(calibration, params.cal, byte, &params.cal_count,
 			 S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(calibration, "10 bytes for this PHY (DPP: MMO/ice5lp_2k_cal.bin, bytes 1-10), used at the next init; without them no input current limit");
 module_param_named(max_input_ma, params.max_input_ma, uint, S_IRUGO | S_IWUSR);
-MODULE_PARM_DESC(max_input_ma, "ceiling of the input current limit, at most 1500");
+MODULE_PARM_DESC(max_input_ma, "ceiling of the input current limit, at most 3000");
 module_param_named(vconn, params.vconn, bool, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(vconn, "supply VCONN to e-marked cables and adapters (unconfirmed path)");
 module_param_named(vbus_switch, params.vbus_switch, bool, S_IRUGO | S_IWUSR);
