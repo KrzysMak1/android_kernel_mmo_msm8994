@@ -3300,6 +3300,14 @@ long kgsl_ioctl_map_user_mem(struct kgsl_device_private *dev_priv,
 		goto error_attach;
 	}
 
+	/* A DMA-BUF maps the whole backing; the returned offset must fit. */
+	if (kgsl_memdesc_usermem_type(&entry->memdesc) == KGSL_MEM_ENTRY_ION &&
+		param->offset &&
+		(param->offset & PAGE_MASK) >= entry->memdesc.size) {
+		result = -ERANGE;
+		goto error_attach;
+	}
+
 	if (entry->memdesc.size >= SZ_2M)
 		kgsl_memdesc_set_align(&entry->memdesc, ilog2(SZ_2M));
 	else if (entry->memdesc.size >= SZ_1M)
