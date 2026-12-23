@@ -2687,9 +2687,10 @@ static int smbchg_set_cfg_vfloat(struct smbchg_chip *chip, int vfloat_mv)
  */
 #define POLICY_PERIOD_MS	10000
 /*
- * The same while the phone sleeps. No hardware interrupt can be relied on for
- * these zones: the fuel gauge only gets the DT temperature thresholds once
- * something writes cool_temp or warm_temp.
+ * The same while the phone sleeps. The hardware stops and lowers in hot and
+ * cold on its own (the fuel gauge gets the DT thresholds after its probe),
+ * but the change of step, the hysteresis and the voltages of the zones are
+ * only here.
  */
 #define POLICY_SLEEP_S		60
 
@@ -2769,8 +2770,18 @@ static void smbchg_policy_warm(struct smbchg_chip *chip)
 		chip->policy_warm_temp = want;
 }
 
+/*
+ * Have the fuel gauge read now: on its own get_property() hands out what it
+ * read last, minutes ago after a sleep, and keeps that when a read fails.
+ * Waits for the gauge, so not under policy_lock.
+ */
+static bool smbchg_policy_read(struct smbchg_chip *chip)
+{
+	return !set_property_on_fg(chip, POWER_SUPPLY_PROP_UPDATE_NOW, 1);
+}
+
 /* policy_lock held; returns whether to look again */
-static bool smbchg_policy_run(struct smbchg_chip *chip)
+static bool smbchg_policy_run(struct smbchg_chip *chip, bool fresh)
 {
 	bool powered, temp_ok, v_ok, i_ok, skin_ok, unused, allow_3a, dcp;
 	int temp = 0, val = 0, vbat_mv = 0, ichg_ma = 0, skin, cc_ma = 0;
@@ -2782,17 +2793,20 @@ static bool smbchg_policy_run(struct smbchg_chip *chip)
 	smbchg_policy_warm(chip);
 	warm_temp = chip->policy_warm_temp;
 
-	temp_ok = !get_property_from_fg(chip, POWER_SUPPLY_PROP_TEMP, &temp);
+	temp_ok = fresh &&
+		  !get_property_from_fg(chip, POWER_SUPPLY_PROP_TEMP, &temp);
 	if (temp_ok)
 		chip->policy_zone = win_zone_next(chip->policy_zone, temp,
 				warm_temp, chip->batt_cold, chip->batt_cool,
 				chip->batt_warm, chip->batt_hot);
 
-	v_ok = !get_property_from_fg(chip, POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	v_ok = fresh &&
+	       !get_property_from_fg(chip, POWER_SUPPLY_PROP_VOLTAGE_NOW,
 				     &val) && val > 0;
 	if (v_ok)
 		vbat_mv = val / 1000;
-	i_ok = !get_property_from_fg(chip, POWER_SUPPLY_PROP_CURRENT_NOW,
+	i_ok = fresh &&
+	       !get_property_from_fg(chip, POWER_SUPPLY_PROP_CURRENT_NOW,
 				     &val);
 	if (i_ok)
 		ichg_ma = -val / 1000;
@@ -2851,20 +2865,27 @@ static void smbchg_policy_work(struct work_struct *work)
 {
 	struct smbchg_chip *chip = container_of(work, struct smbchg_chip,
 						policy_work.work);
-	bool again;
+	bool again, fresh;
 
+	fresh = smbchg_policy_read(chip);
 	mutex_lock(&chip->policy_lock);
-	again = smbchg_policy_run(chip);
+	again = smbchg_policy_run(chip, fresh);
 	mutex_unlock(&chip->policy_lock);
-	if (again) {
-		schedule_delayed_work(&chip->policy_work,
-				      msecs_to_jiffies(POLICY_PERIOD_MS));
+	if (again)
+		queue_delayed_work(system_freezable_wq, &chip->policy_work,
+				   msecs_to_jiffies(POLICY_PERIOD_MS));
+	/*
+	 * Not for a PC port, which gives no more than the current of the
+	 * zones: it is not worth waking the phone for, and smbchg_resume()
+	 * looks on every wake-up anyway.
+	 */
+	if (again && (is_dc_present(chip) ||
+		      chip->usb_target_current_ma > CURRENT_900_MA))
 		/* pushed forward by every run: fires only out of sleep */
 		alarm_start_relative(&chip->policy_alarm,
 				     ktime_set(POLICY_SLEEP_S, 0));
-	} else {
+	else
 		alarm_try_to_cancel(&chip->policy_alarm);
-	}
 }
 
 /* something changed: look now */
@@ -2877,7 +2898,7 @@ static void smbchg_policy_poke(struct smbchg_chip *chip)
 	 * smbchg_stay_awake().
 	 */
 	__pm_wakeup_event(&chip->policy_ws, 1000);
-	mod_delayed_work(system_wq, &chip->policy_work, 0);
+	mod_delayed_work(system_freezable_wq, &chip->policy_work, 0);
 }
 
 static enum alarmtimer_restart smbchg_policy_alarm(struct alarm *alarm,
@@ -2901,6 +2922,19 @@ static void smbchg_policy_ws_trash(void *data)
 	wakeup_source_trash(data);
 }
 
+/*
+ * The timer of the delayed work stood still while the phone slept: with a
+ * charger on it, look at the battery as soon as it wakes.
+ */
+static int smbchg_resume(struct device *dev)
+{
+	struct smbchg_chip *chip = dev_get_drvdata(dev);
+
+	if (is_usb_present(chip) || is_dc_present(chip))
+		smbchg_policy_poke(chip);
+	return 0;
+}
+
 static int smbchg_policy_param_set(const char *val,
 				   const struct kernel_param *kp)
 {
@@ -2908,11 +2942,12 @@ static int smbchg_policy_param_set(const char *val,
 
 	if (!rc && smbchg_policy_chip) {
 		struct smbchg_chip *chip = smbchg_policy_chip;
+		bool fresh = smbchg_policy_read(chip);
 
 		mutex_lock(&chip->policy_lock);
 		chip->usb_3a = smbchg_usb_3a;
 		chip->warm_48 = smbchg_warm_48;
-		smbchg_policy_run(chip);
+		smbchg_policy_run(chip, fresh);
 		mutex_unlock(&chip->policy_lock);
 		smbchg_policy_poke(chip);
 	}
@@ -6724,6 +6759,7 @@ static int smbchg_remove(struct spmi_device *spmi)
 }
 
 static const struct dev_pm_ops smbchg_pm_ops = {
+	.resume		= smbchg_resume,
 };
 
 MODULE_DEVICE_TABLE(spmi, smbchg_id);

@@ -1467,7 +1467,7 @@ static int64_t twos_compliment_extend(int64_t val, int nbytes)
 #define DECIKELVIN	2730
 #define SRAM_PERIOD_NO_ID_UPDATE_MS	100
 #define FULL_PERCENT_28BIT		0xFFFFFFF
-static void update_sram_data(struct fg_chip *chip, int *resched_ms)
+static int update_sram_data(struct fg_chip *chip, int *resched_ms)
 {
 	int i, j, rc = 0;
 	u8 reg[4];
@@ -1475,8 +1475,10 @@ static void update_sram_data(struct fg_chip *chip, int *resched_ms)
 	int battid_valid = fg_is_batt_id_valid(chip);
 
 	fg_stay_awake(&chip->update_sram_wakeup_source);
-	if (chip->fg_restarting)
+	if (chip->fg_restarting) {
+		rc = -EBUSY;
 		goto resched;
+	}
 
 	fg_mem_lock(chip);
 	for (i = 1; i < FG_DATA_MAX; i++) {
@@ -1554,6 +1556,7 @@ resched:
 		*resched_ms = SRAM_PERIOD_NO_ID_UPDATE_MS;
 	}
 	fg_relax(&chip->update_sram_wakeup_source);
+	return rc;
 }
 
 #define SRAM_TIMEOUT_MS			3000
@@ -1598,10 +1601,50 @@ out:
 				TEMP_SENSE_CHARGE_BIT)
 #define TEMP_PERIOD_UPDATE_MS		10000
 #define TEMP_PERIOD_TIMEOUT_MS		3000
-static void update_temp_data(struct work_struct *work)
+static int fg_read_temp(struct fg_chip *chip)
 {
 	s16 temp;
 	u8 reg[2];
+	int rc;
+
+	rc = fg_mem_read(chip, reg, fg_data[0].address,
+		fg_data[0].len, fg_data[0].offset,
+		chip->sw_rbias_ctrl ? 1 : 0);
+	if (rc) {
+		pr_err("Failed to update temp data\n");
+		return rc;
+	}
+
+	temp = reg[0] | (reg[1] << 8);
+	fg_data[0].value = (temp * TEMP_LSB_16B / 1000)
+		- DECIKELVIN;
+
+	if (fg_debug_mask & FG_MEM_DEBUG_READS)
+		pr_info("BATT_TEMP %d %d\n", temp, fg_data[0].value);
+
+	get_current_time(&chip->last_temp_update_time);
+	return 0;
+}
+
+/*
+ * For a caller that cannot take what the periodic works read last: after a
+ * suspend that is minutes old, and a failed read leaves it in place.
+ */
+static int fg_update_now(struct fg_chip *chip)
+{
+	int rc, unused;
+
+	rc = update_sram_data(chip, &unused);
+	if (rc)
+		return rc;
+	/* there the thermistor is biased only while update_temp_data() runs */
+	if (chip->sw_rbias_ctrl)
+		return -EOPNOTSUPP;
+	return fg_read_temp(chip);
+}
+
+static void update_temp_data(struct work_struct *work)
+{
 	bool tried_again = false;
 	int rc, ret, timeout = TEMP_PERIOD_TIMEOUT_MS;
 	struct fg_chip *chip = container_of(work,
@@ -1640,22 +1683,7 @@ wait:
 	}
 
 	/* Read FG_DATA_BATT_TEMP now */
-	rc = fg_mem_read(chip, reg, fg_data[0].address,
-		fg_data[0].len, fg_data[0].offset,
-		chip->sw_rbias_ctrl ? 1 : 0);
-	if (rc) {
-		pr_err("Failed to update temp data\n");
-		goto out;
-	}
-
-	temp = reg[0] | (reg[1] << 8);
-	fg_data[0].value = (temp * TEMP_LSB_16B / 1000)
-		- DECIKELVIN;
-
-	if (fg_debug_mask & FG_MEM_DEBUG_READS)
-		pr_info("BATT_TEMP %d %d\n", temp, fg_data[0].value);
-
-	get_current_time(&chip->last_temp_update_time);
+	rc = fg_read_temp(chip);
 
 out:
 	if (chip->sw_rbias_ctrl) {
@@ -2805,7 +2833,7 @@ static int fg_power_set_property(struct power_supply *psy,
 				  const union power_supply_propval *val)
 {
 	struct fg_chip *chip = container_of(psy, struct fg_chip, bms_psy);
-	int rc = 0, unused;
+	int rc = 0;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_COOL_TEMP:
@@ -2816,7 +2844,7 @@ static int fg_power_set_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_UPDATE_NOW:
 		if (val->intval)
-			update_sram_data(chip, &unused);
+			rc = fg_update_now(chip);
 		break;
 	case POWER_SUPPLY_PROP_STATUS:
 		chip->prev_status = chip->status;
