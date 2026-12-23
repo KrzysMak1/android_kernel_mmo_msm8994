@@ -58,6 +58,14 @@ static int system_heap_attach(struct dma_buf *dmabuf, struct device *dev,
 	struct scatterlist *sg;
 	int i, ret = -ENODEV;
 
+	/*
+	 * This exporter performs real streaming DMA mappings. A class
+	 * device without a configured mask cannot satisfy that contract.
+	 * A nonzero mask is necessary, not a guarantee of a direct map.
+	 */
+	if (!dev || !is_device_dma_capable(dev))
+		return -ENODEV;
+
 	a = kzalloc(sizeof(*a), GFP_KERNEL);
 	if (!a)
 		return -ENOMEM;
