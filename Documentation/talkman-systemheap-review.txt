@@ -1,0 +1,33 @@
+Talkman Lineage 24 system DMA-BUF heap — COMPILE-ONLY REVIEW BRANCH
+=================================================================
+
+This separate branch deliberately selects CONFIG_DMABUF_HEAPS=y and
+CONFIG_DMABUF_HEAPS_SYSTEM=y in mmo_defconfig. The ordinary owner build
+and normal integration keep the optional experimental stack disabled.
+Do not treat this branch as a production phone or GPU/camera build.
+
+Exact compiled source tree 22fcd4bae2de49a7d32ffba1badad9e1db81b858:
+- clean standalone mmo GCC4.9 ARM64 Image.gz-dtb and modules, exit 0;
+  Image.gz-dtb SHA256:
+  937345d81174412cfe01697d5cd3aa1112ae64a73c22e2f1263aea6f951d80f4
+- both pinned DTBs, every module CRC and selected configuration checked;
+  all 8369 exported names/types/providers retained; the enabled CRC set
+  exactly matches the standalone qualified exporter compiler evidence.
+- actual registry/system exporter/native+compat ioctl compiled and
+  linked; actual UAPI ARM64/ARMv7 metadata proven on the same headers.
+
+This is not evidence that the hardware or Android ROM works. There
+has been no device boot, real heap allocation, DMA, CPU cache test or
+phone operation. Current legacy ION importers reject foreign exporters;
+current KGSL uses legacy DMA address conventions and has unresolved
+interoperability with new mapped system heap buffers. Do not substitute
+this heap for ION or route protected, graphics, or camera buffers to it
+as though interchangeable. No uncached, secure or CMA heap is added.
+No device policy or access controls are relaxed.
+
+The initial explicit synchronization support is only for qualified new
+exporters, not legacy ION range hooks; the presence of a reservation or
+system heap node alone does not establish hardware completion. Stock
+Android 17's official kernel support and remaining framework/vendor
+requirements are not established by this kernel compile. Retain the
+normal owner build for the ordinary hardware parity work.
