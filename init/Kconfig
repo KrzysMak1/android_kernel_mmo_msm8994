@@ -1527,6 +1527,17 @@ config TALKMAN_CLOSE_RANGE
 	  CLOSE_RANGE_UNSHARE, for ARM64 and AArch32 compatibility tasks.
 	  Leave this disabled unless a userspace build requires it.
 
+config TALKMAN_MAP_FIXED_NOREPLACE
+	bool "Optional MAP_FIXED_NOREPLACE support (Talkman ARM64)"
+	depends on ARM64 && MMU && !ARM64_64K_PAGES && !HUGETLBFS
+	default n
+	help
+	  Add the fixed-address mmap flag which refuses an already mapped
+	  range for ARM64 and AArch32 compatibility tasks on the Talkman
+	  configuration. Existing mmap flags are kept. When this option is
+	  disabled the new flag returns -EOPNOTSUPP. Leave this disabled
+	  until the selected mapping paths have been runtime-qualified.
+
 config SIGNALFD
 	bool "Enable signalfd() system call" if EXPERT
 	select ANON_INODES
