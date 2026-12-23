@@ -171,6 +171,12 @@ static struct list_head *pcpu_slot __read_mostly; /* chunk list slots */
 static int pcpu_nr_empty_pop_pages;
 
 /*
+ * Number of populated backing pages per unit, across chunks.  Dynamic
+ * updates are protected by pcpu_lock, just like chunk->nr_populated.
+ */
+static unsigned long pcpu_nr_populated;
+
+/*
  * Balance work is used to populate or destroy chunks asynchronously.  We
  * try to keep the number of populated free pages between
  * PCPU_EMPTY_POP_PAGES_LOW and HIGH for atomic allocations and at most one
@@ -776,6 +782,7 @@ static void pcpu_chunk_populated(struct pcpu_chunk *chunk,
 
 	bitmap_set(chunk->populated, page_start, nr);
 	chunk->nr_populated += nr;
+	pcpu_nr_populated += nr;
 	pcpu_nr_empty_pop_pages += nr;
 }
 
@@ -798,6 +805,7 @@ static void pcpu_chunk_depopulated(struct pcpu_chunk *chunk,
 
 	bitmap_clear(chunk->populated, page_start, nr);
 	chunk->nr_populated -= nr;
+	pcpu_nr_populated -= nr;
 	pcpu_nr_empty_pop_pages -= nr;
 }
 
@@ -1696,6 +1704,9 @@ int __init pcpu_setup_first_chunk(const struct pcpu_alloc_info *ai,
 		pcpu_count_occupied_pages(pcpu_first_chunk, 1);
 	pcpu_chunk_relocate(pcpu_first_chunk, -1);
 
+	/* Include all regions of the first chunk only once. */
+	pcpu_nr_populated += PFN_DOWN(size_sum);
+
 	/* we're done */
 	pcpu_base_addr = base_addr;
 	return 0;
@@ -2248,6 +2259,12 @@ void __init setup_per_cpu_areas(void)
 }
 
 #endif	/* CONFIG_SMP */
+
+/* Total populated backing pages; metadata is excluded. */
+unsigned long pcpu_nr_pages(void)
+{
+	return READ_ONCE(pcpu_nr_populated) * pcpu_nr_units;
+}
 
 /*
  * First and reserved chunks are initialized with temporary allocation
