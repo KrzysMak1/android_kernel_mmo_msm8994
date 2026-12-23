@@ -4359,6 +4359,18 @@ kgsl_get_unmapped_area(struct file *file, unsigned long addr,
 		ret = get_unmapped_area(NULL, addr, len, pgoff, flags);
 		if (!ret || IS_ERR_VALUE(ret))
 			goto put;
+		/* Do not claim a GPU address on a CPU no-replace conflict. */
+		if (IS_ENABLED(CONFIG_TALKMAN_MAP_FIXED_NOREPLACE) &&
+				(flags & MAP_FIXED_NOREPLACE)) {
+			if (ret != addr) {
+				ret = -EINVAL;
+				goto put;
+			}
+			if (find_vma_intersection(current->mm, addr, addr + len)) {
+				ret = -EEXIST;
+				goto put;
+			}
+		}
 		ret_val = kgsl_check_gpu_addr_collision(private, entry,
 					addr, len, 0, 0, 0);
 		if (ret_val)
