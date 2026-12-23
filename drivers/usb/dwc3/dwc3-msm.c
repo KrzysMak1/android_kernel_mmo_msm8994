@@ -46,6 +46,7 @@
 #include <linux/msm-bus.h>
 #include <linux/irq.h>
 #include <soc/qcom/scm.h>
+#include <linux/usb/dwc3-msm.h>
 
 #include "dwc3_otg.h"
 #include "core.h"
@@ -2311,6 +2312,26 @@ static int dwc3_msm_power_get_property_usb(struct power_supply *psy,
 	}
 	return res;
 }
+
+/*
+ * For a Type-C driver about to let the system suspend: has a host stop asked
+ * for through POWER_SUPPLY_PROP_USB_OTG run its course? It goes through
+ * id_work and sm_work, which suspend does not wait for.
+ */
+bool dwc3_msm_host_stopped(struct power_supply *psy)
+{
+	struct dwc3_msm *mdwc = container_of(psy, struct dwc3_msm, usb_psy);
+	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
+	struct dwc3_otg *dotg = dwc ? dwc->dotg : NULL;
+
+	if (!dotg)
+		return true;
+	/* in the order the request travels; "busy" covers queued and delayed */
+	return !work_busy(&mdwc->id_work) &&
+	       !work_busy(&dotg->sm_work.work) &&
+	       dotg->otg.phy->state != OTG_STATE_A_HOST;
+}
+EXPORT_SYMBOL_GPL(dwc3_msm_host_stopped);
 
 static int dwc3_msm_power_set_property_usb(struct power_supply *psy,
 				  enum power_supply_property psp,

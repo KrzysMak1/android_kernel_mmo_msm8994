@@ -172,18 +172,29 @@ static bool uc120_events(struct uc120_core *c, int s)
 /*
  * Acknowledge only the bits that were read, so that an event arriving in
  * between (a detach while a message is being handled) is still there, and
- * read again. Should the write leave the register as it was, clear it all.
+ * read again at once. How the PHY clears is not known: clear it all only
+ * when that read shows the write did nothing, to a bit that has never been
+ * seen going away by such a write. Equal values are otherwise two events.
  */
 void uc120_poll(struct uc120_core *c)
 {
-	int s, prev = 0, i;
+	int s, t, i;
 
+	s = uc120_rd(c, UC120_INT);
 	for (i = 0; i < UC120_INT_ROUNDS; i++) {
-		s = uc120_rd(c, UC120_INT);
 		if (s <= 0 || !uc120_events(c, s))
 			return;
-		uc120_wr(c, UC120_INT, s == prev ? 0xff : s);
-		prev = s;
+		if (uc120_wr(c, UC120_INT, s))
+			return;
+		t = uc120_rd(c, UC120_INT);
+		if (t < 0)
+			return;
+		c->int_acked |= s & ~t;
+		if (t == s && (s & ~c->int_acked)) {
+			uc120_wr(c, UC120_INT, 0xff);
+			t = uc120_rd(c, UC120_INT);
+		}
+		s = t;
 	}
 }
 

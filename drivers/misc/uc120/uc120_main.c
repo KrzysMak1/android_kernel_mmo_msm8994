@@ -32,13 +32,14 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_gpio.h>
-#include <linux/pm.h>
+#include <linux/suspend.h>
 #include <linux/power_supply.h>
 #include <linux/qpnp/qpnp-adc.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
 #include <linux/usb.h>
+#include <linux/usb/dwc3-msm.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
@@ -70,9 +71,11 @@ struct uc120 {
 	struct power_supply *usb_psy;
 	struct qpnp_vadc_chip *vadc;
 	struct regulator *vbus, *vconn;
-	bool vbus_enabled, vconn_enabled;
-	int switch_gpio;		/* -1: not requested yet */
+	struct regulator *vbus_switch;	/* got on first use */
+	bool vbus_enabled, vconn_enabled, switch_enabled;	/* by us */
 	int saved_ua;			/* usb CURRENT_MAX before host_charge */
+	bool host_dirty;		/* dwc3 was asked to switch */
+	struct notifier_block pm_nb;
 	struct delayed_work watchdog;
 
 	u8 *tx, *rx;			/* DMA safe */
@@ -116,7 +119,7 @@ MODULE_PARM_DESC(max_input_ma, "ceiling of the input current limit, at most 1500
 module_param_named(vconn, params.vconn, bool, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(vconn, "supply VCONN to e-marked cables and adapters (unconfirmed path)");
 module_param_named(vbus_switch, params.vbus_switch, bool, S_IRUGO | S_IWUSR);
-MODULE_PARM_DESC(vbus_switch, "drive PMI8994 GPIO 5 high while source, as Windows (unconfirmed)");
+MODULE_PARM_DESC(vbus_switch, "also enable usb_otg_vreg (PMI8994 GPIO 5) while source, as Windows; only if VBUS is missing without it");
 module_param_named(present_fault, params.present_fault, bool, S_IRUGO | S_IWUSR);
 MODULE_PARM_DESC(present_fault, "VBUS off when the charger reports external power while source");
 module_param_named(source_recheck_s, params.source_recheck_s, uint,
@@ -319,14 +322,29 @@ static int uc120_op_vbus_set(void *ctx, bool on)
 	return rc;
 }
 
+/* vbus_lock held */
+static int __uc120_switch_off(struct uc120 *uc)
+{
+	int rc;
+
+	if (!uc->switch_enabled)
+		return 0;
+	rc = regulator_disable(uc->vbus_switch);
+	if (!rc)
+		uc->switch_enabled = false;
+	return rc;
+}
+
 static void uc120_watchdog_work(struct work_struct *work)
 {
 	struct uc120 *uc = container_of(work, struct uc120, watchdog.work);
+	int rc;
 
 	mutex_lock(&uc->vbus_lock);
-	if (uc->vbus_enabled) {
+	if (uc->vbus_enabled || uc->switch_enabled) {
 		dev_err(&uc->spi->dev, "watchdog: VBUS still on\n");
-		if (__uc120_vbus_off(uc))
+		rc = __uc120_vbus_off(uc);
+		if (__uc120_switch_off(uc) || rc)
 			queue_delayed_work(system_nrt_wq, &uc->watchdog,
 					   msecs_to_jiffies(500));
 	}
@@ -344,27 +362,48 @@ static void uc120_op_watchdog(void *ctx, bool on)
 		cancel_delayed_work(&uc->watchdog);
 }
 
-/* requested on first use only, so that mode 0 leaves the pin alone */
+/*
+ * usb_otg_vreg, the switch on PMI8994 GPIO 5. Its supply is the external OTG
+ * regulator of the charger, which suspends the input while on.
+ */
 static int uc120_op_vbus_switch(void *ctx, bool on)
 {
 	struct uc120 *uc = ctx;
-	int gpio, rc;
+	struct regulator *r;
+	int rc = 0;
 
-	if (uc->switch_gpio < 0) {
-		if (!on)
-			return 0;
-		gpio = of_get_named_gpio(uc->spi->dev.of_node,
-					 "microsoft,vbus-switch-gpio", 0);
-		if (!gpio_is_valid(gpio))
-			return -ENODEV;
-		rc = gpio_request_one(gpio, GPIOF_OUT_INIT_LOW,
-				      "uc120-vbus-switch");
-		if (rc)
-			return rc;
-		uc->switch_gpio = gpio;
+	mutex_lock(&uc->vbus_lock);
+	if (!on) {
+		rc = __uc120_switch_off(uc);
+		goto out;
 	}
-	gpio_set_value_cansleep(uc->switch_gpio, on);
-	return 0;
+	if (uc->switch_enabled)
+		goto out;
+	if (!uc->vbus_switch) {
+		/* never a dummy regulator */
+		if (!of_find_property(uc->spi->dev.of_node,
+				      "vbus-switch-supply", NULL)) {
+			rc = -ENODEV;
+			goto out;
+		}
+		r = devm_regulator_get(&uc->spi->dev, "vbus-switch");
+		if (IS_ERR(r)) {
+			rc = PTR_ERR(r);
+			goto out;
+		}
+		uc->vbus_switch = r;
+	}
+	if (regulator_is_enabled(uc->vbus_switch) != 0) {
+		/* somebody else drives it, or its state is unknown */
+		rc = -EBUSY;
+	} else {
+		rc = regulator_enable(uc->vbus_switch);
+		if (!rc)
+			uc->switch_enabled = true;
+	}
+out:
+	mutex_unlock(&uc->vbus_lock);
+	return rc;
 }
 
 static int uc120_op_vconn_supply(void *ctx, bool on)
@@ -387,11 +426,14 @@ static int uc120_op_vconn_supply(void *ctx, bool on)
 
 static int uc120_op_set_host(void *ctx, bool on)
 {
+	struct uc120 *uc = ctx;
+
+	uc->host_dirty = true;
 	/*
 	 * 2 = host without the boost (dwc3): VBUS is ours to switch, after
 	 * the checks in uc120_source.c
 	 */
-	return uc120_usb_set(ctx, POWER_SUPPLY_PROP_USB_OTG, on ? 2 : 0);
+	return uc120_usb_set(uc, POWER_SUPPLY_PROP_USB_OTG, on ? 2 : 0);
 }
 
 /*
@@ -569,6 +611,68 @@ static void uc120_calibration(struct device_node *np)
 		memcpy(params.cal, nominal, sizeof(params.cal));
 }
 
+#define UC120_HOST_OFF_MS	3000
+
+/*
+ * Before anything is suspended: VBUS off and host off, then wait until dwc3
+ * has taken the host down. It does that in work items that keep running
+ * while devices suspend. Gives up the suspend when that takes too long.
+ */
+static int uc120_sleep_prepare(struct uc120 *uc)
+{
+	struct power_supply *psy;
+	unsigned long end;
+
+	/* a PD negotiation may hold the lock for seconds: cut it short */
+	uc->core.abort = true;
+	mutex_lock(&uc->lock);
+	uc->core.abort = false;
+	uc120_core_suspend(&uc->core);
+	mutex_unlock(&uc->lock);
+
+	if (!uc->host_dirty)
+		return 0;
+	psy = uc120_usb_psy(uc);
+	end = jiffies + msecs_to_jiffies(UC120_HOST_OFF_MS);
+	while (psy && !dwc3_msm_host_stopped(psy)) {
+		if (time_after(jiffies, end)) {
+			dev_err(&uc->spi->dev,
+				"USB host still up, no suspend now\n");
+			return -EBUSY;
+		}
+		msleep(20);
+	}
+	uc->host_dirty = false;
+	return 0;
+}
+
+static void uc120_sleep_done(struct uc120 *uc)
+{
+	mutex_lock(&uc->lock);
+	uc120_core_resume(&uc->core);
+	mutex_unlock(&uc->lock);
+	uc->kick = true;
+	wake_up(&uc->wq);
+}
+
+/* PM_POST_* comes after a failed or refused PM_*_PREPARE too */
+static int uc120_pm_notify(struct notifier_block *nb, unsigned long action,
+			   void *data)
+{
+	struct uc120 *uc = container_of(nb, struct uc120, pm_nb);
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+		return uc120_sleep_prepare(uc) ? NOTIFY_BAD : NOTIFY_OK;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+		uc120_sleep_done(uc);
+		return NOTIFY_OK;
+	}
+	return NOTIFY_DONE;
+}
+
 static int uc120_probe(struct spi_device *spi)
 {
 	struct device_node *np = spi->dev.of_node;
@@ -585,7 +689,6 @@ static int uc120_probe(struct spi_device *spi)
 	if (!uc->tx || !uc->rx)
 		return -ENOMEM;
 	uc->spi = spi;
-	uc->switch_gpio = -1;
 	uc->saved_ua = -1;
 	mutex_init(&uc->lock);
 	mutex_init(&uc->vbus_lock);
@@ -643,6 +746,8 @@ static int uc120_probe(struct spi_device *spi)
 	}
 	uc120_dev = uc;
 	usb_register_notify(&uc120_usb_nb);
+	uc->pm_nb.notifier_call = uc120_pm_notify;
+	register_pm_notifier(&uc->pm_nb);
 	uc120_wake();
 	dev_info(&spi->dev, "UC120 Type-C PHY, mode %u\n", params.mode);
 	return 0;
@@ -660,6 +765,7 @@ static void uc120_quiesce(struct uc120 *uc, const char *why)
 	cancel_delayed_work_sync(&uc->watchdog);
 	mutex_lock(&uc->vbus_lock);
 	__uc120_vbus_off(uc);
+	__uc120_switch_off(uc);
 	mutex_unlock(&uc->vbus_lock);
 }
 
@@ -667,13 +773,10 @@ static int uc120_remove(struct spi_device *spi)
 {
 	struct uc120 *uc = spi_get_drvdata(spi);
 
+	unregister_pm_notifier(&uc->pm_nb);
 	usb_unregister_notify(&uc120_usb_nb);
 	uc120_quiesce(uc, "remove");
 	uc120_op_vconn_supply(uc, false);
-	if (uc->switch_gpio >= 0) {
-		gpio_set_value_cansleep(uc->switch_gpio, 0);
-		gpio_free(uc->switch_gpio);
-	}
 	device_remove_file(&spi->dev, &dev_attr_status);
 	return 0;
 }
@@ -683,35 +786,6 @@ static void uc120_shutdown(struct spi_device *spi)
 {
 	uc120_quiesce(spi_get_drvdata(spi), "shutdown");
 }
-
-#ifdef CONFIG_PM_SLEEP
-static int uc120_suspend(struct device *dev)
-{
-	struct uc120 *uc = dev_get_drvdata(dev);
-
-	/* a PD negotiation may hold the lock for seconds: cut it short */
-	uc->core.abort = true;
-	mutex_lock(&uc->lock);
-	uc->core.abort = false;
-	uc120_core_suspend(&uc->core);
-	mutex_unlock(&uc->lock);
-	return 0;
-}
-
-static int uc120_resume(struct device *dev)
-{
-	struct uc120 *uc = dev_get_drvdata(dev);
-
-	mutex_lock(&uc->lock);
-	uc120_core_resume(&uc->core);
-	mutex_unlock(&uc->lock);
-	uc->kick = true;
-	wake_up(&uc->wq);
-	return 0;
-}
-#endif
-
-static SIMPLE_DEV_PM_OPS(uc120_pm, uc120_suspend, uc120_resume);
 
 static const struct of_device_id uc120_of_match[] = {
 	{ .compatible = "microsoft,uc120" },
@@ -724,7 +798,6 @@ static struct spi_driver uc120_driver = {
 		.name = "uc120",
 		.owner = THIS_MODULE,
 		.of_match_table = uc120_of_match,
-		.pm = &uc120_pm,
 	},
 	.probe = uc120_probe,
 	.remove = uc120_remove,
