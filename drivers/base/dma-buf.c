@@ -27,8 +27,10 @@
 #include <linux/dma-buf.h>
 #include <linux/anon_inodes.h>
 #include <linux/export.h>
+#include <linux/module.h>
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
+#include <linux/reservation.h>
 
 static inline int is_dma_buf_file(struct file *);
 
@@ -39,14 +41,29 @@ struct dma_buf_list {
 
 static struct dma_buf_list db_list;
 
+/*
+ * An export without a backing-owned reservation uses the typed embedded
+ * object. The ownership and module fields are immutable after publication;
+ * an external reservation belongs to its exporter until the backing reference
+ * is dropped in its release callback.
+ */
+struct dma_buf_owned {
+	struct dma_buf dmabuf;
+	struct reservation_object reservation;
+	struct module *owner;
+	bool owns_reservation;
+};
+
 static int dma_buf_release(struct inode *inode, struct file *file)
 {
+	struct dma_buf_owned *owned;
 	struct dma_buf *dmabuf;
 
 	if (!is_dma_buf_file(file))
 		return -EINVAL;
 
 	dmabuf = file->private_data;
+	owned = container_of(dmabuf, struct dma_buf_owned, dmabuf);
 
 	BUG_ON(dmabuf->vmapping_counter);
 
@@ -56,7 +73,15 @@ static int dma_buf_release(struct inode *inode, struct file *file)
 	list_del(&dmabuf->list_node);
 	mutex_unlock(&db_list.lock);
 
-	kfree(dmabuf);
+	/*
+	 * The exporter callback may have destroyed an external reservation.
+	 * Never dereference it here. Drop our module ref after all callbacks.
+	 */
+	if (owned->owns_reservation)
+		reservation_object_fini(&owned->reservation);
+	if (owned->owner)
+		module_put(owned->owner);
+	kfree(owned);
 	return 0;
 }
 
@@ -91,51 +116,63 @@ static inline int is_dma_buf_file(struct file *file)
 }
 
 /**
- * dma_buf_export_named - Creates a new dma_buf, and associates an anon file
- * with this buffer, so it can be exported.
- * Also connect the allocator specific data and ops to the buffer.
- * Additionally, provide a name string for exporter; useful in debugging.
+ * dma_buf_export_with_info - Export a buffer using explicit ownership metadata
+ * @exp_info: exporter-provided parameters; may be released after this call
  *
- * @priv:	[in]	Attach private data of allocator to this buffer
- * @ops:	[in]	Attach allocator-defined dma buf ops to the new buffer.
- * @size:	[in]	Size of the buffer
- * @flags:	[in]	mode flags for the file.
- * @exp_name:	[in]	name of the exporting module - useful for debugging.
- *
- * Returns, on success, a newly created dma_buf object, which wraps the
- * supplied private data and operations for dma_buf_ops. On either missing
- * ops, or error in allocating struct dma_buf, will return negative error.
- *
+ * If resv is NULL, the wrapper owns and initializes a default reservation.
+ * Otherwise the exporter retains ownership of its initialized reservation
+ * and must keep it alive until the export is released. The core never
+ * initializes or finalizes it. An explicit module owner is pinned until
+ * final release, including through the exporter's release callback.
  */
-struct dma_buf *dma_buf_export_named(void *priv, const struct dma_buf_ops *ops,
-				size_t size, int flags, const char *exp_name)
+struct dma_buf *dma_buf_export_with_info(const struct dma_buf_export_info *exp_info)
 {
+	struct dma_buf_owned *owned;
 	struct dma_buf *dmabuf;
 	struct file *file;
+	int ret;
 
-	if (WARN_ON(!priv || !ops
-			  || !ops->map_dma_buf
-			  || !ops->unmap_dma_buf
-			  || !ops->release
-			  || !ops->kmap_atomic
-			  || !ops->kmap
-			  || !ops->mmap)) {
+	if (WARN_ON(!exp_info || !exp_info->priv || !exp_info->ops
+			  || !exp_info->ops->map_dma_buf
+			  || !exp_info->ops->unmap_dma_buf
+			  || !exp_info->ops->release
+			  || !exp_info->ops->kmap_atomic
+			  || !exp_info->ops->kmap
+			  || !exp_info->ops->mmap))
 		return ERR_PTR(-EINVAL);
+
+	if (exp_info->owner && !try_module_get(exp_info->owner))
+		return ERR_PTR(-ENOENT);
+
+	BUILD_BUG_ON(__alignof__(struct dma_buf_owned) > ARCH_KMALLOC_MINALIGN);
+	BUILD_BUG_ON(offsetof(struct dma_buf_owned, reservation) %
+		     __alignof__(struct reservation_object));
+	owned = kzalloc(sizeof(*owned), GFP_KERNEL);
+	if (owned == NULL) {
+		ret = -ENOMEM;
+		goto err_module;
 	}
 
-	dmabuf = kzalloc(sizeof(struct dma_buf), GFP_KERNEL);
-	if (dmabuf == NULL)
-		return ERR_PTR(-ENOMEM);
+	dmabuf = &owned->dmabuf;
+	dmabuf->priv = exp_info->priv;
+	dmabuf->ops = exp_info->ops;
+	dmabuf->size = exp_info->size;
+	dmabuf->exp_name = exp_info->exp_name;
+	owned->owner = exp_info->owner;
 
-	dmabuf->priv = priv;
-	dmabuf->ops = ops;
-	dmabuf->size = size;
-	dmabuf->exp_name = exp_name;
+	owned->owns_reservation = !exp_info->resv;
+	if (owned->owns_reservation) {
+		dmabuf->resv = &owned->reservation;
+		reservation_object_init(dmabuf->resv);
+	} else {
+		dmabuf->resv = exp_info->resv;
+	}
 
-	file = anon_inode_getfile("dmabuf", &dma_buf_fops, dmabuf, flags);
+	file = anon_inode_getfile("dmabuf", &dma_buf_fops, dmabuf,
+				  exp_info->flags);
 	if (IS_ERR(file)) {
-		kfree(dmabuf);
-		return ERR_CAST(file);
+		ret = PTR_ERR(file);
+		goto err_owned;
 	}
 	dmabuf->file = file;
 
@@ -147,6 +184,43 @@ struct dma_buf *dma_buf_export_named(void *priv, const struct dma_buf_ops *ops,
 	mutex_unlock(&db_list.lock);
 
 	return dmabuf;
+
+err_owned:
+	if (owned->owns_reservation)
+		reservation_object_fini(&owned->reservation);
+	kfree(owned);
+err_module:
+	if (exp_info->owner)
+		module_put(exp_info->owner);
+	return ERR_PTR(ret);
+}
+EXPORT_SYMBOL_GPL(dma_buf_export_with_info);
+
+/**
+ * dma_buf_export_named - Legacy five-argument export interface
+ * @priv: allocator private data
+ * @ops: allocator-defined operations
+ * @size: size of the buffer
+ * @flags: file mode flags
+ * @exp_name: exporter name
+ *
+ * Preserve the old source API and ownership behaviour; these callers did
+ * not supply a module pointer or external reservation.
+ */
+struct dma_buf *dma_buf_export_named(void *priv, const struct dma_buf_ops *ops,
+				size_t size, int flags, const char *exp_name)
+{
+	const struct dma_buf_export_info exp_info = {
+		.exp_name = exp_name,
+		.owner = NULL,
+		.ops = ops,
+		.size = size,
+		.flags = flags,
+		.resv = NULL,
+		.priv = priv,
+	};
+
+	return dma_buf_export_with_info(&exp_info);
 }
 EXPORT_SYMBOL_GPL(dma_buf_export_named);
 
