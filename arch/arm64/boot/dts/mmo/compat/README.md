@@ -52,3 +52,8 @@ drive power. I2C, busy polling and position readback still passed while the
 lens never moved. With the supply, PDAF phase/DAC slope went from ~0 to
 0.84–0.91 and the lens moves visibly. The fdtput-only change and phone tests are in
 `work/camera-re16-20261211/boot-vaf` and `phone/RAPORT-TESTOW.md`.
+
+2026-12-23 microSD power: the Hill variant drops `regulator-always-on` from
+L21 and L13 so that switching the slot off really removes card power (the
+Windows PEP does the same). The pinned files are unchanged, so a build without
+`TALKMAN_HILL_FLASH=1` keeps the old behaviour. Not yet booted on a phone.
