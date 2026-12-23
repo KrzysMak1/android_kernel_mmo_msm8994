@@ -679,6 +679,12 @@ static s32 __extract_uni_name_from_name_entry(NAME_DENTRY_T *ep, u16 *uniname, s
 #define DIRENT_STEP_NAME	(2)
 #define DIRENT_STEP_SECD	(3)
 
+/*
+ * Name entries (15 units each) of the longest name. The count of a file set
+ * comes from the card and must not run past UNI_NAME_T.
+ */
+#define MAX_NAME_ENTRIES	(MAX_NAME_LENGTH / 15)
+
 /* return values of exfat_find_dir_entry()
  * >= 0 : return dir entiry position with the name in dir
  * -EEXIST : (root dir, ".") it is the root dir itself
@@ -798,7 +804,9 @@ rewind:
 			}
 
 			if (entry_type == TYPE_EXTEND) {
-				if (step != DIRENT_STEP_NAME) {
+				/* order is 1 + name entries already compared */
+				if ((step != DIRENT_STEP_NAME) ||
+						(order > MAX_NAME_ENTRIES)) {
 					step = DIRENT_STEP_FILE;
 					continue;
 				}
@@ -944,7 +952,7 @@ static void exfat_get_uniname_from_ext_entry(struct super_block *sb, CHAIN_T *p_
 	 * Third entry  : first file-name entry
 	 * So, the index of first file-name dentry should start from 2.
 	 */
-	for (i = 2; i < es->num_entries; i++, ep++) {
+	for (i = 2; i < es->num_entries && i < 2 + MAX_NAME_ENTRIES; i++, ep++) {
 		if (exfat_get_entry_type(ep) != TYPE_EXTEND)
 			goto out;
 
