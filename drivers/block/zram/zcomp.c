@@ -286,6 +286,13 @@ ssize_t zcomp_available_show(const char *comp, char *buf)
 	return sz;
 }
 
+const char *zcomp_algorithm_name(const char *comp)
+{
+	struct zcomp_backend *backend = find_backend(comp);
+
+	return backend ? backend->name : NULL;
+}
+
 bool zcomp_set_max_streams(struct zcomp *comp, int num_strm)
 {
 	return comp->set_max_streams(comp, num_strm);
