@@ -46,8 +46,12 @@ def compact(s):
 
 class SourceAccounting(unittest.TestCase):
     def test_exact_count_ignores_nonmembership_references(self):
-        # Compile the real function, unchanged, with tiny local record types.
-        fixture = r'''
+        # Compile the real wrapper, plus the real helper when present, with
+        # tiny local records. The fake integer lock is not a concurrency test.
+        has_helper = bool(re.search(r'^int __cgroup_task_count\(', CORE, re.M))
+        routines = ((definition('__cgroup_task_count') + '\n') if has_helper else '')
+        routines += definition('cgroup_task_count')
+        fixture = '#define HAS_LOCKED_HELPER %d\n' % has_helper + r'''
 #include <assert.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -55,13 +59,14 @@ struct css_set { int refcount; int nr_tasks; };
 struct cgrp_cset_link { struct css_set *cset; };
 struct link_array { struct cgrp_cset_link *data; size_t len; };
 struct cgroup { struct link_array cset_links; };
-static int css_set_lock;
-#define spin_lock_irq(x) ((void)(x))
-#define spin_unlock_irq(x) ((void)(x))
+static int css_set_lock, takes, releases, lock_checks;
+#define spin_lock_irq(x) do { assert(*(x)==0); *(x)=1; ++takes; } while (0)
+#define spin_unlock_irq(x) do { assert(*(x)==1); *(x)=0; ++releases; } while (0)
+#define lockdep_assert_held(x) do { assert(*(x)==1); ++lock_checks; } while (0)
 #define atomic_read(x) (*(x))
 #define list_for_each_entry(it, h, field) \
     for (it = (h)->data; it < (h)->data + (h)->len; ++it)
-''' + definition('cgroup_task_count') + r'''
+''' + routines + r'''
 int main(void) {
     struct css_set sets[] = {{9, 2}, {7, 0}, {4, 3}};
     struct cgrp_cset_link links[] = {{&sets[0]}, {&sets[1]}, {&sets[2]}};
@@ -76,7 +81,22 @@ int main(void) {
     assert(cgroup_task_count(&group) == 2);
     sets[0].nr_tasks = 0;
     assert(cgroup_task_count(&group) == 0);
+    assert(css_set_lock==0 && takes==5 && releases==5);
     puts("5 neutral actual-count assertions passed");
+#if HAS_LOCKED_HELPER
+    assert(lock_checks==5);
+    sets[0].nr_tasks=2;
+    group.cset_links.len=3;
+    spin_lock_irq(&css_set_lock);
+    assert(__cgroup_task_count(&group)==5);
+    assert(__cgroup_task_count(&empty)==0);
+    assert(css_set_lock==1 && takes==6 && releases==5 && lock_checks==7);
+    spin_unlock_irq(&css_set_lock);
+    assert(css_set_lock==0 && takes==6 && releases==6);
+    puts("locked helper neutral arithmetic and integer lock contract passed");
+#else
+    assert(lock_checks==0);
+#endif
     return 0;
 }
 '''
@@ -91,6 +111,24 @@ int main(void) {
             result = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('5 neutral actual-count assertions passed', result.stdout)
+            if has_helper:
+                self.assertIn('locked helper neutral arithmetic and integer lock contract passed', result.stdout)
+
+    def test_locked_helper_internal_scope(self):
+        internal = ROOT / 'kernel/cgroup/cgroup-internal.h'
+        self.assertTrue(internal.is_file(), 'missing internal locked count helper header')
+        self.assertIn('int __cgroup_task_count(const struct cgroup *cgrp);', internal.read_text(encoding='utf-8'))
+        self.assertIn('#include "cgroup/cgroup-internal.h"', CORE)
+        helper = compact(definition('__cgroup_task_count'))
+        wrapper = compact(definition('cgroup_task_count'))
+        self.assertIn('lockdep_assert_held(&css_set_lock);', helper)
+        self.assertIn('count+=link->cset->nr_tasks;', helper)
+        self.assertNotIn('spin_lock', helper)
+        self.assertNotIn('spin_unlock', helper)
+        self.assertIn('spin_lock_irq(&css_set_lock);count=__cgroup_task_count(cgrp);spin_unlock_irq(&css_set_lock);returncount;', wrapper)
+        self.assertTrue(wrapper.startswith('staticintcgroup_task_count('))
+        self.assertEqual(len(re.findall(r'\b__cgroup_task_count\(', CORE)), 2)
+        self.assertNotRegex(CORE, r'EXPORT_SYMBOL(?:_GPL)?\s*\(\s*__cgroup_task_count\s*\)')
 
     def test_internal_field_and_existing_list_predicate(self):
         css = HEADER.split('struct css_set {', 1)[1].split('\n};', 1)[0]
