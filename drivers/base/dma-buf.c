@@ -29,6 +29,7 @@
 #include <linux/export.h>
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
+#include <linux/reservation.h>
 
 static inline int is_dma_buf_file(struct file *);
 
@@ -39,14 +40,26 @@ struct dma_buf_list {
 
 static struct dma_buf_list db_list;
 
+/*
+ * Each legacy export owns a separate reservation object. Keep it in a typed
+ * wrapper, rather than assuming alignment of extra bytes after struct dma_buf.
+ * This is not a reservation shared by multiple exports of a backing object.
+ */
+struct dma_buf_owned {
+	struct dma_buf dmabuf;
+	struct reservation_object reservation;
+};
+
 static int dma_buf_release(struct inode *inode, struct file *file)
 {
+	struct dma_buf_owned *owned;
 	struct dma_buf *dmabuf;
 
 	if (!is_dma_buf_file(file))
 		return -EINVAL;
 
 	dmabuf = file->private_data;
+	owned = container_of(dmabuf, struct dma_buf_owned, dmabuf);
 
 	BUG_ON(dmabuf->vmapping_counter);
 
@@ -56,7 +69,8 @@ static int dma_buf_release(struct inode *inode, struct file *file)
 	list_del(&dmabuf->list_node);
 	mutex_unlock(&db_list.lock);
 
-	kfree(dmabuf);
+	reservation_object_fini(&owned->reservation);
+	kfree(owned);
 	return 0;
 }
 
@@ -110,6 +124,7 @@ static inline int is_dma_buf_file(struct file *file)
 struct dma_buf *dma_buf_export_named(void *priv, const struct dma_buf_ops *ops,
 				size_t size, int flags, const char *exp_name)
 {
+	struct dma_buf_owned *owned;
 	struct dma_buf *dmabuf;
 	struct file *file;
 
@@ -123,18 +138,26 @@ struct dma_buf *dma_buf_export_named(void *priv, const struct dma_buf_ops *ops,
 		return ERR_PTR(-EINVAL);
 	}
 
-	dmabuf = kzalloc(sizeof(struct dma_buf), GFP_KERNEL);
-	if (dmabuf == NULL)
+	BUILD_BUG_ON(__alignof__(struct dma_buf_owned) > ARCH_KMALLOC_MINALIGN);
+	BUILD_BUG_ON(offsetof(struct dma_buf_owned, reservation) %
+		     __alignof__(struct reservation_object));
+	owned = kzalloc(sizeof(*owned), GFP_KERNEL);
+	if (owned == NULL)
 		return ERR_PTR(-ENOMEM);
 
+	dmabuf = &owned->dmabuf;
 	dmabuf->priv = priv;
 	dmabuf->ops = ops;
 	dmabuf->size = size;
 	dmabuf->exp_name = exp_name;
 
+	dmabuf->resv = &owned->reservation;
+	reservation_object_init(dmabuf->resv);
+
 	file = anon_inode_getfile("dmabuf", &dma_buf_fops, dmabuf, flags);
 	if (IS_ERR(file)) {
-		kfree(dmabuf);
+		reservation_object_fini(&owned->reservation);
+		kfree(owned);
 		return ERR_CAST(file);
 	}
 	dmabuf->file = file;

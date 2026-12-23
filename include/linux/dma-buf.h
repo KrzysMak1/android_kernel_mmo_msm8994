@@ -34,6 +34,7 @@
 struct device;
 struct dma_buf;
 struct dma_buf_attachment;
+struct reservation_object;
 
 /**
  * struct dma_buf_ops - operations possible on struct dma_buf
@@ -115,6 +116,8 @@ struct dma_buf_ops {
  * @exp_name: name of the exporter; useful for debugging.
  * @list_node: node for dma_buf accounting and debugging.
  * @priv: exporter specific private data for this buffer object.
+ * @resv: reservation owned by this export wrapper. Valid while the caller
+ *	  holds a dma_buf reference; does not yet track the exporter's fences.
  */
 struct dma_buf {
 	size_t size;
@@ -128,6 +131,7 @@ struct dma_buf {
 	const char *exp_name;
 	struct list_head list_node;
 	void *priv;
+	struct reservation_object *resv;
 };
 
 /**
