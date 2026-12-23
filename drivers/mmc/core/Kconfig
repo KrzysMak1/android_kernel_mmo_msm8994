@@ -41,3 +41,14 @@ config MMC_PARANOID_SD_INIT
 	  about re-trying SD init requests. This can be a useful
 	  work-around for buggy controllers and hardware. Enable
 	  if you are experiencing issues with SD detection.
+
+config TALKMAN_SD_INIT_TUNING_FALLBACK
+	bool "Experimental strict SDR104 init tuning fallback (Talkman review)"
+	depends on MMC_SDHCI && MMC_PARANOID_SD_INIT
+	default n
+	help
+	  During SD SDR104 initialization, request the SDHCI tuning result
+	  without hiding a real error for retuning. On an error reduce the
+	  host SDR104 capability as in the Talkman donor. Other tuning paths,
+	  SDIO and normal retuning keep their existing behavior. This is
+	  an experimental opt-in; compile proof is not hardware qualification.

@@ -2410,7 +2410,12 @@ static int sdhci_card_busy(struct mmc_host *mmc)
 	return !(present_state & SDHCI_DATA_LVL_MASK);
 }
 
+#ifdef CONFIG_TALKMAN_SD_INIT_TUNING_FALLBACK /* strict SD init review */
+static int sdhci_execute_tuning_common(struct mmc_host *mmc, u32 opcode,
+				       bool strict_sd_init)
+#else /* CONFIG_TALKMAN_SD_INIT_TUNING_FALLBACK strict SD init review */
 static int sdhci_execute_tuning(struct mmc_host *mmc, u32 opcode)
+#endif /* CONFIG_TALKMAN_SD_INIT_TUNING_FALLBACK strict SD init review */
 {
 	struct sdhci_host *host;
 	u16 ctrl;
@@ -2602,8 +2607,14 @@ out:
 	 * them. SDHCI_USING_RETUNING_TIMER means the host is currently using
 	 * a retuning timer to do the retuning for the card.
 	 */
+#ifdef CONFIG_TALKMAN_SD_INIT_TUNING_FALLBACK /* strict SD init review */
+	if (err && (host->flags & SDHCI_USING_RETUNING_TIMER) &&
+	    !strict_sd_init)
+		err = 0;
+#else /* CONFIG_TALKMAN_SD_INIT_TUNING_FALLBACK strict SD init review */
 	if (err && (host->flags & SDHCI_USING_RETUNING_TIMER))
 		err = 0;
+#endif /* CONFIG_TALKMAN_SD_INIT_TUNING_FALLBACK strict SD init review */
 
 	sdhci_clear_set_irqs(host, SDHCI_INT_DATA_AVAIL, ier);
 	spin_unlock(&host->lock);
@@ -2613,6 +2624,18 @@ out:
 	return err;
 }
 
+#ifdef CONFIG_TALKMAN_SD_INIT_TUNING_FALLBACK /* strict SD init review */
+
+static int sdhci_execute_tuning(struct mmc_host *mmc, u32 opcode)
+{
+	return sdhci_execute_tuning_common(mmc, opcode, false);
+}
+
+static int sdhci_execute_sd_init_tuning(struct mmc_host *mmc, u32 opcode)
+{
+	return sdhci_execute_tuning_common(mmc, opcode, true);
+}
+#endif /* CONFIG_TALKMAN_SD_INIT_TUNING_FALLBACK strict SD init review */
 
 static void sdhci_enable_preset_value(struct sdhci_host *host, bool enable)
 {
@@ -2731,6 +2754,9 @@ static const struct mmc_host_ops sdhci_ops = {
 	.enable_sdio_irq = sdhci_enable_sdio_irq,
 	.start_signal_voltage_switch	= sdhci_start_signal_voltage_switch,
 	.execute_tuning			= sdhci_execute_tuning,
+#ifdef CONFIG_TALKMAN_SD_INIT_TUNING_FALLBACK /* strict SD init review */
+	.execute_sd_init_tuning		= sdhci_execute_sd_init_tuning,
+#endif /* CONFIG_TALKMAN_SD_INIT_TUNING_FALLBACK strict SD init review */
 	.card_event			= sdhci_card_event,
 	.card_busy	= sdhci_card_busy,
 	.enable		= sdhci_enable,
