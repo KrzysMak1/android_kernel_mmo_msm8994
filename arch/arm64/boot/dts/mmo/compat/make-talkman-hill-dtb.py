@@ -106,16 +106,28 @@ node = """\t\t\tqcom,led-flash@60 {
 text = text[:m.start(1)] + node + text[m.start(1):]
 
 # --- battery JEITA zones ----------------------------------------------------
-# The pinned DTB has cool -5 C / cold -10 C and terminates at 100 mA.  The
-# Windows battery driver of this phone (qcbattmngr registry) has its standard
-# zone from 16 C, charges down to 0 C and ends at iTerm 200 mA.
+# The pinned DTB has cool -5 C / cold -10 C.  The Windows battery driver of
+# this phone (qcbattmngr registry) has its standard zone from 16 C and charges
+# down to 0 C.
+#
+# Safety timer off, as in common/charger.dtsi: at 500 mA the pack does not
+# reach termination inside 768 min and the timer latches the charger off until
+# VBUS is removed.  The charger's own hot/cold stop is switched on explicitly
+# below, instead of being whatever the boot loader left.
 for prop, old, new in (("qcom,cool-bat-decidegc", "0xffffffce", 160),
                        ("qcom,cold-bat-decidegc", "0xffffff9c", 0),
-                       ("qcom,iterm-ma", "0x64", 200)):
+                       ("qcom,charging-timeout-mins", "0x300", 0)):
     m = once(r"\t%s = <(0x[0-9a-f]+)>;" % prop)
     if m.group(1) != old:
         die(prop + " " + m.group(1))
     text = text[:m.start(1)] + "0x%02x" % new + text[m.end(1):]
+
+if "qcom,jeita-temp-hard-limit" in text:
+    die("jeita-temp-hard-limit is there already")
+m = once(r"\n(\t+)qcom,charging-timeout-mins = <0x00>;")
+text = (text[:m.end()] +
+        "\n%sqcom,jeita-temp-hard-limit = <0x01>;" % m.group(1) +
+        text[m.end():])
 
 subprocess.run([dtc, "-q", "-I", "dts", "-O", "dtb", "-o", dst, "-"],
                input=text.encode(), check=True)
