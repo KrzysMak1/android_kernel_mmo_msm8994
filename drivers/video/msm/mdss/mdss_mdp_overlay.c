@@ -3132,7 +3132,7 @@ static ssize_t talkman_pcc_format_store(struct device *dev,
 {
 	struct fb_info *fbi = dev_get_drvdata(dev);
 	struct msm_fb_data_type *mfd = fbi->par;
-	bool twos;
+	bool twos, old;
 	int ret;
 
 	if (sysfs_streq(buf, "twos"))
@@ -3143,8 +3143,11 @@ static ssize_t talkman_pcc_format_store(struct device *dev,
 		return -EINVAL;
 
 	mutex_lock(&talkman_pcc_lock);
+	old = talkman_pcc_twos;
 	talkman_pcc_twos = twos;
 	ret = talkman_pcc_apply(mfd);
+	if (ret)
+		talkman_pcc_twos = old;
 	mutex_unlock(&talkman_pcc_lock);
 	return ret ? ret : count;
 }
