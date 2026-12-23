@@ -1606,7 +1606,8 @@ static int smbchg_set_fastchg_current(struct smbchg_chip *chip,
 	if (chip->sw_esr_pulse_en)
 		current_ma = 300;
 
-	if (chip->customized_jeita && chip->batt_warm)
+	/* Reduced current in the soft warm and soft cool zones. */
+	if (chip->customized_jeita && (chip->batt_warm || chip->batt_cool))
 		current_ma = min(current_ma, chip->fastchg_current_comp);
 
 	/* If the requested FCC is same, do not configure it again */
@@ -3071,6 +3072,14 @@ static int smbchg_update_input_max(struct smbchg_chip *chip)
 
 	if (!is_usb_present(chip) || !chip->aicl_complete)
 		return 0;
+	/*
+	 * 0 means AICL is suspended or unreadable, not a measured limit.
+	 * Taking it as the input limit set iusb = 0 at boot on a PC port and,
+	 * once the port was typed SDP, nothing raised it again: the phone
+	 * did not charge from a computer.
+	 */
+	if (aicl_level <= 0)
+		return 0;
 
 	rc = chip->usb_psy->get_property(chip->usb_psy,
 				POWER_SUPPLY_PROP_TYPE, &prop);
@@ -4436,7 +4445,7 @@ static irqreturn_t batt_cold_handler(int irq, void *_chip)
 {
 	struct smbchg_chip *chip = _chip;
 	u8 reg = 0;
-	bool unused, new_state;
+	bool new_state;
 
 	smbchg_read(chip, &reg, chip->bat_if_base + RT_STS, 1);
 	new_state = !!(reg & COLD_BAT_HARD_BIT);
@@ -4444,10 +4453,11 @@ static irqreturn_t batt_cold_handler(int irq, void *_chip)
 	if (new_state)
 		pr_info("stop charging by cold temp\n");
 
-	/* keep to disable charging until cool threshold */
-	if (chip->customized_jeita && !new_state && chip->batt_cold)
-		smbchg_battchg_en(chip, 0, REASON_BATTCHG_THERM, &unused);
-
+	/*
+	 * Above the cold limit charge at once: the cool zone already limits
+	 * the current, and waiting for its upper end (15 C) would leave a
+	 * phone used in winter without charging.
+	 */
 	chip->batt_cold = new_state;
 	smbchg_parallel_usb_check_ok(chip);
 	if (chip->psy_registered)
@@ -4495,8 +4505,16 @@ static irqreturn_t batt_cool_handler(int irq, void *_chip)
 	chip->batt_cool = !!(reg & COLD_BAT_SOFT_BIT);
 	pr_smb(PR_INTERRUPT, "triggered: 0x%02x\n", reg);
 
-	if (chip->customized_jeita && !chip->batt_cool)
-		smbchg_battchg_en(chip, 1, REASON_BATTCHG_THERM, &unused);
+	if (chip->batt_cool)
+		pr_info("reduced ibat (cool)\n");
+
+	if (chip->customized_jeita) {
+		smbchg_set_fastchg_current(chip,
+				chip->cfg_fastchg_current_ma);
+		if (!chip->batt_cool)
+			smbchg_battchg_en(chip, 1,
+				REASON_BATTCHG_THERM, &unused);
+	}
 
 	smbchg_parallel_usb_check_ok(chip);
 	if (chip->psy_registered)

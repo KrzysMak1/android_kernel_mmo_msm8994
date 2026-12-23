@@ -105,5 +105,16 @@ node = """\t\t\tqcom,led-flash@60 {
 """ % gpio_ph
 text = text[:m.start(1)] + node + text[m.start(1):]
 
+# --- battery JEITA zones ----------------------------------------------------
+# The pinned DTB has cool -5 C / cold -10 C.  Reduced charge current below 15 C
+# and no charging below 0 C, as the driver's customized-jeita path expects; the
+# Windows battery driver of this phone uses 16 C and 0 C (500 mA when cool).
+for prop, old, new in (("qcom,cool-bat-decidegc", "0xffffffce", 150),
+                       ("qcom,cold-bat-decidegc", "0xffffff9c", 0)):
+    m = once(r"\t%s = <(0x[0-9a-f]+)>;" % prop)
+    if m.group(1) != old:
+        die(prop + " " + m.group(1))
+    text = text[:m.start(1)] + "0x%02x" % new + text[m.end(1):]
+
 subprocess.run([dtc, "-q", "-I", "dts", "-O", "dtb", "-o", dst, "-"],
                input=text.encode(), check=True)
