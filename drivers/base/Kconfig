@@ -210,6 +210,15 @@ config DMA_SHARED_BUFFER
 	  APIs extension; the file's descriptor can then be passed on to other
 	  driver.
 
+config DMABUF_HEAPS
+	bool "DMA-BUF userland memory heap registry"
+	depends on DMA_SHARED_BUFFER
+	default n
+	help
+	  Enable registration of permanent built-in DMA-BUF exporters as
+	  heap devices in /dev/dma_heap/. This option alone registers no
+	  heaps and provides no backing memory allocator.
+
 config CMA
 	bool "Contiguous Memory Allocator"
 	depends on HAVE_DMA_CONTIGUOUS && HAVE_MEMBLOCK
