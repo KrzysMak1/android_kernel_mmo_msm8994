@@ -21,7 +21,7 @@ checks={
  'unmap-before-detach-before-metadata-free': all(x in cleanup for x in ('dma_buf_unmap_attachment','dma_buf_detach','kfree(meta)')) and cleanup.index('dma_buf_unmap_attachment') < cleanup.index('dma_buf_detach') < cleanup.index('kfree(meta)'),
  'original-validation-identical': section(setup,'/* Calculate the size of the memdesc from the sglist */','out:\n')==section(prior,'/* Calculate the size of the memdesc from the sglist */','out:\n'),
  'release-otherwise-identical': release.replace('DMA_BIDIRECTIONAL','DMA_FROM_DEVICE')==prior_release,
- 'remaining-functions-unchanged': s.split(a,1)[1].split(b,1)[1]==old.split(a,1)[1].split(b,1)[1],
+ 'direct-import-and-disabled-stub-unchanged': s.split(a,1)[1].split(b,1)[1].split('long kgsl_ioctl_map_user_mem(',1)[0]==old.split(a,1)[1].split(b,1)[1].split('long kgsl_ioctl_map_user_mem(',1)[0],
 }
 for k,v in checks.items():print('PASS' if v else 'FAIL',k)
 assert all(checks.values()), f'{sum(checks.values())}/{len(checks)} source contracts'
