@@ -260,6 +260,7 @@ struct smbchg_chip {
 	struct delayed_work		policy_work;
 	struct alarm			policy_alarm;
 	struct mutex			policy_lock;
+	struct wakeup_source		policy_ws;
 	int				policy_zone;
 	int				policy_step;
 	int				policy_fcc_ma;
@@ -2869,8 +2870,13 @@ static void smbchg_policy_work(struct work_struct *work)
 /* something changed: look now */
 static void smbchg_policy_poke(struct smbchg_chip *chip)
 {
-	/* an interrupt may have woken the phone: stay up until it is handled */
-	pm_wakeup_event(chip->dev, 1000);
+	/*
+	 * An interrupt may have woken the phone: stay up until it is handled.
+	 * A wakeup source of its own, because the end of a timed event releases
+	 * the whole source, and the one of the device holds
+	 * smbchg_stay_awake().
+	 */
+	__pm_wakeup_event(&chip->policy_ws, 1000);
 	mod_delayed_work(system_wq, &chip->policy_work, 0);
 }
 
@@ -2888,6 +2894,11 @@ static void smbchg_policy_stop(struct smbchg_chip *chip)
 	alarm_cancel(&chip->policy_alarm);
 	cancel_delayed_work_sync(&chip->policy_work);
 	alarm_cancel(&chip->policy_alarm);
+}
+
+static void smbchg_policy_ws_trash(void *data)
+{
+	wakeup_source_trash(data);
 }
 
 static int smbchg_policy_param_set(const char *val,
@@ -6576,6 +6587,13 @@ static int smbchg_probe(struct spmi_device *spmi)
 	chip->usb_3a = smbchg_usb_3a;
 	chip->warm_48 = smbchg_warm_48;
 	device_init_wakeup(chip->dev, true);
+	wakeup_source_init(&chip->policy_ws, "smbchg_policy");
+	rc = devm_add_action(chip->dev, smbchg_policy_ws_trash,
+			     &chip->policy_ws);
+	if (rc) {
+		wakeup_source_trash(&chip->policy_ws);
+		return rc;
+	}
 	init_completion(&chip->aicl_rerun_done);
 
 	rc = smbchg_parse_peripherals(chip);
