@@ -3103,10 +3103,15 @@ int mdss_mdp_argc_config(struct mdp_pgc_lut_data *config,
 
 	disp_num = PP_BLOCK(config->block) - MDP_LOGICAL_BLOCK_DISP_0;
 	ret = pp_get_dspp_num(disp_num, &dspp_num);
-	if (ret) {
+	if (ret && (config->flags & MDP_PP_OPS_READ)) {
 		pr_err("%s, no dspp connects to disp %d\n", __func__, disp_num);
 		goto argc_config_exit;
 	}
+	/*
+	 * Writes are only cached here (as for PCC and IGC) and programmed by
+	 * the next commit, so they must work while the display is off.
+	 */
+	ret = 0;
 
 	switch (PP_LOCAT(config->block)) {
 	case MDSS_PP_LM_CFG:

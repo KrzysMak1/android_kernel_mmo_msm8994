@@ -2987,6 +2987,16 @@ static s32 talkman_pcc_m[9] = {TALKMAN_PCC_ONE, 0, 0,
 			       0, 0, TALKMAN_PCC_ONE};
 static bool talkman_pcc_twos = true;
 
+/*
+ * Blocks of the ROM's Windows colour pipeline that user space has enabled on
+ * the primary display with MSMFB_MDP_PP (protected by talkman_pcc_lock). While
+ * one is enabled the sysfs files below must not reprogram the PCC.
+ */
+#define TALKMAN_PP_PCC		BIT(0)
+#define TALKMAN_PP_IGC		BIT(1)
+#define TALKMAN_PP_PGC		BIT(2)
+static u32 talkman_pp_owned;
+
 static u32 talkman_pcc_encode(s64 v)
 {
 	u32 mag;
@@ -3015,6 +3025,11 @@ static int talkman_pcc_apply(struct msm_fb_data_type *mfd)
 	bool identity = true;
 	u32 copyback = 0;
 	int i, j, ret;
+
+	if (!mfd->index && talkman_pp_owned) {
+		pr_warn_ratelimited("talkman pcc: colour pipeline active\n");
+		return -EBUSY;
+	}
 
 	memset(&cfg, 0, sizeof(cfg));
 	rows[0] = &cfg.r;
@@ -3132,7 +3147,7 @@ static ssize_t talkman_pcc_format_store(struct device *dev,
 {
 	struct fb_info *fbi = dev_get_drvdata(dev);
 	struct msm_fb_data_type *mfd = fbi->par;
-	bool twos;
+	bool twos, old;
 	int ret;
 
 	if (sysfs_streq(buf, "twos"))
@@ -3143,12 +3158,28 @@ static ssize_t talkman_pcc_format_store(struct device *dev,
 		return -EINVAL;
 
 	mutex_lock(&talkman_pcc_lock);
+	old = talkman_pcc_twos;
 	talkman_pcc_twos = twos;
 	ret = talkman_pcc_apply(mfd);
+	if (ret)
+		talkman_pcc_twos = old;
 	mutex_unlock(&talkman_pcc_lock);
 	return ret ? ret : count;
 }
 
+/* "1 <mask of TALKMAN_PP_*>": this kernel takes the colour pipeline. */
+static ssize_t talkman_pp_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	ssize_t n;
+
+	mutex_lock(&talkman_pcc_lock);
+	n = scnprintf(buf, PAGE_SIZE, "1 %u\n", talkman_pp_owned);
+	mutex_unlock(&talkman_pcc_lock);
+	return n;
+}
+
+static DEVICE_ATTR(talkman_pp, S_IRUGO, talkman_pp_show, NULL);
 static DEVICE_ATTR(rgb, S_IRUGO | S_IWUSR | S_IWGRP, talkman_rgb_show,
 	talkman_rgb_store);
 static DEVICE_ATTR(pcc_matrix, S_IRUGO | S_IWUSR | S_IWGRP,
@@ -3172,6 +3203,7 @@ static struct attribute *mdp_overlay_sysfs_attrs[] = {
 	&dev_attr_rgb.attr,
 	&dev_attr_pcc_matrix.attr,
 	&dev_attr_pcc_format.attr,
+	&dev_attr_talkman_pp.attr,
 	&dev_attr_msm_cmd_autorefresh_en.attr,
 	NULL,
 };
@@ -3883,6 +3915,39 @@ static int mdss_mdp_pp_is_disable_op(struct msmfb_mdp_pp *pp)
 	return ret;
 }
 
+/*
+ * PCC, input LUT and DSPP gamma writes on the primary display: the operations
+ * of the colour pipeline. They work with partial update because every one of
+ * them makes the next frame a full one. Returns the TALKMAN_PP_* bit and the
+ * ops of the request, or 0 for everything else.
+ */
+static u32 talkman_pp_op(struct msm_fb_data_type *mfd,
+		struct msmfb_mdp_pp *pp, u32 *ops)
+{
+	struct mdp_lut_cfg_data *lut = &pp->data.lut_cfg_data;
+	u32 block, bit;
+
+	if (pp->op == mdp_op_pcc_cfg) {
+		block = pp->data.pcc_cfg_data.block;
+		*ops = pp->data.pcc_cfg_data.ops;
+		bit = TALKMAN_PP_PCC;
+	} else if (pp->op == mdp_op_lut_cfg && lut->lut_type == mdp_lut_igc) {
+		block = lut->data.igc_lut_data.block;
+		*ops = lut->data.igc_lut_data.ops;
+		bit = TALKMAN_PP_IGC;
+	} else if (pp->op == mdp_op_lut_cfg && lut->lut_type == mdp_lut_pgc) {
+		block = lut->data.pgc_lut_data.block;
+		*ops = lut->data.pgc_lut_data.flags;
+		bit = TALKMAN_PP_PGC;
+	} else {
+		return 0;
+	}
+	if (mfd->index || (*ops & MDP_PP_OPS_READ) ||
+			block != (MDP_LOGICAL_BLOCK_DISP_0 | MDSS_PP_DSPP_CFG))
+		return 0;
+	return bit;
+}
+
 static int mdss_mdp_pp_ioctl(struct msm_fb_data_type *mfd,
 				void __user *argp)
 {
@@ -3892,6 +3957,7 @@ static int mdss_mdp_pp_ioctl(struct msm_fb_data_type *mfd,
 	u32 copyback = 0;
 	u32 copy_from_kernel = 0;
 	struct mdss_overlay_private *mdp5_data = mfd_to_mdp5_data(mfd);
+	u32 talkman, talkman_ops = 0;
 
 	if (!mdata)
 		return -EPERM;
@@ -3900,17 +3966,20 @@ static int mdss_mdp_pp_ioctl(struct msm_fb_data_type *mfd,
 	if (ret)
 		return ret;
 
+	talkman = talkman_pp_op(mfd, &mdp_pp, &talkman_ops);
+
 	/* Support only PP init cfg op if partial update is enabled for allowing
 	 * overriding of partial update
 	*/
-	if (mdata->pp_enable == MDP_PP_DISABLE &&
+	if (!talkman && mdata->pp_enable == MDP_PP_DISABLE &&
 				mdp_pp.op != mdp_op_pp_init_cfg) {
 		pr_err("Partial update feature is enabled\n");
 		return -EPERM;
 	}
 
-	if (mfd->panel_info->partial_update_enabled && mdp5_data->dyn_pu_state
-			&& !mdss_mdp_pp_is_disable_op(&mdp_pp)) {
+	if (!talkman && mfd->panel_info->partial_update_enabled &&
+			mdp5_data->dyn_pu_state &&
+			!mdss_mdp_pp_is_disable_op(&mdp_pp)) {
 		pr_debug("Partial update feature is enabled.\n");
 		return -EPERM;
 	}
@@ -3921,6 +3990,9 @@ static int mdss_mdp_pp_ioctl(struct msm_fb_data_type *mfd,
 			(mdp_pp.op != mdp_op_calib_buffer &&
 			mdp_pp.op != mdp_op_calib_dcm_state))
 		return -EPERM;
+
+	if (talkman)
+		mutex_lock(&talkman_pcc_lock);
 
 	switch (mdp_pp.op) {
 	case mdp_op_pa_cfg:
@@ -4012,6 +4084,20 @@ static int mdss_mdp_pp_ioctl(struct msm_fb_data_type *mfd,
 								mdp_pp.op);
 		ret = -EINVAL;
 		break;
+	}
+	if (talkman) {
+		if (!ret) {
+			if (talkman_ops & MDP_PP_OPS_DISABLE)
+				talkman_pp_owned &= ~talkman;
+			else if (talkman_ops & MDP_PP_OPS_ENABLE)
+				talkman_pp_owned |= talkman;
+			/*
+			 * After the new values: a frame already being set up
+			 * must not use up the request before they are there.
+			 */
+			mdp5_data->talkman_pcc_full_frame = true;
+		}
+		mutex_unlock(&talkman_pcc_lock);
 	}
 	if ((ret == 0) && copyback)
 		ret = copy_to_user(argp, &mdp_pp, sizeof(struct msmfb_mdp_pp));
