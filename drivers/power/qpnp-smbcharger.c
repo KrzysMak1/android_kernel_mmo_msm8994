@@ -39,6 +39,7 @@
 #include <linux/msm_bcl.h>
 #include <linux/ktime.h>
 #include <linux/thermal.h>
+#include <linux/alarmtimer.h>
 #include "qpnp-smbcharger-win.h"
 
 /* Mask/Bit helpers */
@@ -257,6 +258,7 @@ struct smbchg_chip {
 	bool				iusb_update_done;
 	/* charging as Windows, see qpnp-smbcharger-win.h */
 	struct delayed_work		policy_work;
+	struct alarm			policy_alarm;
 	struct mutex			policy_lock;
 	int				policy_zone;
 	int				policy_step;
@@ -2683,6 +2685,12 @@ static int smbchg_set_cfg_vfloat(struct smbchg_chip *chip, int vfloat_mv)
  * that offers it) and warm_48 (warm zone from 48 C as Windows, not 45 C).
  */
 #define POLICY_PERIOD_MS	10000
+/*
+ * The same while the phone sleeps. No hardware interrupt can be relied on for
+ * these zones: the fuel gauge only gets the DT temperature thresholds once
+ * something writes cool_temp or warm_temp.
+ */
+#define POLICY_SLEEP_S		60
 
 static void smbchg_policy_skin(int *skin, bool *ok)
 {
@@ -2738,7 +2746,7 @@ static void smbchg_policy_input(struct smbchg_chip *chip, bool allow_3a)
 		smbchg_set_thermal_limited_usb_current_max(chip,
 				chip->usb_target_current_ma);
 	mutex_unlock(&chip->current_change_lock);
-	/* nothing watches the temperature of a sleeping phone */
+	/* a sleeping phone looks too rarely for 3 A */
 	if (allow_3a)
 		smbchg_stay_awake(chip, PM_REASON_WIN_3A);
 	else
@@ -2847,9 +2855,15 @@ static void smbchg_policy_work(struct work_struct *work)
 	mutex_lock(&chip->policy_lock);
 	again = smbchg_policy_run(chip);
 	mutex_unlock(&chip->policy_lock);
-	if (again)
+	if (again) {
 		schedule_delayed_work(&chip->policy_work,
 				      msecs_to_jiffies(POLICY_PERIOD_MS));
+		/* pushed forward by every run: fires only out of sleep */
+		alarm_start_relative(&chip->policy_alarm,
+				     ktime_set(POLICY_SLEEP_S, 0));
+	} else {
+		alarm_try_to_cancel(&chip->policy_alarm);
+	}
 }
 
 /* something changed: look now */
@@ -2858,6 +2872,22 @@ static void smbchg_policy_poke(struct smbchg_chip *chip)
 	/* an interrupt may have woken the phone: stay up until it is handled */
 	pm_wakeup_event(chip->dev, 1000);
 	mod_delayed_work(system_wq, &chip->policy_work, 0);
+}
+
+static enum alarmtimer_restart smbchg_policy_alarm(struct alarm *alarm,
+						   ktime_t now)
+{
+	smbchg_policy_poke(container_of(alarm, struct smbchg_chip,
+					policy_alarm));
+	return ALARMTIMER_NORESTART;
+}
+
+/* the work arms the alarm and the alarm queues the work */
+static void smbchg_policy_stop(struct smbchg_chip *chip)
+{
+	alarm_cancel(&chip->policy_alarm);
+	cancel_delayed_work_sync(&chip->policy_work);
+	alarm_cancel(&chip->policy_alarm);
 }
 
 static int smbchg_policy_param_set(const char *val,
@@ -6539,6 +6569,7 @@ static int smbchg_probe(struct spmi_device *spmi)
 	mutex_init(&chip->otg_lock);
 	mutex_init(&chip->policy_lock);
 	INIT_DELAYED_WORK(&chip->policy_work, smbchg_policy_work);
+	alarm_init(&chip->policy_alarm, ALARM_BOOTTIME, smbchg_policy_alarm);
 	chip->policy_fcc_ma = WIN_CC1_MA;
 	chip->policy_icl_ma = WIN_USB_ICL_MA;
 	chip->policy_warm_temp = OUR_TEMP_WARM;
@@ -6652,7 +6683,7 @@ unregister_batt_psy:
 free_regulator:
 	smbchg_regulator_deinit(chip);
 	handle_usb_removal(chip);
-	cancel_delayed_work_sync(&chip->policy_work);
+	smbchg_policy_stop(chip);
 	return rc;
 }
 
@@ -6663,7 +6694,7 @@ static int smbchg_remove(struct spmi_device *spmi)
 	debugfs_remove_recursive(chip->debug_root);
 
 	smbchg_policy_chip = NULL;
-	cancel_delayed_work_sync(&chip->policy_work);
+	smbchg_policy_stop(chip);
 
 	if (chip->dc_psy_type != -EINVAL)
 		power_supply_unregister(&chip->dc_psy);
