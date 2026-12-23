@@ -36,7 +36,8 @@ work on top (commits after `0e1474a94d7`).
 |---|---|
 | Boot, display, touch, Wi-Fi, Bluetooth, modem, audio, USB, microSD | works |
 | Rear camera (IMX230) with lens movement and optical stabilisation, front camera | works |
-| microSD | FAT32, exFAT (up to 2 TB), NTFS and ext4 tested with image files on the phone; a 256 GB card works, but falls back to 50 MHz / 3.3 V (about 22 MB/s) after the slot sleeps; a fix is in progress. The emoji and long-name fixes for exFAT are tested on the host only |
+| microSD | FAT32, exFAT (up to 2 TB), NTFS and ext4 tested with image files on the phone; a 256 GB card works, but falls back to 50 MHz / 3.3 V (about 22 MB/s) after the slot sleeps; a fix is in progress. Emoji in exFAT names work (checked on the phone with a 256 GB image); the long-name fix is tested on a computer only |
+| zram | LZO by default; LZ4 is built in and can be chosen with `comp_algorithm`. Both passed a 96 MB write and read test on the phone; LZ4 was not clearly faster and compressed the same |
 | CPU sleep | power collapse is used; the two shallow states are off on purpose, as on the Nexus 5X |
 | Default flash driver | simple on / off |
 | Hill three-LED flash driver (optional build) | torch works; the photo flash with the Windows profile completes without I2C errors but gives **no light** yet. The newest fault handling is tested offline only |
