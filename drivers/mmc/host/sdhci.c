@@ -2601,8 +2601,12 @@ out:
 	 * controllers who do not have this capability, we return error for
 	 * them. SDHCI_USING_RETUNING_TIMER means the host is currently using
 	 * a retuning timer to do the retuning for the card.
+	 *
+	 * SD cards (CMD19) are the exception: the core can fall back to a
+	 * slower bus mode, but only if it sees the failure.
 	 */
-	if (err && (host->flags & SDHCI_USING_RETUNING_TIMER))
+	if (err && (host->flags & SDHCI_USING_RETUNING_TIMER) &&
+	    opcode != MMC_SEND_TUNING_BLOCK)
 		err = 0;
 
 	sdhci_clear_set_irqs(host, SDHCI_INT_DATA_AVAIL, ier);
