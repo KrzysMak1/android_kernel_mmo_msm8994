@@ -106,11 +106,12 @@ node = """\t\t\tqcom,led-flash@60 {
 text = text[:m.start(1)] + node + text[m.start(1):]
 
 # --- battery JEITA zones ----------------------------------------------------
-# The pinned DTB has cool -5 C / cold -10 C.  Reduced charge current below 15 C
-# and no charging below 0 C, as the driver's customized-jeita path expects; the
-# Windows battery driver of this phone uses 16 C and 0 C (500 mA when cool).
-for prop, old, new in (("qcom,cool-bat-decidegc", "0xffffffce", 150),
-                       ("qcom,cold-bat-decidegc", "0xffffff9c", 0)):
+# The pinned DTB has cool -5 C / cold -10 C and terminates at 100 mA.  The
+# Windows battery driver of this phone (qcbattmngr registry) has its standard
+# zone from 16 C, charges down to 0 C and ends at iTerm 200 mA.
+for prop, old, new in (("qcom,cool-bat-decidegc", "0xffffffce", 160),
+                       ("qcom,cold-bat-decidegc", "0xffffff9c", 0),
+                       ("qcom,iterm-ma", "0x64", 200)):
     m = once(r"\t%s = <(0x[0-9a-f]+)>;" % prop)
     if m.group(1) != old:
         die(prop + " " + m.group(1))
