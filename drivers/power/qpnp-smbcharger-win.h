@@ -9,6 +9,14 @@
 #ifndef _QPNP_SMBCHARGER_WIN_H
 #define _QPNP_SMBCHARGER_WIN_H
 
+#ifdef __KERNEL__
+#include <linux/kernel.h>
+#include <linux/types.h>
+#else
+#include <limits.h>
+#include <stdbool.h>
+#endif
+
 /* StepCharging, used in the standard temperature zone */
 #define WIN_CC1_MV		4220
 #define WIN_CC1_MA		2500

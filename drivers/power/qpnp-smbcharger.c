@@ -2827,6 +2827,17 @@ static bool smbchg_policy_run(struct smbchg_chip *chip)
 	return powered;
 }
 
+/* the source is gone */
+static void smbchg_policy_unplugged(struct smbchg_chip *chip)
+{
+	/* whatever comes next starts from 1.5 A, the register included */
+	chip->policy_icl_ma = WIN_USB_ICL_MA;
+	if (chip->usb_max_current_ma > WIN_USB_ICL_MA)
+		smbchg_set_high_usb_chg_current(chip, WIN_USB_ICL_MA);
+	smbchg_relax(chip, PM_REASON_WIN_3A);
+	smbchg_policy_poke(chip);
+}
+
 static void smbchg_policy_work(struct work_struct *work)
 {
 	struct smbchg_chip *chip = container_of(work, struct smbchg_chip,
@@ -4214,10 +4225,7 @@ static void handle_usb_removal(struct smbchg_chip *chip)
 	}
 	chip->parallel.enabled_once = false;
 	chip->vbat_above_headroom = false;
-	/* whatever comes next starts from 1.5 A */
-	chip->policy_icl_ma = WIN_USB_ICL_MA;
-	smbchg_relax(chip, PM_REASON_WIN_3A);
-	smbchg_policy_poke(chip);
+	smbchg_policy_unplugged(chip);
 }
 
 static bool is_src_detect_high(struct smbchg_chip *chip)
