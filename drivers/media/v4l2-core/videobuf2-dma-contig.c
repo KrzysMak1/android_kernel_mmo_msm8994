@@ -16,6 +16,7 @@
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/dma-mapping.h>
+#include <linux/reservation.h>
 
 #include <media/videobuf2-core.h>
 #include <media/videobuf2-dma-contig.h>
@@ -43,6 +44,9 @@ struct vb2_dc_buf {
 
 	/* DMABUF related */
 	struct dma_buf_attachment	*db_attach;
+
+	/* Initialized only for the coherent MMAP allocation path. */
+	struct reservation_object resv;
 };
 
 /*********************************************/
@@ -144,6 +148,8 @@ static void vb2_dc_put(void *buf_priv)
 	if (!atomic_dec_and_test(&buf->refcount))
 		return;
 
+	reservation_object_fini(&buf->resv);
+
 	if (buf->sgt_base) {
 		sg_free_table(buf->sgt_base);
 		kfree(buf->sgt_base);
@@ -180,6 +186,7 @@ static void *vb2_dc_alloc(void *alloc_ctx, unsigned long size, gfp_t gfp_flags)
 	buf->handler.arg = buf;
 
 	atomic_inc(&buf->refcount);
+	reservation_object_init(&buf->resv);
 
 	return buf;
 }
@@ -398,6 +405,7 @@ static struct dma_buf *vb2_dc_get_dmabuf(void *buf_priv)
 {
 	struct vb2_dc_buf *buf = buf_priv;
 	struct dma_buf *dbuf;
+	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
 
 	if (!buf->sgt_base)
 		buf->sgt_base = vb2_dc_get_base_sgt(buf);
@@ -405,7 +413,13 @@ static struct dma_buf *vb2_dc_get_dmabuf(void *buf_priv)
 	if (WARN_ON(!buf->sgt_base))
 		return NULL;
 
-	dbuf = dma_buf_export(buf, &vb2_dc_dmabuf_ops, buf->size, 0);
+	exp_info.exp_name = __FILE__;
+	exp_info.ops = &vb2_dc_dmabuf_ops;
+	exp_info.size = buf->size;
+	exp_info.flags = 0;
+	exp_info.resv = &buf->resv;
+	exp_info.priv = buf;
+	dbuf = dma_buf_export_with_info(&exp_info);
 	if (IS_ERR(dbuf))
 		return NULL;
 
