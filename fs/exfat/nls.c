@@ -128,53 +128,112 @@ s32 exfat_nls_sfn_to_uni16s(struct super_block *sb, DOS_NAME_T *p_dosname, UNI_N
 	return j;
 }
 
+/*
+ * UTF-8 <-> UTF-16 for names. Characters above U+FFFF are surrogate pairs on
+ * disk and count as two of the MAX_NAME_LENGTH units. A card written elsewhere
+ * may hold an unpaired surrogate; as in ntfs-3g it is passed as its own three
+ * byte sequence, so that such names stay distinct and can be opened and
+ * removed. New names may not contain one. Every other invalid UTF-8 input is
+ * rejected, so that a byte string never stands for somebody else's name.
+ */
+static inline bool is_high_surrogate(u32 c)
+{
+	return (c & 0xFC00) == 0xD800;
+}
+
+static inline bool is_low_surrogate(u32 c)
+{
+	return (c & 0xFC00) == 0xDC00;
+}
+
 static s32 __nls_utf16s_to_vfsname(struct super_block *sb, UNI_NAME_T *p_uniname, u8 *p_cstring, s32 buflen)
 {
-	s32 len;
 	const u16 *uniname = p_uniname->name;
+	s32 i, size, out_len = 0;
+	u32 u;
 
-	/* always len >= 0 */
-	len = utf16s_to_utf8s(uniname, MAX_NAME_LENGTH, UTF16_HOST_ENDIAN,
-		p_cstring, buflen);
-	p_cstring[len] = '\0';
-	return len;
+	for (i = 0; i < MAX_NAME_LENGTH && uniname[i]; i++) {
+		u = uniname[i];
+		if (is_high_surrogate(u) && (i + 1 < MAX_NAME_LENGTH) &&
+				is_low_surrogate(uniname[i + 1]))
+			u = 0x10000 + ((u & 0x3FF) << 10) +
+				(uniname[++i] & 0x3FF);
+
+		size = (u < 0x80) ? 1 : (u < 0x800) ? 2 : (u < 0x10000) ? 3 : 4;
+		if (out_len + size >= buflen)
+			break;
+
+		if (is_high_surrogate(u) || is_low_surrogate(u)) {
+			p_cstring[out_len] = 0xED;
+			p_cstring[out_len + 1] = 0x80 | ((u >> 6) & 0x3F);
+			p_cstring[out_len + 2] = 0x80 | (u & 0x3F);
+		} else {
+			utf32_to_utf8(u, p_cstring + out_len, size);
+		}
+		out_len += size;
+	}
+
+	p_cstring[out_len] = '\0';
+	return out_len;
 }
 
 static s32 __nls_vfsname_to_utf16s(struct super_block *sb, const u8 *p_cstring,
 		const s32 len, UNI_NAME_T *p_uniname, s32 *p_lossy)
 {
-	s32 i, unilen, lossy = NLS_NAME_NO_LOSSY;
+	s32 i = 0, size, n, unilen = 0, lossy = NLS_NAME_NO_LOSSY;
 	u16 upname[MAX_NAME_LENGTH+1];
 	u16 *uniname = p_uniname->name;
+	bool after_high = false;
+	unicode_t u;
 
 	BUG_ON(!len);
 
-	unilen = utf8s_to_utf16s(p_cstring, len, UTF16_HOST_ENDIAN,
-			(wchar_t *)uniname, MAX_NAME_LENGTH+2);
-	if (unilen < 0) {
-		MMSG("%s: failed to vfsname_to_utf16(err:%d) "
-			"vfsnamelen:%d", __func__, unilen, len);
-		return unilen;
-	}
+	while ((i < len) && p_cstring[i]) {
+		const u8 *s = p_cstring + i;
 
-	if (unilen > MAX_NAME_LENGTH) {
-		MMSG("%s: failed to vfsname_to_utf16(estr:ENAMETOOLONG) "
-			"vfsnamelen:%d, unilen:%d>%d",
-			__func__, len, unilen, MAX_NAME_LENGTH);
-		return -ENAMETOOLONG;
-	}
-
-	p_uniname->name_len = (u8)(unilen & 0xFF);
-
-	for (i = 0; i < unilen; i++) {
-		if ((*uniname < 0x0020) || nls_wstrchr(bad_uni_chars, *uniname))
+		if ((len - i >= 3) && (s[0] == 0xED) &&
+				((s[1] & 0xE0) == 0xA0) &&
+				((s[2] & 0xC0) == 0x80)) {
+			/* an unpaired surrogate */
+			u = 0xD000 | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+			/* a pair has to be one four byte character */
+			if (after_high && is_low_surrogate(u))
+				return -EINVAL;
+			size = 3;
 			lossy |= NLS_NAME_LOSSY;
+		} else {
+			size = utf8_to_utf32(s, len - i, &u);
+			if (size < 0)
+				return -EINVAL;
+		}
+		after_high = is_high_surrogate(u);
+		i += size;
 
-		*(upname+i) = nls_upper(sb, *uniname);
-		uniname++;
+		n = (u >= 0x10000) ? 2 : 1;
+		if (unilen + n > MAX_NAME_LENGTH)
+			return -ENAMETOOLONG;
+
+		if (n == 2) {
+			u -= 0x10000;
+			uniname[unilen] = 0xD800 | (u >> 10);
+			uniname[unilen + 1] = 0xDC00 | (u & 0x3FF);
+		} else {
+			if ((u < 0x0020) || nls_wstrchr(bad_uni_chars, u))
+				lossy |= NLS_NAME_LOSSY;
+			uniname[unilen] = u;
+		}
+
+		while (n--) {
+			upname[unilen] = nls_upper(sb, uniname[unilen]);
+			unilen++;
+		}
 	}
 
-	*uniname = (u16)'\0';
+	/* trailing periods were cut off by the caller */
+	if (p_cstring[i] != '\0')
+		lossy |= NLS_NAME_OVERLEN;
+
+	uniname[unilen] = (u16)'\0';
 	p_uniname->name_len = unilen;
 	p_uniname->name_hash = exfat_calc_chksum_2byte((void *) upname,
 				unilen << 1, 0, CS_DEFAULT);
@@ -256,9 +315,20 @@ static s32 __exfat_nls_vfsname_to_uni16s(struct super_block *sb, const u8 *p_cst
 	return unilen;
 }
 
+/*
+ * The "utf8" NLS table stops at U+FFFF, so "iocharset=utf8" (the default) has
+ * to use the same conversion as the "utf8" option.
+ */
+static bool exfat_nls_is_utf8(struct super_block *sb)
+{
+	struct exfat_sb_info *sbi = EXFAT_SB(sb);
+
+	return sbi->options.utf8 || !strcmp(sbi->nls_io->charset, "utf8");
+}
+
 s32 exfat_nls_uni16s_to_vfsname(struct super_block *sb, UNI_NAME_T *uniname, u8 *p_cstring, s32 buflen)
 {
-	if (EXFAT_SB(sb)->options.utf8)
+	if (exfat_nls_is_utf8(sb))
 		return __nls_utf16s_to_vfsname(sb, uniname, p_cstring, buflen);
 
 	return __exfat_nls_uni16s_to_vfsname(sb, uniname, p_cstring, buflen);
@@ -266,7 +336,7 @@ s32 exfat_nls_uni16s_to_vfsname(struct super_block *sb, UNI_NAME_T *uniname, u8 
 
 s32 exfat_nls_vfsname_to_uni16s(struct super_block *sb, const u8 *p_cstring, const s32 len, UNI_NAME_T *uniname, s32 *p_lossy)
 {
-	if (EXFAT_SB(sb)->options.utf8)
+	if (exfat_nls_is_utf8(sb))
 		return __nls_vfsname_to_utf16s(sb, p_cstring, len, uniname, p_lossy);
 	return __exfat_nls_vfsname_to_uni16s(sb, p_cstring, len, uniname, p_lossy);
 }
