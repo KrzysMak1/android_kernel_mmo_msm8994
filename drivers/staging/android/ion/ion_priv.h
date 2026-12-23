@@ -23,6 +23,7 @@
 #include <linux/kref.h>
 #include <linux/mm_types.h>
 #include <linux/mutex.h>
+#include <linux/reservation.h>
 #include <linux/rbtree.h>
 #include <linux/seq_file.h>
 
@@ -61,6 +62,7 @@ struct ion_buffer *ion_handle_buffer(struct ion_handle *handle);
  *			handle, used for debugging
  * @pid:		pid of last client to reference this buffer in a
  *			handle, used for debugging
+ * @resv:		reservation owned by this backing buffer, shared by its exports
 */
 struct ion_buffer {
 	struct kref ref;
@@ -88,6 +90,7 @@ struct ion_buffer {
 	int handle_count;
 	char task_comm[TASK_COMM_LEN];
 	pid_t pid;
+	struct reservation_object resv;
 };
 void ion_buffer_destroy(struct ion_buffer *buffer);
 
