@@ -66,7 +66,9 @@
 #define UC120_MODE_PD		4	/* and USB PD */
 
 /* the input current this charger is allowed today, never exceeded */
-#define UC120_INPUT_MA_MAX	1500
+/* Rp 3 A; above 1.5 A the charger still wants its usb_3a parameter */
+#define UC120_INPUT_MA_MAX	3000
+#define UC120_INPUT_MA_DEFAULT	1500
 #define UC120_VSAFE0V_UV	800000
 #define UC120_VBUS_MAX_UV	5500000
 /* below this for so long the boost does not hold VBUS: short or overload */

@@ -38,6 +38,9 @@
 #include <linux/of_batterydata.h>
 #include <linux/msm_bcl.h>
 #include <linux/ktime.h>
+#include <linux/thermal.h>
+#include <linux/alarmtimer.h>
+#include "qpnp-smbcharger-win.h"
 
 /* Mask/Bit helpers */
 #define _SMB_MASK(BITS, POS) \
@@ -253,6 +256,21 @@ struct smbchg_chip {
 	struct completion		aicl_rerun_done;
 	bool				disable_parallel_check;
 	bool				iusb_update_done;
+	/* charging as Windows, see qpnp-smbcharger-win.h */
+	struct delayed_work		policy_work;
+	struct alarm			policy_alarm;
+	struct mutex			policy_lock;
+	struct wakeup_source		policy_ws;
+	spinlock_t			policy_poke_lock;
+	bool				policy_stopped;
+	int				policy_zone;
+	int				policy_step;
+	int				policy_fcc_ma;
+	int				policy_icl_ma;
+	int				policy_warm_temp;
+	int				cfg_vfloat_mv;
+	bool				usb_3a;
+	bool				warm_48;
 };
 
 enum print_reason {
@@ -270,6 +288,7 @@ enum wake_reason {
 	PM_REASON_VFLOAT_ADJUST = BIT(1),
 	PM_ESR_PULSE = BIT(2),
 	PM_PARALLEL_TAPER = BIT(3),
+	PM_REASON_WIN_3A = BIT(4),
 };
 
 static int smbchg_debug_mask;
@@ -300,6 +319,26 @@ module_param_named(
 	wipower_dcin_hyst_uv, wipower_dcin_hyst_uv,
 	int, S_IRUSR | S_IWUSR
 );
+
+static bool smbchg_usb_3a;
+static bool smbchg_warm_48;
+static struct smbchg_chip *smbchg_policy_chip;
+static int smbchg_policy_param_set(const char *val,
+				   const struct kernel_param *kp);
+static int smbchg_policy_state_get(char *buffer, const struct kernel_param *kp);
+static struct kernel_param_ops smbchg_policy_ops = {
+	.set = smbchg_policy_param_set,
+	.get = param_get_bool,
+};
+module_param_cb(usb_3a, &smbchg_policy_ops, &smbchg_usb_3a, S_IRUGO | S_IWUSR);
+module_param_cb(warm_48, &smbchg_policy_ops, &smbchg_warm_48,
+		S_IRUGO | S_IWUSR);
+static struct kernel_param_ops smbchg_policy_state_ops = {
+	.get = smbchg_policy_state_get,
+};
+module_param_cb(charge_policy, &smbchg_policy_state_ops, NULL, S_IRUGO);
+
+static void smbchg_policy_poke(struct smbchg_chip *chip);
 
 #define pr_smb(reason, fmt, ...)				\
 	do {							\
@@ -1131,6 +1170,12 @@ enum battchg_enable_reason {
 	REASON_BATTCHG_WRKARND_OV	= BIT(3),
 	/* battery discharge while plugged workaround */
 	REASON_BATTCHG_WRKARND_DISCHG_PLUG	= BIT(4),
+	/* outside the charging temperature, with hysteresis */
+	REASON_BATTCHG_SW_TEMP			= BIT(5),
+	/* a moment off, after the float voltage went up */
+	REASON_BATTCHG_STEP			= BIT(6),
+	/* the float voltage could not be lowered */
+	REASON_BATTCHG_FLOAT			= BIT(7),
 };
 
 static struct power_supply *get_parallel_psy(struct smbchg_chip *chip)
@@ -1380,6 +1425,8 @@ static int smbchg_set_usb_current_max(struct smbchg_chip *chip,
 	}
 	pr_smb(PR_STATUS, "USB current_ma = %d\n", current_ma);
 
+	current_ma = min(current_ma, chip->policy_icl_ma);
+
 	if (current_ma == SUSPEND_CURRENT_MA) {
 		/* suspend the usb if current set to 2mA */
 		rc = smbchg_primary_usb_en(chip, false, REASON_USB, &changed);
@@ -1613,6 +1660,8 @@ static int smbchg_set_fastchg_current(struct smbchg_chip *chip,
 	/* Reduced current in the soft warm and soft cool zones. */
 	if (chip->customized_jeita && (chip->batt_warm || chip->batt_cool))
 		current_ma = min(current_ma, chip->fastchg_current_comp);
+
+	current_ma = min(current_ma, chip->policy_fcc_ma);
 
 	/* If the requested FCC is same, do not configure it again */
 	if (current_ma == chip->fastchg_current_ma) {
@@ -2615,6 +2664,383 @@ static int smbchg_float_voltage_get(struct smbchg_chip *chip)
 	return chip->vfloat_mv;
 }
 
+/* the configured float voltage; the policy may hold the hardware lower */
+static int smbchg_set_cfg_vfloat(struct smbchg_chip *chip, int vfloat_mv)
+{
+	int old = chip->cfg_vfloat_mv, rc;
+
+	if (vfloat_mv < MIN_FLOAT_MV || vfloat_mv > MAX_FLOAT_MV)
+		return -EINVAL;
+	chip->cfg_vfloat_mv = vfloat_mv;
+	/* up to the ceiling of step 1 at once, above it by the policy */
+	rc = smbchg_float_voltage_set(chip, min(vfloat_mv, WIN_CC1_MV));
+	if (rc)
+		chip->cfg_vfloat_mv = old;
+	else
+		smbchg_policy_poke(chip);
+	return rc;
+}
+
+/*
+ * The charging policy of Windows on this phone (qpnp-smbcharger-win.h). It
+ * only ever lowers what the rest of the driver asks for, apart from the two
+ * module parameters, which are off: usb_3a (3 A input from a Type-C charger
+ * that offers it) and warm_48 (warm zone from 48 C as Windows, not 45 C).
+ */
+#define POLICY_PERIOD_MS	10000
+/*
+ * The same while the phone sleeps. The hardware stops and lowers in hot and
+ * cold on its own (the fuel gauge gets the DT thresholds after its probe),
+ * but the change of step, the hysteresis and the voltages of the zones are
+ * only here.
+ */
+#define POLICY_SLEEP_S		60
+#define RESTART_OFF_MS		200
+
+static void smbchg_policy_skin(int *skin, bool *ok)
+{
+	struct thermal_zone_device *tz;
+	unsigned long raw;
+
+	*ok = false;
+	*skin = 0;
+	tz = thermal_zone_get_zone_by_name("msm_therm");
+	if (IS_ERR_OR_NULL(tz) || thermal_zone_get_temp(tz, &raw))
+		return;
+	*skin = (long)raw;
+	*ok = *skin > -30 && *skin < 100;
+}
+
+static void smbchg_policy_float(struct smbchg_chip *chip, int ceiling_mv,
+				bool powered)
+{
+	int mv = min(chip->cfg_vfloat_mv, ceiling_mv);
+	int old = chip->vfloat_mv;
+	bool unused, failed = false;
+
+	if (chip->cfg_vfloat_mv != -EINVAL && mv != old)
+		failed = smbchg_float_voltage_set(chip, mv) && mv < old;
+	/* the voltage could not be brought down: do not charge at all */
+	smbchg_battchg_en(chip, !failed, REASON_BATTCHG_FLOAT, &unused);
+	/*
+	 * The charger may have terminated at the lower voltage (end of step 1,
+	 * or a zone left): start the cycle again.
+	 */
+	if (powered && chip->vfloat_mv > old) {
+		smbchg_battchg_en(chip, false, REASON_BATTCHG_STEP, &unused);
+		/* as long as the other restarts of this driver wait */
+		msleep(RESTART_OFF_MS);
+		smbchg_battchg_en(chip, true, REASON_BATTCHG_STEP, &unused);
+	}
+}
+
+/* 3 A input on or off; off takes effect with the store itself */
+static void smbchg_policy_input(struct smbchg_chip *chip, bool allow_3a)
+{
+	bool was = chip->policy_icl_ma == WIN_TYPEC_ICL_MA;
+
+	if (was == allow_3a)
+		return;
+	mutex_lock(&chip->current_change_lock);
+	chip->policy_icl_ma = allow_3a ? WIN_TYPEC_ICL_MA : WIN_USB_ICL_MA;
+	/*
+	 * The request stopped at our 1.5 A, CC offers more. A lower one is a
+	 * suspend, the USB stack or a weak source (AICL): leave it.
+	 */
+	if (allow_3a && chip->usb_target_current_ma >= WIN_USB_ICL_MA)
+		chip->usb_target_current_ma = WIN_TYPEC_ICL_MA;
+	if (chip->usb_target_current_ma > 0)
+		smbchg_set_thermal_limited_usb_current_max(chip,
+				chip->usb_target_current_ma);
+	mutex_unlock(&chip->current_change_lock);
+	/* a sleeping phone looks too rarely for 3 A */
+	if (allow_3a)
+		smbchg_stay_awake(chip, PM_REASON_WIN_3A);
+	else
+		smbchg_relax(chip, PM_REASON_WIN_3A);
+	dev_info(chip->dev, "input limit %d mA\n", chip->policy_icl_ma);
+}
+
+/* the hardware warm threshold lives in the fuel gauge */
+static void smbchg_policy_warm(struct smbchg_chip *chip)
+{
+	union power_supply_propval prop = {0,};
+	int want = chip->warm_48 ? WIN_TEMP_WARM : OUR_TEMP_WARM;
+
+	if (want == chip->policy_warm_temp || !chip->bms_psy)
+		return;
+	prop.intval = want;
+	if (!chip->bms_psy->set_property(chip->bms_psy,
+				POWER_SUPPLY_PROP_WARM_TEMP, &prop))
+		chip->policy_warm_temp = want;
+}
+
+/*
+ * Have the fuel gauge read now: on its own get_property() hands out what it
+ * read last, minutes ago after a sleep, and keeps that when a read fails.
+ * Waits for the gauge, so not under policy_lock.
+ */
+static bool smbchg_policy_read(struct smbchg_chip *chip)
+{
+	return !set_property_on_fg(chip, POWER_SUPPLY_PROP_UPDATE_NOW, 1);
+}
+
+/* policy_lock held; returns whether to look again */
+static bool smbchg_policy_run(struct smbchg_chip *chip, bool fresh)
+{
+	bool powered, temp_ok, v_ok, i_ok, skin_ok, unused, allow_3a, dcp;
+	int temp = 0, val = 0, vbat_mv = 0, ichg_ma = 0, skin, cc_ma = 0;
+	union power_supply_propval prop = {0,};
+	struct win_limits l;
+	int step, warm_temp;
+
+	powered = is_usb_present(chip) || is_dc_present(chip);
+	smbchg_policy_warm(chip);
+	warm_temp = chip->policy_warm_temp;
+
+	temp_ok = fresh &&
+		  !get_property_from_fg(chip, POWER_SUPPLY_PROP_TEMP, &temp);
+	if (temp_ok)
+		chip->policy_zone = win_zone_next(chip->policy_zone, temp,
+				warm_temp, chip->batt_cold, chip->batt_cool,
+				chip->batt_warm, chip->batt_hot);
+
+	v_ok = fresh &&
+	       !get_property_from_fg(chip, POWER_SUPPLY_PROP_VOLTAGE_NOW,
+				     &val) && val > 0;
+	if (v_ok)
+		vbat_mv = val / 1000;
+	i_ok = fresh &&
+	       !get_property_from_fg(chip, POWER_SUPPLY_PROP_CURRENT_NOW,
+				     &val);
+	if (i_ok)
+		ichg_ma = -val / 1000;
+
+	step = WIN_STEP_UNKNOWN;
+	if (powered && temp_ok && chip->policy_zone == WIN_ZONE_NORMAL)
+		step = win_step_next(chip->policy_step, v_ok, vbat_mv,
+				     i_ok, ichg_ma);
+	l = win_limits(temp_ok, chip->policy_zone, step);
+	/* without a temperature the zone is stale: obey the hardware */
+	if (chip->batt_cold || chip->batt_hot)
+		l.stop = true;
+
+	/* lower first, raise last */
+	if (l.fcc_ma < chip->policy_fcc_ma) {
+		chip->policy_fcc_ma = l.fcc_ma;
+		smbchg_set_fastchg_current(chip,
+				chip->target_fastchg_current_ma);
+		smbchg_policy_float(chip, l.float_mv, powered);
+	} else {
+		smbchg_policy_float(chip, l.float_mv, powered);
+		chip->policy_fcc_ma = l.fcc_ma;
+		smbchg_set_fastchg_current(chip,
+				chip->target_fastchg_current_ma);
+	}
+	smbchg_battchg_en(chip, !l.stop, REASON_BATTCHG_SW_TEMP, &unused);
+	chip->policy_step = step;
+
+	dcp = !chip->usb_psy->get_property(chip->usb_psy,
+				POWER_SUPPLY_PROP_TYPE, &prop) &&
+	      prop.intval == POWER_SUPPLY_TYPE_USB_DCP;
+	if (!chip->usb_psy->get_property(chip->usb_psy,
+				POWER_SUPPLY_PROP_INPUT_CURRENT_MAX, &prop))
+		cc_ma = prop.intval;
+	smbchg_policy_skin(&skin, &skin_ok);
+	allow_3a = is_usb_present(chip) && win_3a_allowed(chip->usb_3a,
+			chip->policy_icl_ma == WIN_TYPEC_ICL_MA, dcp, cc_ma,
+			temp_ok, chip->policy_zone, skin_ok, skin,
+			chip->very_weak_charger, chip->therm_lvl_sel);
+	smbchg_policy_input(chip, allow_3a);
+	return powered;
+}
+
+/*
+ * CC may offer less than 3 A by now: take the permission back before the
+ * limit is written again, by AICL as well. current_change_lock held.
+ */
+static void smbchg_policy_cc_check(struct smbchg_chip *chip)
+{
+	union power_supply_propval prop = {0,};
+
+	if (chip->policy_icl_ma != WIN_TYPEC_ICL_MA)
+		return;
+	if (!chip->usb_psy->get_property(chip->usb_psy,
+				POWER_SUPPLY_PROP_INPUT_CURRENT_MAX, &prop) &&
+	    prop.intval >= WIN_TYPEC_ICL_MA)
+		return;
+	chip->policy_icl_ma = WIN_USB_ICL_MA;
+	if (chip->usb_target_current_ma > 0)
+		smbchg_set_thermal_limited_usb_current_max(chip,
+				chip->usb_target_current_ma);
+	smbchg_relax(chip, PM_REASON_WIN_3A);
+}
+
+/* the source is gone */
+static void smbchg_policy_unplugged(struct smbchg_chip *chip)
+{
+	/* a look under way saw the source: it must not have the last word */
+	mutex_lock(&chip->policy_lock);
+	/* whatever comes next starts from 1.5 A, the register included */
+	chip->policy_icl_ma = WIN_USB_ICL_MA;
+	if (chip->usb_max_current_ma > WIN_USB_ICL_MA)
+		smbchg_set_high_usb_chg_current(chip, WIN_USB_ICL_MA);
+	smbchg_relax(chip, PM_REASON_WIN_3A);
+	mutex_unlock(&chip->policy_lock);
+	smbchg_policy_poke(chip);
+}
+
+static void smbchg_policy_work(struct work_struct *work)
+{
+	struct smbchg_chip *chip = container_of(work, struct smbchg_chip,
+						policy_work.work);
+	bool again, fresh;
+
+	fresh = smbchg_policy_read(chip);
+	mutex_lock(&chip->policy_lock);
+	again = smbchg_policy_run(chip, fresh);
+	mutex_unlock(&chip->policy_lock);
+	if (again)
+		queue_delayed_work(system_freezable_wq, &chip->policy_work,
+				   msecs_to_jiffies(POLICY_PERIOD_MS));
+	/*
+	 * Not for a PC port, which gives no more than the current of the
+	 * zones: it is not worth waking the phone for, and smbchg_resume()
+	 * looks on every wake-up anyway.
+	 */
+	if (again && (is_dc_present(chip) ||
+		      chip->usb_target_current_ma > CURRENT_900_MA))
+		/* pushed forward by every run: fires only out of sleep */
+		alarm_start_relative(&chip->policy_alarm,
+				     ktime_set(POLICY_SLEEP_S, 0));
+	else
+		alarm_try_to_cancel(&chip->policy_alarm);
+}
+
+/* something changed: look now */
+static void smbchg_policy_poke(struct smbchg_chip *chip)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&chip->policy_poke_lock, flags);
+	if (chip->policy_stopped)
+		goto out;
+	/*
+	 * An interrupt may have woken the phone: stay up until it is handled.
+	 * A wakeup source of its own, because the end of a timed event releases
+	 * the whole source, and the one of the device holds
+	 * smbchg_stay_awake().
+	 */
+	__pm_wakeup_event(&chip->policy_ws, 1000);
+	mod_delayed_work(system_freezable_wq, &chip->policy_work, 0);
+out:
+	spin_unlock_irqrestore(&chip->policy_poke_lock, flags);
+}
+
+static enum alarmtimer_restart smbchg_policy_alarm(struct alarm *alarm,
+						   ktime_t now)
+{
+	smbchg_policy_poke(container_of(alarm, struct smbchg_chip,
+					policy_alarm));
+	return ALARMTIMER_NORESTART;
+}
+
+/* the work arms the alarm and the alarm queues the work */
+static void smbchg_policy_stop(struct smbchg_chip *chip)
+{
+	unsigned long flags;
+
+	/* the interrupts are still there: none may queue the work again */
+	spin_lock_irqsave(&chip->policy_poke_lock, flags);
+	chip->policy_stopped = true;
+	spin_unlock_irqrestore(&chip->policy_poke_lock, flags);
+	alarm_cancel(&chip->policy_alarm);
+	cancel_delayed_work_sync(&chip->policy_work);
+	alarm_cancel(&chip->policy_alarm);
+}
+
+/*
+ * The PMIC keeps its input limit over a reboot, the 3 A the policy may have
+ * allowed included. Bring it back to 1.5 A: only the value, which leaves the
+ * input mode (USB 100/500 mA or high current) as it is.
+ */
+static void smbchg_policy_icl_reset(struct smbchg_chip *chip)
+{
+	int rc, i;
+	u8 reg;
+
+	rc = smbchg_read(chip, &reg, chip->usb_chgpth_base + IL_CFG, 1);
+	if (rc < 0) {
+		dev_err(chip->dev, "Couldn't read input limit rc = %d\n", rc);
+		return;
+	}
+	i = reg & USBIN_INPUT_MASK;
+	if (i < ARRAY_SIZE(usb_current_table) &&
+	    usb_current_table[i] <= WIN_USB_ICL_MA)
+		return;
+	for (i = ARRAY_SIZE(usb_current_table) - 1; i > 0; i--)
+		if (usb_current_table[i] <= WIN_USB_ICL_MA)
+			break;
+	rc = smbchg_sec_masked_write(chip, chip->usb_chgpth_base + IL_CFG,
+				     USBIN_INPUT_MASK, i);
+	if (rc < 0)
+		dev_err(chip->dev, "Couldn't set input limit rc = %d\n", rc);
+}
+
+static void smbchg_policy_ws_trash(void *data)
+{
+	wakeup_source_trash(data);
+}
+
+/*
+ * The timer of the delayed work stood still while the phone slept: with a
+ * charger on it, look at the battery as soon as it wakes.
+ */
+static int smbchg_resume(struct device *dev)
+{
+	struct smbchg_chip *chip = dev_get_drvdata(dev);
+
+	if (is_usb_present(chip) || is_dc_present(chip))
+		smbchg_policy_poke(chip);
+	return 0;
+}
+
+static int smbchg_policy_param_set(const char *val,
+				   const struct kernel_param *kp)
+{
+	int rc = param_set_bool(val, kp);
+
+	if (!rc && smbchg_policy_chip) {
+		struct smbchg_chip *chip = smbchg_policy_chip;
+		bool fresh = smbchg_policy_read(chip);
+
+		mutex_lock(&chip->policy_lock);
+		chip->usb_3a = smbchg_usb_3a;
+		chip->warm_48 = smbchg_warm_48;
+		smbchg_policy_run(chip, fresh);
+		mutex_unlock(&chip->policy_lock);
+		smbchg_policy_poke(chip);
+	}
+	return rc;
+}
+
+static int smbchg_policy_state_get(char *buffer, const struct kernel_param *kp)
+{
+	static const char * const zones[] = {
+		"normal", "cool", "warm", "cold", "hot",
+	};
+	static const char * const steps[] = { "-", "cc1", "cc2" };
+	struct smbchg_chip *chip = smbchg_policy_chip;
+
+	if (!chip)
+		return sprintf(buffer, "no charger driver");
+	return sprintf(buffer, "zone=%s step=%s fcc=%d float=%d icl_max=%d",
+		       zones[chip->policy_zone], steps[chip->policy_step],
+		       chip->policy_fcc_ma, chip->vfloat_mv,
+		       chip->policy_icl_ma);
+}
+
+
 #define SFT_CFG				0xFD
 #define SFT_EN_MASK			SMB_MASK(5, 4)
 #define SFT_TO_MASK			SMB_MASK(3, 2)
@@ -2999,11 +3425,11 @@ static int smbchg_config_chg_battery_type(struct smbchg_chip *chip)
 		pr_warn("couldn't find battery max voltage rc=%d\n", rc);
 		ret = rc;
 	} else {
-		if (chip->vfloat_mv != (max_voltage_uv / 1000)) {
+		if (chip->cfg_vfloat_mv != (max_voltage_uv / 1000)) {
 			pr_info("Vfloat changed from %dmV to %dmV for battery-type %s\n",
-				chip->vfloat_mv, (max_voltage_uv / 1000),
+				chip->cfg_vfloat_mv, (max_voltage_uv / 1000),
 				chip->battery_type);
-			rc = smbchg_float_voltage_set(chip,
+			rc = smbchg_set_cfg_vfloat(chip,
 						(max_voltage_uv / 1000));
 			if (rc < 0) {
 				dev_err(chip->dev,
@@ -3216,6 +3642,7 @@ static void smbchg_external_power_changed(struct power_supply *psy)
 
 	pr_smb(PR_MISC, "current_limit = %d\n", current_limit);
 	mutex_lock(&chip->current_change_lock);
+	smbchg_policy_cc_check(chip);
 	if (current_limit != chip->usb_target_current_ma) {
 		pr_smb(PR_STATUS, "changed current_limit = %d\n",
 				current_limit);
@@ -3231,6 +3658,8 @@ static void smbchg_external_power_changed(struct power_supply *psy)
 			smbchg_wait_first_aicl_done(chip);
 		}
 		smbchg_parallel_usb_check_ok(chip);
+		/* the Type-C current may have changed with it */
+		smbchg_policy_poke(chip);
 	}
 	mutex_unlock(&chip->current_change_lock);
 
@@ -3775,6 +4204,9 @@ static void smbchg_vfloat_adjust_work(struct work_struct *work)
 		pr_smb(PR_STATUS, "JEITA active, skipping\n");
 		goto stop;
 	}
+	/* the trim follows the profile voltage, not the lower policy ceilings */
+	if (chip->vfloat_mv < chip->cfg_vfloat_mv)
+		goto stop;
 
 	set_property_on_fg(chip, POWER_SUPPLY_PROP_UPDATE_NOW, 1);
 	rc = get_property_from_fg(chip,
@@ -3940,6 +4372,7 @@ static void handle_usb_removal(struct smbchg_chip *chip)
 	}
 	chip->parallel.enabled_once = false;
 	chip->vbat_above_headroom = false;
+	smbchg_policy_unplugged(chip);
 }
 
 static bool is_src_detect_high(struct smbchg_chip *chip)
@@ -4006,6 +4439,7 @@ static void handle_usb_insertion(struct smbchg_chip *chip)
 	if (usb_supply_type == POWER_SUPPLY_TYPE_USB_DCP && !chip->disable_hvdcp)
 		schedule_delayed_work(&chip->hvdcp_det_work,
 					msecs_to_jiffies(HVDCP_NOTIFY_MS));
+	smbchg_policy_poke(chip);
 	if (parallel_psy) {
 		rc = power_supply_set_present(parallel_psy, true);
 		chip->parallel_charger_detected = rc ? false : true;
@@ -4217,7 +4651,7 @@ static int smbchg_battery_set_property(struct power_supply *psy,
 		rc = smbchg_set_fastchg_current_user(chip, val->intval / 1000);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		rc = smbchg_float_voltage_set(chip, val->intval);
+		rc = smbchg_set_cfg_vfloat(chip, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_SAFETY_TIMER_ENABLE:
 		rc = smbchg_safety_timer_enable(chip, val->intval);
@@ -4449,6 +4883,7 @@ static irqreturn_t batt_hot_handler(int irq, void *_chip)
 	smbchg_wipower_check(chip);
 	set_property_on_fg(chip, POWER_SUPPLY_PROP_HEALTH,
 			get_prop_batt_health(chip));
+	smbchg_policy_poke(chip);
 	return IRQ_HANDLED;
 }
 
@@ -4465,9 +4900,8 @@ static irqreturn_t batt_cold_handler(int irq, void *_chip)
 		pr_info("stop charging by cold temp\n");
 
 	/*
-	 * Above the cold limit charge at once: the cool zone already limits
-	 * the current, and waiting for its upper end (15 C) would leave a
-	 * phone used in winter without charging.
+	 * The policy starts charging again WIN_TEMP_HYST above this limit,
+	 * in the cool zone, not only in the standard one.
 	 */
 	chip->batt_cold = new_state;
 	smbchg_parallel_usb_check_ok(chip);
@@ -4475,6 +4909,7 @@ static irqreturn_t batt_cold_handler(int irq, void *_chip)
 		power_supply_changed(&chip->batt_psy);
 	smbchg_charging_status_change(chip);
 	smbchg_wipower_check(chip);
+	smbchg_policy_poke(chip);
 	return IRQ_HANDLED;
 }
 
@@ -4503,6 +4938,7 @@ static irqreturn_t batt_warm_handler(int irq, void *_chip)
 		power_supply_changed(&chip->batt_psy);
 	set_property_on_fg(chip, POWER_SUPPLY_PROP_HEALTH,
 			get_prop_batt_health(chip));
+	smbchg_policy_poke(chip);
 	return IRQ_HANDLED;
 }
 
@@ -4532,6 +4968,7 @@ static irqreturn_t batt_cool_handler(int irq, void *_chip)
 		power_supply_changed(&chip->batt_psy);
 	set_property_on_fg(chip, POWER_SUPPLY_PROP_HEALTH,
 			get_prop_batt_health(chip));
+	smbchg_policy_poke(chip);
 	return IRQ_HANDLED;
 }
 
@@ -4594,6 +5031,7 @@ static irqreturn_t fastchg_handler(int irq, void *_chip)
 		power_supply_changed(&chip->batt_psy);
 	smbchg_charging_status_change(chip);
 	smbchg_wipower_check(chip);
+	smbchg_policy_poke(chip);
 	return IRQ_HANDLED;
 }
 
@@ -4619,6 +5057,7 @@ static irqreturn_t chg_term_handler(int irq, void *_chip)
 	if (irq || (reg & BAT_TCC_REACHED_BIT))
 		set_property_on_fg(chip, POWER_SUPPLY_PROP_CHARGE_DONE, 1);
 
+	smbchg_policy_poke(chip);
 	return IRQ_HANDLED;
 }
 
@@ -4635,6 +5074,7 @@ static irqreturn_t taper_handler(int irq, void *_chip)
 		power_supply_changed(&chip->batt_psy);
 	smbchg_charging_status_change(chip);
 	smbchg_wipower_check(chip);
+	smbchg_policy_poke(chip);
 	return IRQ_HANDLED;
 }
 
@@ -4649,6 +5089,7 @@ static irqreturn_t recharge_handler(int irq, void *_chip)
 	if (chip->psy_registered)
 		power_supply_changed(&chip->batt_psy);
 	smbchg_charging_status_change(chip);
+	smbchg_policy_poke(chip);
 	return IRQ_HANDLED;
 }
 
@@ -4712,6 +5153,7 @@ static irqreturn_t dcin_uv_handler(int irq, void *_chip)
 	}
 
 	smbchg_wipower_check(chip);
+	smbchg_policy_poke(chip);
 	return IRQ_HANDLED;
 }
 
@@ -5703,6 +6145,7 @@ static int smb_parse_dt(struct smbchg_chip *chip)
 	if (chip->target_fastchg_current_ma == -EINVAL)
 		chip->target_fastchg_current_ma = DEFAULT_FCC_MA;
 	OF_PROP_READ(chip, chip->vfloat_mv, "float-voltage-mv", rc, 1);
+	chip->cfg_vfloat_mv = chip->vfloat_mv;
 	OF_PROP_READ(chip, chip->safety_time, "charging-timeout-mins", rc, 1);
 	OF_PROP_READ(chip, chip->vled_max_uv, "vled-max-uv", rc, 1);
 	if (chip->vled_max_uv < 0)
@@ -6241,7 +6684,23 @@ static int smbchg_probe(struct spmi_device *spmi)
 	mutex_init(&chip->wipower_config);
 	mutex_init(&chip->usb_status_lock);
 	mutex_init(&chip->otg_lock);
+	mutex_init(&chip->policy_lock);
+	spin_lock_init(&chip->policy_poke_lock);
+	INIT_DELAYED_WORK(&chip->policy_work, smbchg_policy_work);
+	alarm_init(&chip->policy_alarm, ALARM_BOOTTIME, smbchg_policy_alarm);
+	chip->policy_fcc_ma = WIN_CC1_MA;
+	chip->policy_icl_ma = WIN_USB_ICL_MA;
+	chip->policy_warm_temp = OUR_TEMP_WARM;
+	chip->usb_3a = smbchg_usb_3a;
+	chip->warm_48 = smbchg_warm_48;
 	device_init_wakeup(chip->dev, true);
+	wakeup_source_init(&chip->policy_ws, "smbchg_policy");
+	rc = devm_add_action(chip->dev, smbchg_policy_ws_trash,
+			     &chip->policy_ws);
+	if (rc) {
+		wakeup_source_trash(&chip->policy_ws);
+		return rc;
+	}
 	init_completion(&chip->aicl_rerun_done);
 
 	rc = smbchg_parse_peripherals(chip);
@@ -6279,6 +6738,9 @@ static int smbchg_probe(struct spmi_device *spmi)
 			"Unable to intialize hardware rc = %d\n", rc);
 		goto free_regulator;
 	}
+
+	/* left by the last boot, before anything relies on it */
+	smbchg_policy_icl_reset(chip);
 
 	rc = determine_initial_status(chip);
 	if (rc < 0) {
@@ -6332,6 +6794,9 @@ static int smbchg_probe(struct spmi_device *spmi)
 	pr_smb(PR_MISC, "setting usb psy present = %d\n", chip->usb_present);
 	power_supply_set_present(chip->usb_psy, chip->usb_present);
 
+	smbchg_policy_chip = chip;
+	smbchg_policy_poke(chip);
+
 	dump_regs(chip);
 	create_debugfs_entries(chip);
 	dev_info(chip->dev, "SMBCHG successfully probed batt=%d dc = %d usb = %d\n",
@@ -6346,6 +6811,7 @@ unregister_batt_psy:
 free_regulator:
 	smbchg_regulator_deinit(chip);
 	handle_usb_removal(chip);
+	smbchg_policy_stop(chip);
 	return rc;
 }
 
@@ -6354,6 +6820,9 @@ static int smbchg_remove(struct spmi_device *spmi)
 	struct smbchg_chip *chip = dev_get_drvdata(&spmi->dev);
 
 	debugfs_remove_recursive(chip->debug_root);
+
+	smbchg_policy_chip = NULL;
+	smbchg_policy_stop(chip);
 
 	if (chip->dc_psy_type != -EINVAL)
 		power_supply_unregister(&chip->dc_psy);
@@ -6364,7 +6833,20 @@ static int smbchg_remove(struct spmi_device *spmi)
 	return 0;
 }
 
+static void smbchg_shutdown(struct spmi_device *spmi)
+{
+	struct smbchg_chip *chip = dev_get_drvdata(&spmi->dev);
+
+	/* the next boot, or charging while off, starts from 1.5 A */
+	smbchg_policy_stop(chip);
+	mutex_lock(&chip->current_change_lock);
+	chip->policy_icl_ma = WIN_USB_ICL_MA;
+	smbchg_policy_icl_reset(chip);
+	mutex_unlock(&chip->current_change_lock);
+}
+
 static const struct dev_pm_ops smbchg_pm_ops = {
+	.resume		= smbchg_resume,
 };
 
 MODULE_DEVICE_TABLE(spmi, smbchg_id);
@@ -6378,6 +6860,7 @@ static struct spmi_driver smbchg_driver = {
 	},
 	.probe		= smbchg_probe,
 	.remove		= smbchg_remove,
+	.shutdown	= smbchg_shutdown,
 };
 
 static int __init smbchg_init(void)
