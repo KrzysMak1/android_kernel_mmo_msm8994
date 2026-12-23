@@ -46,6 +46,7 @@
 #include <linux/msm-bus.h>
 #include <linux/irq.h>
 #include <soc/qcom/scm.h>
+#include <linux/usb/dwc3-msm.h>
 
 #include "dwc3_otg.h"
 #include "core.h"
@@ -2312,6 +2313,26 @@ static int dwc3_msm_power_get_property_usb(struct power_supply *psy,
 	return res;
 }
 
+/*
+ * For a Type-C driver about to let the system suspend: has a host stop asked
+ * for through POWER_SUPPLY_PROP_USB_OTG run its course? It goes through
+ * id_work and sm_work, which suspend does not wait for.
+ */
+bool dwc3_msm_host_stopped(struct power_supply *psy)
+{
+	struct dwc3_msm *mdwc = container_of(psy, struct dwc3_msm, usb_psy);
+	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
+	struct dwc3_otg *dotg = dwc ? dwc->dotg : NULL;
+
+	if (!dotg)
+		return true;
+	/* in the order the request travels; "busy" covers queued and delayed */
+	return !work_busy(&mdwc->id_work) &&
+	       !work_busy(&dotg->sm_work.work) &&
+	       dotg->otg.phy->state != OTG_STATE_A_HOST;
+}
+EXPORT_SYMBOL_GPL(dwc3_msm_host_stopped);
+
 static int dwc3_msm_power_set_property_usb(struct power_supply *psy,
 				  enum power_supply_property psp,
 				  const union power_supply_propval *val)
@@ -2324,8 +2345,25 @@ static int dwc3_msm_power_set_property_usb(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_USB_OTG:
-		/* Let OTG know about ID detection */
+		/*
+		 * Let OTG know about ID detection. 2 = host mode with VBUS
+		 * from the partner (Type-C data role swap), boost off.
+		 */
+		if (val->intval && mdwc->id_state == DWC3_ID_GROUND &&
+		    mdwc->otg_xceiv) {
+			/* already host: 1 <-> 2 only switches the boost */
+			dwc3_otg_set_ext_vbus(mdwc->otg_xceiv->otg,
+					      val->intval == 2);
+			break;
+		}
 		mdwc->id_state = val->intval ? DWC3_ID_GROUND : DWC3_ID_FLOAT;
+		/*
+		 * Not cleared while the host is being stopped: a start still
+		 * queued from before must not enable the boost against the
+		 * partner's VBUS. Every enable says afresh who supplies it.
+		 */
+		if (val->intval)
+			mdwc->ext_xceiv.ext_vbus = val->intval == 2;
 		if (mdwc->otg_xceiv)
 			queue_work(system_nrt_wq, &mdwc->id_work);
 		break;
@@ -2595,6 +2633,8 @@ static irqreturn_t dwc3_pmic_id_irq(int irq, void *data)
 	id = !!irq_read_line(irq);
 	if (mdwc->id_state != id) {
 		mdwc->id_state = id;
+		/* a cable on the ID pin: its VBUS is ours to supply */
+		mdwc->ext_xceiv.ext_vbus = false;
 		queue_work(system_nrt_wq, &mdwc->id_work);
 	}
 
@@ -2635,6 +2675,7 @@ static void dwc3_adc_notification(enum qpnp_tm_state state, void *ctx)
 		mdwc->adc_param.state_request = ADC_TM_LOW_THR_ENABLE;
 	} else {
 		mdwc->id_state = DWC3_ID_GROUND;
+		mdwc->ext_xceiv.ext_vbus = false;
 		mdwc->adc_param.state_request = ADC_TM_HIGH_THR_ENABLE;
 	}
 

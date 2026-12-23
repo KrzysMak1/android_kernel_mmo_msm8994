@@ -164,6 +164,10 @@ struct smbchg_chip {
 	bool				batt_present;
 	int				otg_retries;
 	ktime_t				otg_enable_time;
+	bool				otg_without_usbid;
+	/* otg_oc_handler may only re-enable a boost that is still wanted */
+	bool				otg_requested;
+	struct mutex			otg_lock;
 	bool				aicl_deglitch_short;
 	bool				sw_esr_pulse_en;
 	bool				safety_timer_en;
@@ -3244,12 +3248,16 @@ static int smbchg_otg_regulator_enable(struct regulator_dev *rdev)
 	smbchg_otg_pulse_skip_disable(chip, REASON_OTG_ENABLED, true);
 	/* sleep to make sure the pulse skip is actually disabled */
 	msleep(20);
+	mutex_lock(&chip->otg_lock);
 	rc = smbchg_masked_write(chip, chip->bat_if_base + CMD_CHG_REG,
 			OTG_EN_BIT, OTG_EN_BIT);
-	if (rc < 0)
+	if (rc < 0) {
 		dev_err(chip->dev, "Couldn't enable OTG mode rc=%d\n", rc);
-	else
+	} else {
+		chip->otg_requested = true;
 		chip->otg_enable_time = ktime_get();
+	}
+	mutex_unlock(&chip->otg_lock);
 	pr_smb(PR_STATUS, "Enabling OTG Boost\n");
 	return rc;
 }
@@ -3259,8 +3267,11 @@ static int smbchg_otg_regulator_disable(struct regulator_dev *rdev)
 	int rc = 0;
 	struct smbchg_chip *chip = rdev_get_drvdata(rdev);
 
+	mutex_lock(&chip->otg_lock);
+	chip->otg_requested = false;
 	rc = smbchg_masked_write(chip, chip->bat_if_base + CMD_CHG_REG,
 			OTG_EN_BIT, 0);
+	mutex_unlock(&chip->otg_lock);
 	if (rc < 0)
 		dev_err(chip->dev, "Couldn't disable OTG mode rc=%d\n", rc);
 	smbchg_otg_pulse_skip_disable(chip, REASON_OTG_ENABLED, false);
@@ -4899,17 +4910,26 @@ static irqreturn_t otg_oc_handler(int irq, void *_chip)
 		/*
 		 * There is a possibility that an USBID interrupt might have
 		 * occurred notifying USB power supply to disable OTG. We
-		 * should not enable OTG in such cases.
+		 * should not enable OTG in such cases. Boards whose USB-C
+		 * port leaves USBID floating (qcom,otg-without-usbid) never
+		 * see it grounded: OTG was requested by its consumer there,
+		 * so retry anyway.
 		 */
-		if (!is_otg_present(chip)) {
+		if (!chip->otg_without_usbid && !is_otg_present(chip)) {
 			pr_smb(PR_STATUS,
 				"OTG is not present, not enabling OTG_EN_BIT\n");
 			return IRQ_HANDLED;
 		}
 
-		smbchg_masked_write(chip, chip->bat_if_base + CMD_CHG_REG,
-							OTG_EN_BIT, OTG_EN_BIT);
-		chip->otg_enable_time = ktime_get();
+		mutex_lock(&chip->otg_lock);
+		/* the regulator may have been disabled during the sleep */
+		if (chip->otg_requested) {
+			smbchg_masked_write(chip,
+					chip->bat_if_base + CMD_CHG_REG,
+					OTG_EN_BIT, OTG_EN_BIT);
+			chip->otg_enable_time = ktime_get();
+		}
+		mutex_unlock(&chip->otg_lock);
 	}
 	return IRQ_HANDLED;
 }
@@ -5751,6 +5771,8 @@ static int smb_parse_dt(struct smbchg_chip *chip)
 					"qcom,force-aicl-rerun");
 	chip->usb_cc_controller = of_property_read_bool(node,
 					"qcom,usb-cc-controller");
+	chip->otg_without_usbid = of_property_read_bool(node,
+					"qcom,otg-without-usbid");
 	chip->disable_apsd = of_property_read_bool(node,
 					"qcom,disable-apsd");
 	chip->disable_hvdcp = of_property_read_bool(node,
@@ -6218,6 +6240,7 @@ static int smbchg_probe(struct spmi_device *spmi)
 	mutex_init(&chip->pm_lock);
 	mutex_init(&chip->wipower_config);
 	mutex_init(&chip->usb_status_lock);
+	mutex_init(&chip->otg_lock);
 	device_init_wakeup(chip->dev, true);
 	init_completion(&chip->aicl_rerun_done);
 
@@ -6230,6 +6253,17 @@ static int smbchg_probe(struct spmi_device *spmi)
 	if (rc < 0) {
 		dev_err(&spmi->dev, "Unable to parse DT nodes: %d\n", rc);
 		return rc;
+	}
+
+	/*
+	 * The PMIC keeps the boost over a crash or a forced reset. Nothing
+	 * can have asked for it yet: turn a left over one off.
+	 */
+	if (chip->otg_without_usbid) {
+		rc = smbchg_masked_write(chip,
+				chip->bat_if_base + CMD_CHG_REG, OTG_EN_BIT, 0);
+		if (rc < 0)
+			dev_err(&spmi->dev, "Couldn't clear OTG rc=%d\n", rc);
 	}
 
 	rc = smbchg_regulator_init(chip);

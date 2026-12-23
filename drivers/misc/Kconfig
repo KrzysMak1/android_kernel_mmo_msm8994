@@ -645,4 +645,5 @@ config TALKMAN_KLOG
 	  log is copied every 2 s for 15 minutes to the 2 MiB GPT partition named
 	  "metadata" on mmcblk0, for diagnosing boots that hang before USB/adb.
 
+source "drivers/misc/uc120/Kconfig"
 endmenu

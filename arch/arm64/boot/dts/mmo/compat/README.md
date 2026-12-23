@@ -52,3 +52,11 @@ drive power. I2C, busy polling and position readback still passed while the
 lens never moved. With the supply, PDAF phase/DAC slope went from ~0 to
 0.84–0.91 and the lens moves visibly. The fdtput-only change and phone tests are in
 `work/camera-re16-20261211/boot-vaf` and `phone/RAPORT-TESTOW.md`.
+
+2026-12-22 USB-C (opt-in): `TALKMAN_USBC=1` derives `talkman-usbc.dtb` from
+the Talkman snapshot (or its Hill variant) with `make-talkman-usbc-dtb.py`.
+The pinned files and their checksums are unchanged. The script rewrites only
+the SPI10 controller with its pins 53-56 (the unused MTP ice40 child becomes
+the UC120) and adds `qcom,otg-without-usbid` to the charger; it stops if the
+input does not match. Without the flag nothing changes. Not yet booted on a
+phone.
