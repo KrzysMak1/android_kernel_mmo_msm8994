@@ -205,6 +205,13 @@ static int meminfo_proc_show(struct seq_file *m, void *v)
 #endif
 		);
 
+#ifdef CONFIG_CMA
+	seq_printf(m, "CmaTotal:       %8lu kB\n"
+		      "CmaFree:        %8lu kB\n",
+		   K(totalcma_pages),
+		   K(global_page_state(NR_FREE_CMA_PAGES)));
+#endif
+
 	hugetlb_report_meminfo(m);
 
 	arch_report_meminfo(m);
