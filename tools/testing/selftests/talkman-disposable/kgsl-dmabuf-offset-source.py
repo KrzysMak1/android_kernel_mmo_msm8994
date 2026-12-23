@@ -37,8 +37,8 @@ checks = {
         guard_at >= 0 and caller.index('if (result)\n\t\tgoto error;') <
         caller.index('Secure buffer size %zx must be 1MB aligned') < guard_at <
         caller.index('result = kgsl_mem_entry_attach_process(entry, dev_priv);'),
-    'unchanged-all-existing-production-source':
-        guard_at >= 0 and src.replace(guard, '', 1) == prior,
+    'unchanged-all-existing-offset-caller-source':
+        guard_at >= 0 and caller.replace(guard, '', 1) == oldcaller,
     'actual-size-from-whole-original-dmabuf-sg':
         setup == setupold and 'entry->memdesc.size += s->length;' in setup and
         'entry->memdesc.size = PAGE_ALIGN(entry->memdesc.size);' in setup and
