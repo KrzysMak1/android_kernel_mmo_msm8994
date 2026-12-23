@@ -6,7 +6,7 @@ CONFIG_DMABUF_HEAPS_SYSTEM=y in mmo_defconfig. The ordinary owner build
 and normal integration keep the optional experimental stack disabled.
 Do not treat this branch as a production phone or GPU/camera build.
 
-Exact compiled source tree 22fcd4bae2de49a7d32ffba1badad9e1db81b858:
+Prior exact compiled source tree 22fcd4bae2de49a7d32ffba1badad9e1db81b858:
 - clean standalone mmo GCC4.9 ARM64 Image.gz-dtb and modules, exit 0;
   Image.gz-dtb SHA256:
   937345d81174412cfe01697d5cd3aa1112ae64a73c22e2f1263aea6f951d80f4
@@ -15,6 +15,31 @@ Exact compiled source tree 22fcd4bae2de49a7d32ffba1badad9e1db81b858:
   exactly matches the standalone qualified exporter compiler evidence.
 - actual registry/system exporter/native+compat ioctl compiled and
   linked; actual UAPI ARM64/ARMv7 metadata proven on the same headers.
+
+The current review tree additionally contains the independently compiled
+new-system-heap stale DMA output reset and conservative DMA capability
+guard (standalone source tree 08b6ad615082e52b2e4d59eb0d1edd9410285e1f).
+The reset only clears previous DMA output fields on the exporter's own
+unmapped table before a fresh map; it is not an IOMMU implementation
+change. The attach guard rejects devices lacking an actual configured
+nonzero streaming DMA mask before exporter-owned resources are acquired.
+In particular the old maskless KGSL class device is rejected, rather
+than using its potential bounce-buffer path with legacy physical address
+assumptions. This is NOT a GPU fix. Even masked devices can bounce, and
+valid shared backing, GPU address/CPU cache/producer synchronization
+contracts remain unqualified. Existing ION and KGSL validation remain
+unchanged.
+
+Current exact compiled source tree ac4b00880213c43788d6fbb61158972aa09d7348:
+- clean standalone mmo GCC4.9 ARM64 Image.gz-dtb and modules, exit 0
+  in 128 seconds; Image.gz-dtb SHA256:
+  d6612708bdea1de192f86e6c01aa783943a7c305c7004d5bb3dec3bce8f7f2b8
+- both pinned DTBs, resolved configuration and all 8369 enabled
+  symbol records/CRCs identical to the previous qualified builds;
+  17 rebuilt modules, 806 imports / 489 distinct, 823 version records;
+- actual linked mask guard, remap reset, heap callbacks and native/compat
+  ioctl plus current standard KGSL/mutex/exFAT objects verified.
+This documents compiler proof only, not hardware interoperability.
 
 This is not evidence that the hardware or Android ROM works. There
 has been no device boot, real heap allocation, DMA, CPU cache test or
