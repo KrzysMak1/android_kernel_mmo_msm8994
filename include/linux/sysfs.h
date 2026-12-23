@@ -218,6 +218,9 @@ void sysfs_notify(struct kobject *kobj, const char *dir, const char *attr);
 
 int __must_check sysfs_init(void);
 
+__printf(2, 3)
+int sysfs_emit(char *buf, const char *fmt, ...);
+
 #else /* CONFIG_SYSFS */
 
 static inline int sysfs_schedule_callback(struct kobject *kobj,
@@ -381,6 +384,12 @@ static inline void sysfs_notify(struct kobject *kobj, const char *dir,
 }
 
 static inline int __must_check sysfs_init(void)
+{
+	return 0;
+}
+
+__printf(2, 3)
+static inline int sysfs_emit(char *buf, const char *fmt, ...)
 {
 	return 0;
 }
