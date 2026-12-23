@@ -60,3 +60,8 @@ the SPI10 controller with its pins 53-56 (the unused MTP ice40 child becomes
 the UC120) and adds `qcom,otg-without-usbid` to the charger; it stops if the
 input does not match. Without the flag nothing changes. Not yet booted on a
 phone.
+
+2026-12-23 microSD power: the Hill variant drops `regulator-always-on` from
+L21 and L13 so that switching the slot off really removes card power (the
+Windows PEP does the same). The pinned files are unchanged, so a build without
+`TALKMAN_HILL_FLASH=1` keeps the old behaviour. Not yet booted on a phone.

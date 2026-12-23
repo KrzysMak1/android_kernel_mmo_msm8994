@@ -721,6 +721,16 @@ static int mmc_sd_init_uhs_card(struct mmc_card *card)
 	 */
 	sd_update_bus_speed_mode(card);
 
+	/* once per card, not on every resume */
+	if (card->host->card != card)
+		pr_info("%s: UHS-I card modes 0x%02x, host SDR104 %d SDR50 %d DDR50 %d, max current %u mA, using mode %u\n",
+			mmc_hostname(card->host), card->sw_caps.sd3_bus_mode,
+			!!(card->host->caps & MMC_CAP_UHS_SDR104),
+			!!(card->host->caps & MMC_CAP_UHS_SDR50),
+			!!(card->host->caps & MMC_CAP_UHS_DDR50),
+			sd_get_host_max_current(card->host),
+			card->sd_bus_speed);
+
 	/* Set the driver strength for the card */
 	err = sd_select_driver_type(card, status);
 	if (err)
@@ -742,6 +752,17 @@ static int mmc_sd_init_uhs_card(struct mmc_card *card)
 		err = card->host->ops->execute_tuning(card->host,
 						      MMC_SEND_TUNING_BLOCK);
 		mmc_host_clk_release(card->host);
+
+		/*
+		 * Retrying SDR104 would fail the same way and leave the card
+		 * unused. The callers power cycle the card and try again,
+		 * which then selects DDR50 or SDR50.
+		 */
+		if (err && card->sd_bus_speed == UHS_SDR104_BUS_SPEED) {
+			pr_warning("%s: SDR104 tuning failed (%d), using a slower mode until reboot\n",
+				   mmc_hostname(card->host), err);
+			card->host->caps &= ~MMC_CAP_UHS_SDR104;
+		}
 	}
 
 out:

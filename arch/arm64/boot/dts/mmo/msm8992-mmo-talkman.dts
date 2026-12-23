@@ -27,3 +27,17 @@
 	qcom,board-id = <26 0>;
 	qcom,pmic-id = <0x20009 0x2000a 0x0 0x0>;
 };
+
+/*
+ * microSD supplies. L21 (card VDD) and L13 (pads) must really go off with the
+ * slot, or the card keeps 1.8 V signalling and comes back without UHS. Only the
+ * SD slot and the unused SD-pin trace port (TPIU) consume them on this phone.
+ * The image DTB gets the same change from compat/make-talkman-hill-dtb.py.
+ */
+&pm8994_l13 {
+	/delete-property/ regulator-always-on;
+};
+
+&pm8994_l21 {
+	/delete-property/ regulator-always-on;
+};

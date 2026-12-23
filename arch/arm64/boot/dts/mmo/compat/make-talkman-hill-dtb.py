@@ -129,5 +129,15 @@ text = (text[:m.end()] +
         "\n%sqcom,jeita-temp-hard-limit = <0x01>;" % m.group(1) +
         text[m.end():])
 
+# --- microSD supplies -------------------------------------------------------
+# L21 (card VDD) and L13 (pads) are always-on in the pinned DTB, so a slot that
+# is switched off keeps the card powered: it stays in 1.8 V signalling and comes
+# back without UHS.  Only the SD slot and the unused SD-pin trace port use them;
+# the Windows PEP of this phone switches both off with the slot.
+for rail in ("l13", "l21"):
+    m = once(r'\t+regulator-name = "pm8994_%s";\n(?:\t+[^\n{}]*;\n)*?'
+             r'(\t+regulator-always-on;\n)' % rail)
+    text = text[:m.start(1)] + text[m.end(1):]
+
 subprocess.run([dtc, "-q", "-I", "dts", "-O", "dtb", "-o", dst, "-"],
                input=text.encode(), check=True)

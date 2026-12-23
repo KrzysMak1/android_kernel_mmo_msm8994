@@ -217,6 +217,14 @@ enum sdc_mpm_pin_state {
 /* Timeout value to avoid infinite waiting for pwr_irq */
 #define MSM_PWR_IRQ_TIMEOUT_MS 5000
 
+/*
+ * A card only leaves 1.8 V signalling after VDD stayed below 0.5 V for at
+ * least 1 ms (SD physical layer), and the rail capacitors need time to get
+ * there. The Windows PEP of the Lumia 950 waits 35 (ms) after switching the
+ * two slot rails off.
+ */
+#define SDHCI_MSM_VREG_MIN_OFF_US 35000
+
 static const u32 tuning_block_64[] = {
 	0x00FF0FFF, 0xCCC3CCFF, 0xFFCC3CC3, 0xEFFEFFFE,
 	0xDDFFDFFF, 0xFBFFFBFF, 0xFF7FFFBF, 0xEFBDF777,
@@ -266,6 +274,9 @@ struct sdhci_msm_reg_data {
  * regulators required for a SDCC slot.
  */
 struct sdhci_msm_slot_reg_data {
+	/* when VDD was last really switched off; valid if vdd_is_off */
+	ktime_t vdd_off_time;
+	bool vdd_is_off;
 	/* keeps VDD/VCC regulator info */
 	struct sdhci_msm_reg_data *vdd_data;
 	 /* keeps VDD IO regulator info */
@@ -2037,13 +2048,18 @@ static int sdhci_msm_vreg_enable(struct sdhci_msm_reg_data *vreg)
 	if (ret < 0)
 		return ret;
 
-	if (!vreg->is_enabled) {
-		/* Set voltage level */
-		ret = sdhci_msm_vreg_set_voltage(vreg, vreg->high_vol_level,
-						vreg->high_vol_level);
-		if (ret)
-			return ret;
-	}
+	/*
+	 * BUS_ON can be reported again without a BUS_OFF. A second reference
+	 * would keep the rail on across the next power off.
+	 */
+	if (vreg->is_enabled)
+		return 0;
+
+	/* Set voltage level */
+	ret = sdhci_msm_vreg_set_voltage(vreg, vreg->high_vol_level,
+					vreg->high_vol_level);
+	if (ret)
+		return ret;
 	ret = regulator_enable(vreg->reg);
 	if (ret) {
 		pr_err("%s: regulator_enable(%s) failed. ret=%d\n",
@@ -2089,6 +2105,32 @@ out:
 	return ret;
 }
 
+/* Keep VDD off long enough before the next power up. */
+static void sdhci_msm_vdd_wait_off(struct sdhci_msm_slot_reg_data *slot)
+{
+	s64 off_us;
+
+	if (!slot->vdd_is_off)
+		return;
+
+	off_us = ktime_us_delta(ktime_get(), slot->vdd_off_time);
+	if (off_us < SDHCI_MSM_VREG_MIN_OFF_US)
+		usleep_range(SDHCI_MSM_VREG_MIN_OFF_US - off_us,
+			     SDHCI_MSM_VREG_MIN_OFF_US - off_us + 1000);
+	slot->vdd_is_off = false;
+}
+
+/* An always-on or shared supply stays on and needs no off time. */
+static void sdhci_msm_vdd_note_off(struct sdhci_msm_slot_reg_data *slot)
+{
+	struct sdhci_msm_reg_data *vdd = slot->vdd_data;
+
+	if (vdd && !slot->vdd_is_off && !regulator_is_enabled(vdd->reg)) {
+		slot->vdd_off_time = ktime_get();
+		slot->vdd_is_off = true;
+	}
+}
+
 static int sdhci_msm_setup_vreg(struct sdhci_msm_pltfm_data *pdata,
 			bool enable, bool is_init)
 {
@@ -2106,6 +2148,9 @@ static int sdhci_msm_setup_vreg(struct sdhci_msm_pltfm_data *pdata,
 	vreg_table[0] = curr_slot->vdd_data;
 	vreg_table[1] = curr_slot->vdd_io_data;
 
+	if (enable)
+		sdhci_msm_vdd_wait_off(curr_slot);
+
 	for (i = 0; i < ARRAY_SIZE(vreg_table); i++) {
 		if (vreg_table[i]) {
 			if (enable)
@@ -2116,6 +2161,9 @@ static int sdhci_msm_setup_vreg(struct sdhci_msm_pltfm_data *pdata,
 				goto out;
 		}
 	}
+
+	if (!enable)
+		sdhci_msm_vdd_note_off(curr_slot);
 out:
 	return ret;
 }
