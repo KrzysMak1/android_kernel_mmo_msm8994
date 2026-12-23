@@ -154,6 +154,26 @@ struct dma_buf_attachment {
 	void *priv;
 };
 
+#ifdef CONFIG_DMABUF_HEAPS_SYSTEM
+/**
+ * struct dma_buf_full_sync_ops - qualified full-buffer CPU synchronization
+ * @begin: prepare entire buffer for CPU access, returning real errno
+ * @end: complete entire buffer CPU access, returning real errno
+ *
+ * Both callbacks must be provided together. The core waits on the export's
+ * reservation before START. The exporter owns cache coherency and must
+ * validate DMA mapping compatibility before modifying cache state. The
+ * callbacks are immutable for the export lifetime. A qualified exporter
+ * also must retain backing if release detects an outstanding live vmap
+ * (violated caller reference contract); it cannot infer device quiescence.
+ * This exception to the old vmap BUG_ON does not repair a dangling caller.
+ */
+struct dma_buf_full_sync_ops {
+	int (*begin)(struct dma_buf *, enum dma_data_direction);
+	int (*end)(struct dma_buf *, enum dma_data_direction);
+};
+#endif
+
 /**
  * struct dma_buf_export_info - explicit export ownership and metadata
  * @exp_name: name of exporter (must outlive export)
@@ -163,6 +183,7 @@ struct dma_buf_attachment {
  * @flags: file mode flags
  * @resv: initialized external reservation, or NULL for a wrapper-owned one
  * @priv: exporter-specific private data
+ * @full_sync_ops: optional paired full-buffer callbacks (system heap config)
  *
  * An external reservation is not owned by the core. The exporter must hold
  * its backing reference until its release callback and ensure that no users
@@ -176,6 +197,9 @@ struct dma_buf_export_info {
 	int flags;
 	struct reservation_object *resv;
 	void *priv;
+#ifdef CONFIG_DMABUF_HEAPS_SYSTEM
+	const struct dma_buf_full_sync_ops *full_sync_ops;
+#endif
 };
 
 #define DEFINE_DMA_BUF_EXPORT_INFO(a) \

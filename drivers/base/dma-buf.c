@@ -31,6 +31,14 @@
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
 #include <linux/reservation.h>
+#ifdef CONFIG_DMABUF_HEAPS_SYSTEM
+#include <linux/sched.h>
+#include <linux/uaccess.h>
+#include <uapi/linux/dma-buf.h>
+#ifdef CONFIG_COMPAT
+#include <linux/compat.h>
+#endif
+#endif
 
 static inline int is_dma_buf_file(struct file *);
 
@@ -52,6 +60,9 @@ struct dma_buf_owned {
 	struct reservation_object reservation;
 	struct module *owner;
 	bool owns_reservation;
+#ifdef CONFIG_DMABUF_HEAPS_SYSTEM
+	const struct dma_buf_full_sync_ops *full_sync_ops;
+#endif
 };
 
 static int dma_buf_release(struct inode *inode, struct file *file)
@@ -65,7 +76,11 @@ static int dma_buf_release(struct inode *inode, struct file *file)
 	dmabuf = file->private_data;
 	owned = container_of(dmabuf, struct dma_buf_owned, dmabuf);
 
-	BUG_ON(dmabuf->vmapping_counter);
+#ifdef CONFIG_DMABUF_HEAPS_SYSTEM
+	/* Qualified exporters retain backing on a violated live-vmap contract. */
+	if (!owned->full_sync_ops)
+#endif
+		BUG_ON(dmabuf->vmapping_counter);
 
 	dmabuf->ops->release(dmabuf);
 
@@ -102,9 +117,69 @@ static int dma_buf_mmap_internal(struct file *file, struct vm_area_struct *vma)
 	return dmabuf->ops->mmap(dmabuf, vma);
 }
 
+#ifdef CONFIG_DMABUF_HEAPS_SYSTEM
+static long dma_buf_ioctl(struct file *file, unsigned int cmd,
+			  unsigned long arg)
+{
+	struct dma_buf *dmabuf = file->private_data;
+	struct dma_buf_owned *owned = container_of(dmabuf, struct dma_buf_owned,
+						  dmabuf);
+	struct dma_buf_sync sync;
+	enum dma_data_direction direction;
+	long ret;
+
+	if (cmd != DMA_BUF_IOCTL_SYNC || !owned->full_sync_ops)
+		return -ENOTTY;
+	if (copy_from_user(&sync, (void __user *)arg, sizeof(sync)))
+		return -EFAULT;
+	if (sync.flags & ~DMA_BUF_SYNC_VALID_FLAGS_MASK)
+		return -EINVAL;
+
+	switch (sync.flags & DMA_BUF_SYNC_RW) {
+	case DMA_BUF_SYNC_READ:
+		direction = DMA_FROM_DEVICE;
+		break;
+	case DMA_BUF_SYNC_WRITE:
+		direction = DMA_TO_DEVICE;
+		break;
+	case DMA_BUF_SYNC_RW:
+		direction = DMA_BIDIRECTIONAL;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (sync.flags & DMA_BUF_SYNC_END)
+		return owned->full_sync_ops->end(dmabuf, direction);
+
+	/* Wait before exporter preparation, so interruption has no effects. */
+	ret = reservation_object_wait_timeout_rcu(dmabuf->resv,
+		direction != DMA_FROM_DEVICE, true, MAX_SCHEDULE_TIMEOUT);
+	if (ret < 0)
+		return ret;
+	if (!ret)
+		return -ETIMEDOUT;
+	return owned->full_sync_ops->begin(dmabuf, direction);
+}
+
+#ifdef CONFIG_COMPAT
+static long dma_buf_compat_ioctl(struct file *file, unsigned int cmd,
+				 unsigned long arg)
+{
+	return dma_buf_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
+}
+#endif
+#endif
+
 static const struct file_operations dma_buf_fops = {
 	.release	= dma_buf_release,
 	.mmap		= dma_buf_mmap_internal,
+#ifdef CONFIG_DMABUF_HEAPS_SYSTEM
+	.unlocked_ioctl = dma_buf_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = dma_buf_compat_ioctl,
+#endif
+#endif
 };
 
 /*
@@ -141,6 +216,11 @@ struct dma_buf *dma_buf_export_with_info(const struct dma_buf_export_info *exp_i
 			  || !exp_info->ops->mmap))
 		return ERR_PTR(-EINVAL);
 
+#ifdef CONFIG_DMABUF_HEAPS_SYSTEM
+	if (exp_info->full_sync_ops && (!exp_info->full_sync_ops->begin ||
+				       !exp_info->full_sync_ops->end))
+		return ERR_PTR(-EINVAL);
+#endif
 	if (exp_info->owner && !try_module_get(exp_info->owner))
 		return ERR_PTR(-ENOENT);
 
@@ -159,6 +239,9 @@ struct dma_buf *dma_buf_export_with_info(const struct dma_buf_export_info *exp_i
 	dmabuf->size = exp_info->size;
 	dmabuf->exp_name = exp_info->exp_name;
 	owned->owner = exp_info->owner;
+#ifdef CONFIG_DMABUF_HEAPS_SYSTEM
+	owned->full_sync_ops = exp_info->full_sync_ops;
+#endif
 
 	owned->owns_reservation = !exp_info->resv;
 	if (owned->owns_reservation) {

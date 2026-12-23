@@ -219,6 +219,16 @@ config DMABUF_HEAPS
 	  heap devices in /dev/dma_heap/. This option alone registers no
 	  heaps and provides no backing memory allocator.
 
+config DMABUF_HEAPS_SYSTEM
+	bool "DMA-BUF page-backed system heap and qualified CPU synchronization"
+	depends on DMABUF_HEAPS && MMU && HAS_DMA
+	default n
+	help
+	  Enable the ordinary cached page-backed system heap and its paired
+	  full-buffer CPU synchronization callbacks. This is not an ION or
+	  physically contiguous heap, and legacy range CPU access is not
+	  provided by this exporter. Existing exporters remain unchanged.
+
 config CMA
 	bool "Contiguous Memory Allocator"
 	depends on HAVE_DMA_CONTIGUOUS && HAVE_MEMBLOCK
