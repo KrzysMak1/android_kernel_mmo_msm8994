@@ -6,6 +6,7 @@
 #include <linux/mman.h>
 #include <linux/mmzone.h>
 #include <linux/proc_fs.h>
+#include <linux/percpu.h>
 #include <linux/quicklist.h>
 #include <linux/seq_file.h>
 #include <linux/swap.h>
@@ -204,6 +205,8 @@ static int meminfo_proc_show(struct seq_file *m, void *v)
 		   HPAGE_PMD_NR)
 #endif
 		);
+
+	seq_printf(m, "Percpu:         %8lu kB\n", K(pcpu_nr_pages()));
 
 	hugetlb_report_meminfo(m);
 
