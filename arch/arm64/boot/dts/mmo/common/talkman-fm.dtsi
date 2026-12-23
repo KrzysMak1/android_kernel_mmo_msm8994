@@ -1,0 +1,30 @@
+/*
+ * Lumia 950 FM receiver (Silicon Labs Si47xx).
+ *
+ * From the phone's DSDT, device \_SB.FMSL (_HID QCOM24B1): I2C address 0x11
+ * on IC11 (0xf9967000, i2c_5), interrupt TLMM 9, reset TLMM 93.  No second
+ * interrupt line is wired.  common/silabs.dtsi still carries the MTP reset
+ * pin state (TLMM 62, which is speaker I2S data on this phone) and the MTP
+ * status line (TLMM 11).
+ */
+
+&tlmm_pinmux {
+	pmx_fm_rst_active {
+		qcom,pins = <&gp 93>;
+	};
+
+	pmx_fm_rst_suspend {
+		qcom,pins = <&gp 93>;
+	};
+};
+
+&i2c_5 {
+	silabs4705@11 {
+		/delete-property/ silabs,status-gpio;
+		pinctrl-0 = <&fm_int_active &fm_rst_active>;
+		pinctrl-1 = <&fm_int_suspend &fm_rst_suspend>;
+		interrupts = <0>;
+		interrupt-map = <0 &msm_gpio 9 2>;
+		interrupt-names = "silabs_fm_int";
+	};
+};
