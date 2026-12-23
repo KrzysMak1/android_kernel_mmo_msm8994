@@ -21,6 +21,7 @@
 #include <linux/notifier.h>
 #include <linux/irqreturn.h>
 #include <linux/kref.h>
+#include <linux/atomic.h>
 
 #include "mdss.h"
 #include "mdss_mdp_hwio.h"
@@ -572,8 +573,8 @@ struct mdss_overlay_private {
 
 	int ad_state;
 	int dyn_pu_state;
-	/* Talkman: send one full frame after a PCC change (partial update). */
-	bool talkman_pcc_full_frame;
+	/* Talkman: pending best-effort full redraw after a PCC change. */
+	atomic_t talkman_pcc_full_frame;
 
 	bool handoff;
 	u32 splash_mem_addr;
