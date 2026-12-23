@@ -36,6 +36,14 @@ $(TALKMAN_HILL_DTB): $(TALKMAN_COMPAT_DIR)/talkman-camera-duke.dtb $(TALKMAN_COM
 	DTC=$(objtree)/scripts/dtc/dtc sh $(TALKMAN_COMPAT_DIR)/make-talkman-hill-dtb.sh $< $@
 DTB_OBJS := $(TALKMAN_HILL_DTB) $(TALKMAN_COMPAT_DIR)/cityman-preserved.dtb
 endif
+# Talkman FM variant: tuner reset pin as wired on the phone (tuner stays off
+# until radio_silabs.enable=1).
+ifeq ($(TALKMAN_FM),1)
+TALKMAN_FM_DTB := $(obj)/talkman-fm.dtb
+$(TALKMAN_FM_DTB): $(firstword $(DTB_OBJS)) $(TALKMAN_COMPAT_DIR)/make-talkman-fm-dtb.py FORCE
+	python3 $(TALKMAN_COMPAT_DIR)/make-talkman-fm-dtb.py $(objtree)/scripts/dtc/dtc $< $@
+DTB_OBJS := $(TALKMAN_FM_DTB) $(TALKMAN_COMPAT_DIR)/cityman-preserved.dtb
+endif
 # Talkman USB-C variant: UC120 Type-C PHY added to the Talkman DTB (off by
 # default, needs CONFIG_USB_TYPEC_UC120 to do anything).
 ifeq ($(TALKMAN_USBC),1)
