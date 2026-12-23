@@ -738,10 +738,28 @@ static int mmc_sd_init_uhs_card(struct mmc_card *card)
 
 	/* SPI mode doesn't define CMD19 */
 	if (!mmc_host_is_spi(card->host) && card->host->ops->execute_tuning) {
+#ifdef CONFIG_TALKMAN_SD_INIT_TUNING_FALLBACK /* strict SD init review */
+		bool strict_sd_init =
+			card->sd_bus_speed == UHS_SDR104_BUS_SPEED &&
+			card->host->ops->execute_sd_init_tuning;
+
+		mmc_host_clk_hold(card->host);
+		if (strict_sd_init)
+			err = card->host->ops->execute_sd_init_tuning(card->host,
+								    MMC_SEND_TUNING_BLOCK);
+		else
+			err = card->host->ops->execute_tuning(card->host,
+							     MMC_SEND_TUNING_BLOCK);
+		mmc_host_clk_release(card->host);
+		/* Let the existing SD initialization retry choose a slower mode. */
+		if (strict_sd_init && err)
+			card->host->caps &= ~MMC_CAP_UHS_SDR104;
+#else /* CONFIG_TALKMAN_SD_INIT_TUNING_FALLBACK strict SD init review */
 		mmc_host_clk_hold(card->host);
 		err = card->host->ops->execute_tuning(card->host,
 						      MMC_SEND_TUNING_BLOCK);
 		mmc_host_clk_release(card->host);
+#endif /* CONFIG_TALKMAN_SD_INIT_TUNING_FALLBACK strict SD init review */
 	}
 
 out:

@@ -155,6 +155,9 @@ struct mmc_host_ops {
 	int	(*notify_load)(struct mmc_host *, enum mmc_load);
 	int	(*stop_request)(struct mmc_host *host);
 	unsigned int	(*get_xfer_remain)(struct mmc_host *host);
+#ifdef CONFIG_TALKMAN_SD_INIT_TUNING_FALLBACK /* strict SD init review */
+	int	(*execute_sd_init_tuning)(struct mmc_host *host, u32 opcode);
+#endif /* CONFIG_TALKMAN_SD_INIT_TUNING_FALLBACK strict SD init review */
 };
 
 struct mmc_card;
