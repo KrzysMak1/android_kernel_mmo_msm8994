@@ -212,6 +212,67 @@ static bool talkman_sensor_temp_target(const struct msm_sensor_ctrl_t *s_ctrl)
 		!strcmp(s_ctrl->sensordata->sensor_name, "mot_imx230");
 }
 
+#ifdef TALKMAN_HILL_SENSOR
+#include "flash/hill_sensor.h"
+
+/* The platform camera slot owns the sensor for its lifetime. Publish only
+ * after a successful stream-on. Every restart invalidates pending requests.
+ * Writers hold msm_sensor_mutex. Readers also hold flash_mutex, and never
+ * wait for a busy sensor while the camera pipeline is changing state. */
+static struct msm_sensor_ctrl_t *hill_rear;
+static unsigned int hill_epoch, hill_session;
+
+static void hill_stream(struct msm_sensor_ctrl_t *s, int stream, int rc)
+{
+	if (stream < 0 || !talkman_sensor_temp_target(s))
+		return;
+	WRITE_ONCE(hill_session, 0);
+	if (!rc && stream == 1 && s->sensor_state == MSM_SENSOR_POWER_UP) {
+		WRITE_ONCE(hill_rear, s);
+		if (!++hill_epoch)
+			++hill_epoch;
+		WRITE_ONCE(hill_session, hill_epoch);
+	}
+}
+
+unsigned int talkman_strobe_session(void)
+{
+	return READ_ONCE(hill_session);
+}
+
+struct msm_camera_i2c_client *talkman_strobe_get(unsigned int id)
+{
+	struct msm_sensor_ctrl_t *s = READ_ONCE(hill_rear);
+	struct msm_camera_i2c_client *c;
+	int tries = 20;
+
+	if (!id || !s)
+		return NULL;
+	/* The daemon writes exposure right after SOF, which is when a shot
+	 * starts. Ride that out (10..20 ms) instead of losing the shot. */
+	while (!mutex_trylock(s->msm_sensor_mutex)) {
+		if (!--tries)
+			return NULL;
+		usleep_range(500, 1000);
+	}
+	c = s->sensor_i2c_client;
+	if (id == talkman_strobe_session() && s == hill_rear &&
+	    s->sensor_state == MSM_SENSOR_POWER_UP && talkman_sensor_temp_target(s) &&
+	    c && c->i2c_func_tbl && c->cci_client && c->cci_client->sid == 0x10 &&
+	    c->cci_client->cci_i2c_master == 1 && c->addr_type == MSM_CAMERA_I2C_WORD_ADDR)
+		return c;
+	mutex_unlock(s->msm_sensor_mutex);
+	return NULL;
+}
+
+void talkman_strobe_put(void)
+{
+	mutex_unlock(hill_rear->msm_sensor_mutex);
+}
+#else
+#define hill_stream(s, stream, rc) do { } while (0)
+#endif
+
 static void talkman_sensor_temp_clear(void)
 {
 	WRITE_ONCE(talkman_sensor_temp_active, false);
@@ -272,12 +333,19 @@ static void talkman_sensor_temp_after_write(struct msm_sensor_ctrl_t *s_ctrl,
 	int stream = -1;
 	unsigned int i;
 
+	#ifdef TALKMAN_HILL_SENSOR
+	if (!talkman_sensor_temp_target(s_ctrl))
+		return;
+#else
 	if (!talkman_sensor_temp_observe(s_ctrl))
 		return;
+#endif
 	for (i = 0; i < count; ++i)
 		if (regs[i].reg_addr == 0x0100)
 			stream = regs[i].reg_data & 1;
-	talkman_sensor_temp_update(s_ctrl, stream, rc);
+	hill_stream(s_ctrl, stream, rc);
+	if (talkman_sensor_temp_observe(s_ctrl))
+		talkman_sensor_temp_update(s_ctrl, stream, rc);
 }
 
 static void talkman_sensor_temp_after_seq(struct msm_sensor_ctrl_t *s_ctrl,
@@ -286,8 +354,13 @@ static void talkman_sensor_temp_after_seq(struct msm_sensor_ctrl_t *s_ctrl,
 	int stream = -1;
 	unsigned int i, offset;
 
+	#ifdef TALKMAN_HILL_SENSOR
+	if (!talkman_sensor_temp_target(s_ctrl))
+		return;
+#else
 	if (!talkman_sensor_temp_observe(s_ctrl))
 		return;
+#endif
 	for (i = 0; i < count; ++i) {
 		if (regs[i].reg_addr > 0x0100)
 			continue;
@@ -296,7 +369,9 @@ static void talkman_sensor_temp_after_seq(struct msm_sensor_ctrl_t *s_ctrl,
 		    offset < regs[i].reg_data_size)
 			stream = regs[i].reg_data[offset] & 1;
 	}
-	talkman_sensor_temp_update(s_ctrl, stream, rc);
+	hill_stream(s_ctrl, stream, rc);
+	if (talkman_sensor_temp_observe(s_ctrl))
+		talkman_sensor_temp_update(s_ctrl, stream, rc);
 }
 
 /* Synchronous register/clock tracing is opt-in: it changes capture timing. */
@@ -366,7 +441,7 @@ module_param_named(talkman_winmodes_trace, talkman_winmodes_trace, bool, 0644);
 MODULE_PARM_DESC(talkman_winmodes_trace, "Read IMX230 frame timing and SMIA limits on stream start");
 
 /*
- * SMIA++ identity reads from the Windows ARM32 rear SMIApp
+ * SMIA++ identity reads from the owner's ARM32 rear SMIApp
  * (0x417A6C–0x417AD6). Use the powered client selected by msm_sensor.
  * The name is a diagnostic DCC candidate, with no revision override.
  */
@@ -1039,6 +1114,7 @@ static void msm_sensor_stop_stream(struct msm_sensor_ctrl_t *s_ctrl)
 	int32_t rc = 0;
 
 	mutex_lock(s_ctrl->msm_sensor_mutex);
+	hill_stream(s_ctrl, 0, 0);
 	if (talkman_sensor_temp_target(s_ctrl))
 		talkman_sensor_temp_clear();
 	if (s_ctrl->sensor_state == MSM_SENSOR_POWER_UP) {
@@ -1457,6 +1533,7 @@ static int msm_sensor_config32(struct msm_sensor_ctrl_t *s_ctrl,
 		}
 		break;
 	case CFG_POWER_DOWN:
+		hill_stream(s_ctrl, 0, 0);
 		if (talkman_sensor_temp_target(s_ctrl))
 			talkman_sensor_temp_clear();
 		kfree(s_ctrl->stop_setting.reg_setting);
@@ -1892,6 +1969,7 @@ int msm_sensor_config(struct msm_sensor_ctrl_t *s_ctrl, void __user *argp)
 		break;
 
 	case CFG_POWER_DOWN:
+		hill_stream(s_ctrl, 0, 0);
 		if (talkman_sensor_temp_target(s_ctrl))
 			talkman_sensor_temp_clear();
 		kfree(s_ctrl->stop_setting.reg_setting);
@@ -1988,6 +2066,7 @@ static int msm_sensor_power(struct v4l2_subdev *sd, int on)
 	struct msm_sensor_ctrl_t *s_ctrl = get_sctrl(sd);
 	mutex_lock(s_ctrl->msm_sensor_mutex);
 	if (!on && s_ctrl->sensor_state == MSM_SENSOR_POWER_UP) {
+		hill_stream(s_ctrl, 0, 0);
 		s_ctrl->func_tbl->sensor_power_down(s_ctrl);
 		s_ctrl->sensor_state = MSM_SENSOR_POWER_DOWN;
 	}

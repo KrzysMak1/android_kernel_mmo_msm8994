@@ -37,11 +37,14 @@
 
 #include <linux/module.h>
 #include <linux/of_gpio.h>
+#include <linux/reboot.h>
+#include <linux/suspend.h>
 #include <linux/workqueue.h>
 #include "msm_flash_hill.h"
 #include "msm_camera_dt_util.h"
 #include "msm_cci.h"
 #include "../../msm_flash_sync.h"
+#include "hill_sensor.h"
 #include "hill_win.h"	/* TALKMAN E7 */
 
 /* talkman (Lumia 950 RM-1104): the camera flash LEDs are switched by TORCH_EN
@@ -358,6 +361,161 @@ static int flash_sof_count;		/* read-only: proves the hook is wired */
 module_param(flash_sof_count, int, 0444);
 MODULE_PARM_DESC(flash_sof_count, "SOFs seen by the flash driver since boot");
 
+/* L2. Only the worker touches CCI. A cancelled request stays busy until
+ * that worker exits, so it can never consume a subsequent arm. */
+static DECLARE_WAIT_QUEUE_HEAD(hill_sof_queue);
+static atomic_t hill_pix = ATOMIC_INIT(0);
+enum hill_phase { HILL_IDLE, HILL_REQUEST, HILL_SOF, HILL_READY, HILL_CANCEL };
+static atomic_t hill_phase = ATOMIC_INIT(HILL_IDLE);
+static unsigned int hill_token;
+static unsigned long hill_expires, hill_edge;
+static ktime_t hill_pix_time;
+
+int talkman_strobe_wait(void)
+{
+	int before = atomic_read(&hill_pix);
+
+	if (atomic_read(&hill_phase) != HILL_IDLE)
+		return -EBUSY;
+	return wait_event_timeout(hill_sof_queue, atomic_read(&hill_pix) != before,
+		msecs_to_jiffies(150)) ? 0 : -ETIMEDOUT;
+}
+
+/* The SMIA strobe is frame synchronous (0c1a bit 3, CCS "async", is clear),
+ * so it comes with a later frame and not with the 0c1b write. Three frame
+ * starts cover the next frame and one retimed frame. NOT 1:1: Windows keeps
+ * Hill armed until the capture ends, this port bounds it. */
+#define HILL_HOLD_FRAMES 3
+void talkman_strobe_hold(int min_ms)
+{
+	int first = atomic_read(&hill_pix);
+	ktime_t start = ktime_get();
+	int ms;
+
+	wait_event_timeout(hill_sof_queue,
+		atomic_read(&hill_pix) - first >= HILL_HOLD_FRAMES,
+		msecs_to_jiffies(TALKMAN_HILL_HOLD_MS));
+	ms = ktime_to_ms(ktime_sub(ktime_get(), start));
+	if (ms < min_ms)
+		msleep(min_ms - ms);
+	pr_info("TALKMAN_HILL_SMIA hold frames=%d ms=%d\n",
+		atomic_read(&hill_pix) - first, ms < min_ms ? min_ms : ms);
+}
+
+/* Called with flash_mutex held. */
+static void hill_cancel_arm(void)
+{
+	if (atomic_read(&hill_phase) != HILL_IDLE) {
+		atomic_set(&hill_phase, HILL_CANCEL);
+		wake_up(&hill_sof_queue);
+	}
+}
+
+static void hill_capture_work(struct work_struct *work)
+{
+	struct msm_flash_ctrl_t *f = talkman_hill_ctrl;
+	unsigned long now = jiffies;
+	int rc = -ETIMEDOUT;
+
+	if (time_before(now, hill_expires))
+		wait_event_timeout(hill_sof_queue,
+			atomic_read(&hill_phase) >= HILL_READY, hill_expires - now);
+	mutex_lock(f->flash_mutex);
+	if (atomic_read(&hill_phase) == HILL_READY && READ_ONCE(flash_sof_sync) &&
+	    time_before(jiffies, hill_expires) &&
+	    time_before(jiffies, hill_edge + msecs_to_jiffies(20)))
+		rc = hill_win_sensor_fire(f, hill_token);
+	else if (atomic_read(&hill_phase) == HILL_CANCEL)
+		rc = -ECANCELED;
+	pr_info("TALKMAN_HILL_SMIA capture session=%u phase=%d rc=%d\n",
+		hill_token, atomic_read(&hill_phase), rc);
+	atomic_set(&hill_phase, HILL_IDLE);
+	mutex_unlock(f->flash_mutex);
+}
+static DECLARE_WORK(hill_shot_work, hill_capture_work);
+
+static int hill_arm_locked(struct msm_flash_ctrl_t *f)
+{
+	unsigned int id = talkman_strobe_session();
+	int rc;
+
+	if (!id || !hill_sensor_enabled() || talkman_hill_stage != 2 ||
+	    !hill_win_main_enabled() || !f->dt_id_valid)
+		return -EPERM;
+	if (atomic_read(&hill_phase) != HILL_IDLE || atomic_read(&flash_sync_armed))
+		return -EBUSY;
+	if (!READ_ONCE(flash_sof_sync)) {
+		rc = talkman_strobe_wait();
+		return rc ? rc : hill_win_sensor_fire(f, id);
+	}
+	hill_token = id;
+	hill_expires = jiffies + msecs_to_jiffies(400);
+	atomic_set(&hill_phase, HILL_REQUEST);
+	if (!schedule_work(&hill_shot_work)) {
+		atomic_set(&hill_phase, HILL_IDLE);
+		return -EBUSY;
+	}
+	return 0;
+}
+
+int talkman_hill_arm(int on)
+{
+	struct msm_flash_ctrl_t *f = talkman_hill_ctrl;
+	int rc = 0;
+
+	if (!f)
+		return -ENODEV;
+	talkman_hill_off_kick();
+	mutex_lock(f->flash_mutex);
+	if (on)
+		rc = hill_arm_locked(f);
+	else
+		hill_cancel_arm();
+	mutex_unlock(f->flash_mutex);
+	return rc;
+}
+
+/* L2 suspend/reboot begin */
+/* Timers stop in suspend, so pay an owed standby first; a capture that is
+ * still pending must not fire afterwards. */
+static void hill_quiesce(void)
+{
+	struct msm_flash_ctrl_t *f = talkman_hill_ctrl;
+	int t;
+
+	if (!f)
+		return;
+	mutex_lock(f->flash_mutex);
+	hill_cancel_arm();
+	for (t = 0; t < 5 && !hill_win_standby(); t++)
+		usleep_range(10000, 11000);
+	if (t == 5)
+		pr_err("TALKMAN_HILL_OFF_FAULT still armed at suspend/shutdown, cut power\n");
+	mutex_unlock(f->flash_mutex);
+}
+
+static int hill_pm_event(struct notifier_block *nb, unsigned long event,
+			 void *unused)
+{
+	if (event == PM_SUSPEND_PREPARE || event == PM_HIBERNATION_PREPARE)
+		hill_quiesce();
+	else if (event == PM_POST_SUSPEND || event == PM_POST_HIBERNATION)
+		talkman_hill_off_kick();
+	return NOTIFY_DONE;
+}
+
+static int hill_reboot_event(struct notifier_block *nb, unsigned long event,
+			     void *unused)
+{
+	hill_quiesce();
+	return NOTIFY_DONE;
+}
+/* L2 suspend/reboot end */
+
+static struct notifier_block hill_pm_nb = { .notifier_call = hill_pm_event };
+static struct notifier_block hill_reboot_nb = {
+	.notifier_call = hill_reboot_event };
+
 static void msm_flash_arm_repeat(struct msm_flash_ctrl_t *fctrl);
 
 static void msm_flash_sync_fire(struct work_struct *work)
@@ -374,7 +532,7 @@ static void msm_flash_sync_fire(struct work_struct *work)
 	high.cfg.settings = &flash_sync_setting;
 
 	mutex_lock(fctrl->flash_mutex);
-	if (fctrl->flash_state == MSM_CAMERA_FLASH_INIT) {
+	if (!hill_sensor_enabled() && fctrl->flash_state == MSM_CAMERA_FLASH_INIT) {
 		if (flash_dbg && flash_sync_setting.size &&
 			flash_sync_setting.size <= MAX_I2C_REG_SET)
 			pr_err("%s: cached seq size %d first %02x=%02x last %02x=%02x addr_t %d data_t %d\n",
@@ -440,6 +598,7 @@ static void msm_flash_sync_disarm(void)
  */
 void msm_flash_capture_request(uint32_t frame_id)
 {
+	atomic_cmpxchg(&hill_phase, HILL_REQUEST, HILL_SOF);
 	flash_last_req_frame = frame_id;
 	flash_last_req_jiffies = jiffies;
 	if (flash_dbg)
@@ -454,7 +613,19 @@ EXPORT_SYMBOL(msm_flash_capture_request);
 
 void msm_flash_sof_notify(uint32_t frame_id)
 {
+	ktime_t now = ktime_get();
+
 	flash_sof_count++;
+	/* In dual-ISP modes both VFEs report the same frame start. */
+	if (ktime_us_delta(now, hill_pix_time) >= 2000) {
+		hill_pix_time = now;
+		atomic_inc(&hill_pix);
+	}
+	if (atomic_read(&hill_phase) == HILL_SOF) {
+		hill_edge = jiffies;
+		atomic_cmpxchg(&hill_phase, HILL_SOF, HILL_READY);
+	}
+	wake_up(&hill_sof_queue);
 	if (!atomic_read(&flash_sync_armed))
 		return;
 	if (!READ_ONCE(flash_sync_ready))
@@ -548,6 +719,11 @@ bool talkman_hill_e6_charge(int ms)
 	return msm_flash_load_charge(ms);
 }
 
+bool talkman_hill_e6_enabled(void)
+{
+	return READ_ONCE(flash_load_budget_ms) > 0;
+}
+
 static struct msm_camera_i2c_reg_setting_array flash_rep_setting;
 static bool flash_rep_valid;
 static unsigned long flash_rep_deadline;
@@ -590,7 +766,7 @@ static void msm_flash_high_repeat(struct work_struct *work)
 	high.cfg.settings = &flash_rep_setting;
 
 	mutex_lock(fctrl->flash_mutex);
-	if (fctrl->flash_state == MSM_CAMERA_FLASH_INIT &&
+	if (!hill_sensor_enabled() && fctrl->flash_state == MSM_CAMERA_FLASH_INIT &&
 		time_before(jiffies, flash_rep_deadline)) {
 		fctrl->func_tbl->camera_flash_high(fctrl, &high);
 		mod_delayed_work(system_wq, &flash_rep_work,
@@ -609,6 +785,8 @@ static void msm_flash_high_repeat(struct work_struct *work)
  */
 static inline void msm_flash_wd_cancel(void)
 {
+	hill_cancel_arm();
+	talkman_hill_off_kick();	/* INIT/OFF/RELEASE: standby still owed? */
 	hill_wd_retries = 0;	/* TALKMAN E6 */
 	hill_win_cancel();	/* TALKMAN E7: preflash train */
 	cancel_delayed_work(&flash_wd_work);
@@ -1735,6 +1913,11 @@ static int32_t msm_flash_config(struct msm_flash_ctrl_t *flash_ctrl,
 			 * train: Hill's duration field caps at ~124 ms and the
 			 * sequence fires once, so 150 ms covers it with margin.
 			 */
+			if (hill_sensor_enabled()) {
+				hill_win_cancel();
+				rc = hill_arm_locked(flash_ctrl);
+				break;
+			}
 			if (flash_sof_sync && flash_data->cfg.settings) {
 				if (!msm_flash_load_charge(150)) {
 					rc = 0;	/* cooling down; no flash */
@@ -2526,8 +2709,12 @@ static int __init msm_flash_init_module(void)
 	int32_t rc = 0;
 	CDBG("Enter\n");
 	rc = platform_driver_register(&msm_flash_platform_driver);
-	if (rc)
+	if (rc) {
 		pr_err("platform probe for flash failed");
+	} else {
+		register_pm_notifier(&hill_pm_nb);
+		register_reboot_notifier(&hill_reboot_nb);
+	}
 
 	return rc;
 }

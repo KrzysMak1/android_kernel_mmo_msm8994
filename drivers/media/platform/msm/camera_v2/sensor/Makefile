@@ -10,3 +10,6 @@ obj-$(CONFIG_MT9M114) += mt9m114.o
 obj-$(CONFIG_OV5645) += ov5645.o
 obj-$(CONFIG_OV5645) += ov7695.o
 obj-$(CONFIG_GC0310) += gc0310.o
+ifeq ($(TALKMAN_HILL_FLASH),1)
+CFLAGS_msm_sensor.o += -DTALKMAN_HILL_SENSOR
+endif

@@ -101,6 +101,7 @@
 #include <linux/leds.h>
 #include <linux/mutex.h>
 #include "msm_led_flash.h"
+#include "hill_sensor.h"
 #include "msm_cci.h"
 #include <linux/workqueue.h>
 
@@ -382,6 +383,8 @@ static void hill_torch_brightness_set(struct led_classdev *cdev,
 {
 	int rc = 0;
 
+	if (value == LED_OFF)
+		talkman_hill_off_kick();	/* L2: standby still owed? */
 	if (!fctrl.func_tbl || !fctrl.flash_i2c_client) {
 		pr_err("hill: no flash controller\n");
 		return;
@@ -520,6 +523,35 @@ static struct i2c_driver hill_i2c_driver = {
 	},
 };
 
+/* Keep torch I/O out of a strobe transaction. */
+int talkman_torch_idle(void)
+{
+	mutex_lock(&hill_torch_lock);
+	if (!hill_torch_dirty)
+		return 1;
+	mutex_unlock(&hill_torch_lock);
+	return 0;
+}
+
+void talkman_torch_unlock(void)
+{
+	mutex_unlock(&hill_torch_lock);
+}
+
+static ssize_t hill_sensor_arm_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	int on, rc;
+
+	if (kstrtoint(buf, 0, &on) || (on != 0 && on != 1))
+		return -EINVAL;
+	rc = talkman_hill_arm(on);
+	if (rc)
+		return rc;
+	return count;
+}
+static DEVICE_ATTR(hill_sensor_arm, 0200, NULL, hill_sensor_arm_store);
+
 static int msm_flash_hill_platform_probe(struct platform_device *pdev)
 {
 	const struct of_device_id *match;
@@ -540,6 +572,9 @@ static int msm_flash_hill_platform_probe(struct platform_device *pdev)
 		       fctrl.flashdata && fctrl.flashdata->slave_info ?
 			       fctrl.flashdata->slave_info->sensor_slave_addr : 0,
 		       fctrl.cci_i2c_master, hill_torch_classdev.name);
+	if (!rc && device_create_file(hill_torch_classdev.dev,
+			&dev_attr_hill_sensor_arm))
+		pr_err("hill: sensor arm unavailable\n");
 	return 0;
 }
 
