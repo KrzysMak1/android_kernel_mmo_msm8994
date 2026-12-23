@@ -122,7 +122,8 @@ static struct sg_table *system_heap_map_dma_buf(
 	struct system_heap_buffer *buffer = attachment->dmabuf->priv;
 	struct system_heap_attachment *a = attachment->priv;
 	struct sg_table *result;
-	int mapped;
+	struct scatterlist *sg;
+	int i, mapped;
 
 	if (!a || !system_heap_valid_dir(direction))
 		return ERR_PTR(-EINVAL);
@@ -140,6 +141,20 @@ static struct sg_table *system_heap_map_dma_buf(
 		}
 		a->map_refs++;
 		goto out;
+	}
+
+	/*
+	 * On this kernel's old IOMMU backend, unmap can leave the prior
+	 * DMA output addresses in the table, and the next map consumes
+	 * nonzero addresses as physical input. Restore our own unmapped
+	 * page-backed table's initial state before a new map. Never clear
+	 * sg_dma_len() when it aliases the original entry length.
+	 */
+	for_each_sg(a->table.sgl, sg, a->table.orig_nents, i) {
+		sg_dma_address(sg) = 0;
+#ifdef CONFIG_NEED_SG_DMA_LENGTH
+		sg_dma_len(sg) = 0;
+#endif
 	}
 
 	mapped = dma_map_sg(a->dev, a->table.sgl, a->table.orig_nents,
