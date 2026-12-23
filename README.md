@@ -20,11 +20,13 @@ work on top (commits after `0e1474a94d7`).
 |---|---|
 | Flash | optional Hill three-LED driver, which reads the calibration from the phone itself and has its own current, time and battery limits |
 | Camera (`drivers/media/platform/msm/camera_v2`) | BU24210 OIS/AF actuator; the lens range is read from **each phone's own** camera NVM and its structure is checked (no unit-specific constants); ISP, CSID, CPP, flash and sensor changes for the native IMX230 sensor modes taken from Windows 10 Mobile |
-| Storage | exFAT driver (Samsung sdFAT, 2.2.0-3arter97) next to FAT, ext4 and NTFS through FUSE |
+| Core | three `fs/pnode.c` fixes from newer kernels: mounts without a peer group were treated as one group, which could end in a kernel panic when a volume was mounted |
+| Storage | the microSD supplies are really switched off, so the card gets its fast mode back after sleep; exFAT driver (Samsung sdFAT, 2.2.0-3arter97) next to FAT, ext4 and NTFS through FUSE |
 | USB Type-C | UC120 PHY driver (CC, VBUS, PD), **off by default** (`uc120.mode=0`) and not tested on a phone |
 | FM radio | description of the Si47xx tuner, **off by default**; it is not known whether the chip is fitted |
-| Power and modem | reduced charge current below 15 °C and no charging below 0 °C, off-mode charger trigger, MBA (modem boot authenticator) loader fixes |
-| Display | PCC colour calibration interface (used by the Lumia colour profile in Settings), full frame after a PCC change |
+| Charging | follows the Windows driver of this phone: at most 1.5 A input (3 A from USB-C is off by default), 2.5 A up to 4.22 V and then 1.6 A up to 4.4 V, 500 mA at 16 °C and below, nothing at 0 °C and below, 5 V only |
+| Power and modem | off-mode charger trigger, MBA (modem boot authenticator) loader fixes |
+| Display | PCC colour calibration interface (used by the Lumia colour profile in Settings), full frame after a PCC change; the DSPP blocks (input LUT, PCC polynomial, output LUT) can be used together with partial update (`fb0/talkman_pp`) |
 | Android 12L | binder and freezer support, security backports needed by the 12L userspace |
 | Other drivers | boot black box (last kernel log), qcacld SoftAP start |
 | Device tree | hall sensors, microSD, compatibility DTB snapshots (`arch/arm64/boot/dts/mmo/compat/`) |
@@ -36,7 +38,8 @@ work on top (commits after `0e1474a94d7`).
 |---|---|
 | Boot, display, touch, Wi-Fi, Bluetooth, modem, audio, USB, microSD | works |
 | Rear camera (IMX230) with lens movement and optical stabilisation, front camera | works |
-| microSD | FAT32, exFAT (up to 2 TB), NTFS and ext4 tested with image files on the phone; a 256 GB card works, but falls back to 50 MHz / 3.3 V (about 22 MB/s) after the slot sleeps; a fix is in progress. Emoji in exFAT names work (checked on the phone with a 256 GB image); the long-name fix is tested on a computer only |
+| microSD | FAT32, exFAT (up to 2 TB), NTFS and ext4 tested with image files on the phone; a 256 GB card stays in DDR50 / 1.8 V after its power was cut (5 of 5 cycles) and reads 38-44 MB/s. Emoji in exFAT names work (checked on the phone with a 256 GB image); the long-name fix is tested on a computer only |
+| Charging | the limits were read back from the charger registers on the phone. **Not tested yet:** a full cycle, a wall charger, the cold and hot zones |
 | zram | LZO by default; LZ4 is built in and can be chosen with `comp_algorithm`. Both passed a 96 MB write and read test on the phone; LZ4 was not clearly faster and compressed the same |
 | CPU sleep | power collapse is used; the two shallow states are off on purpose, as on the Nexus 5X |
 | Default flash driver | simple on / off |
