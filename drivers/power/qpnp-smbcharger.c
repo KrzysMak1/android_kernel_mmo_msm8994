@@ -261,6 +261,8 @@ struct smbchg_chip {
 	struct alarm			policy_alarm;
 	struct mutex			policy_lock;
 	struct wakeup_source		policy_ws;
+	spinlock_t			policy_poke_lock;
+	bool				policy_stopped;
 	int				policy_zone;
 	int				policy_step;
 	int				policy_fcc_ma;
@@ -2853,14 +2855,38 @@ static bool smbchg_policy_run(struct smbchg_chip *chip, bool fresh)
 	return powered;
 }
 
+/*
+ * CC may offer less than 3 A by now: take the permission back before the
+ * limit is written again, by AICL as well. current_change_lock held.
+ */
+static void smbchg_policy_cc_check(struct smbchg_chip *chip)
+{
+	union power_supply_propval prop = {0,};
+
+	if (chip->policy_icl_ma != WIN_TYPEC_ICL_MA)
+		return;
+	if (!chip->usb_psy->get_property(chip->usb_psy,
+				POWER_SUPPLY_PROP_INPUT_CURRENT_MAX, &prop) &&
+	    prop.intval >= WIN_TYPEC_ICL_MA)
+		return;
+	chip->policy_icl_ma = WIN_USB_ICL_MA;
+	if (chip->usb_target_current_ma > 0)
+		smbchg_set_thermal_limited_usb_current_max(chip,
+				chip->usb_target_current_ma);
+	smbchg_relax(chip, PM_REASON_WIN_3A);
+}
+
 /* the source is gone */
 static void smbchg_policy_unplugged(struct smbchg_chip *chip)
 {
+	/* a look under way saw the source: it must not have the last word */
+	mutex_lock(&chip->policy_lock);
 	/* whatever comes next starts from 1.5 A, the register included */
 	chip->policy_icl_ma = WIN_USB_ICL_MA;
 	if (chip->usb_max_current_ma > WIN_USB_ICL_MA)
 		smbchg_set_high_usb_chg_current(chip, WIN_USB_ICL_MA);
 	smbchg_relax(chip, PM_REASON_WIN_3A);
+	mutex_unlock(&chip->policy_lock);
 	smbchg_policy_poke(chip);
 }
 
@@ -2894,6 +2920,11 @@ static void smbchg_policy_work(struct work_struct *work)
 /* something changed: look now */
 static void smbchg_policy_poke(struct smbchg_chip *chip)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&chip->policy_poke_lock, flags);
+	if (chip->policy_stopped)
+		goto out;
 	/*
 	 * An interrupt may have woken the phone: stay up until it is handled.
 	 * A wakeup source of its own, because the end of a timed event releases
@@ -2902,6 +2933,8 @@ static void smbchg_policy_poke(struct smbchg_chip *chip)
 	 */
 	__pm_wakeup_event(&chip->policy_ws, 1000);
 	mod_delayed_work(system_freezable_wq, &chip->policy_work, 0);
+out:
+	spin_unlock_irqrestore(&chip->policy_poke_lock, flags);
 }
 
 static enum alarmtimer_restart smbchg_policy_alarm(struct alarm *alarm,
@@ -2915,9 +2948,43 @@ static enum alarmtimer_restart smbchg_policy_alarm(struct alarm *alarm,
 /* the work arms the alarm and the alarm queues the work */
 static void smbchg_policy_stop(struct smbchg_chip *chip)
 {
+	unsigned long flags;
+
+	/* the interrupts are still there: none may queue the work again */
+	spin_lock_irqsave(&chip->policy_poke_lock, flags);
+	chip->policy_stopped = true;
+	spin_unlock_irqrestore(&chip->policy_poke_lock, flags);
 	alarm_cancel(&chip->policy_alarm);
 	cancel_delayed_work_sync(&chip->policy_work);
 	alarm_cancel(&chip->policy_alarm);
+}
+
+/*
+ * The PMIC keeps its input limit over a reboot, the 3 A the policy may have
+ * allowed included. Bring it back to 1.5 A: only the value, which leaves the
+ * input mode (USB 100/500 mA or high current) as it is.
+ */
+static void smbchg_policy_icl_reset(struct smbchg_chip *chip)
+{
+	int rc, i;
+	u8 reg;
+
+	rc = smbchg_read(chip, &reg, chip->usb_chgpth_base + IL_CFG, 1);
+	if (rc < 0) {
+		dev_err(chip->dev, "Couldn't read input limit rc = %d\n", rc);
+		return;
+	}
+	i = reg & USBIN_INPUT_MASK;
+	if (i < ARRAY_SIZE(usb_current_table) &&
+	    usb_current_table[i] <= WIN_USB_ICL_MA)
+		return;
+	for (i = ARRAY_SIZE(usb_current_table) - 1; i > 0; i--)
+		if (usb_current_table[i] <= WIN_USB_ICL_MA)
+			break;
+	rc = smbchg_sec_masked_write(chip, chip->usb_chgpth_base + IL_CFG,
+				     USBIN_INPUT_MASK, i);
+	if (rc < 0)
+		dev_err(chip->dev, "Couldn't set input limit rc = %d\n", rc);
 }
 
 static void smbchg_policy_ws_trash(void *data)
@@ -3575,6 +3642,7 @@ static void smbchg_external_power_changed(struct power_supply *psy)
 
 	pr_smb(PR_MISC, "current_limit = %d\n", current_limit);
 	mutex_lock(&chip->current_change_lock);
+	smbchg_policy_cc_check(chip);
 	if (current_limit != chip->usb_target_current_ma) {
 		pr_smb(PR_STATUS, "changed current_limit = %d\n",
 				current_limit);
@@ -6617,6 +6685,7 @@ static int smbchg_probe(struct spmi_device *spmi)
 	mutex_init(&chip->usb_status_lock);
 	mutex_init(&chip->otg_lock);
 	mutex_init(&chip->policy_lock);
+	spin_lock_init(&chip->policy_poke_lock);
 	INIT_DELAYED_WORK(&chip->policy_work, smbchg_policy_work);
 	alarm_init(&chip->policy_alarm, ALARM_BOOTTIME, smbchg_policy_alarm);
 	chip->policy_fcc_ma = WIN_CC1_MA;
@@ -6669,6 +6738,9 @@ static int smbchg_probe(struct spmi_device *spmi)
 			"Unable to intialize hardware rc = %d\n", rc);
 		goto free_regulator;
 	}
+
+	/* left by the last boot, before anything relies on it */
+	smbchg_policy_icl_reset(chip);
 
 	rc = determine_initial_status(chip);
 	if (rc < 0) {
@@ -6761,6 +6833,18 @@ static int smbchg_remove(struct spmi_device *spmi)
 	return 0;
 }
 
+static void smbchg_shutdown(struct spmi_device *spmi)
+{
+	struct smbchg_chip *chip = dev_get_drvdata(&spmi->dev);
+
+	/* the next boot, or charging while off, starts from 1.5 A */
+	smbchg_policy_stop(chip);
+	mutex_lock(&chip->current_change_lock);
+	chip->policy_icl_ma = WIN_USB_ICL_MA;
+	smbchg_policy_icl_reset(chip);
+	mutex_unlock(&chip->current_change_lock);
+}
+
 static const struct dev_pm_ops smbchg_pm_ops = {
 	.resume		= smbchg_resume,
 };
@@ -6776,6 +6860,7 @@ static struct spmi_driver smbchg_driver = {
 	},
 	.probe		= smbchg_probe,
 	.remove		= smbchg_remove,
+	.shutdown	= smbchg_shutdown,
 };
 
 static int __init smbchg_init(void)
