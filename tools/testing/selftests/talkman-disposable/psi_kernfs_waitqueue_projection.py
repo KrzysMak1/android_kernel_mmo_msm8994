@@ -5,11 +5,14 @@ Older assertions retain their original scope; the independent raw fixture
 checks the entire new source and the exact two-line change to each old test.
 No unrelated source or assertions are filtered.
 """
+from psi_cgroup_active_lock_projection import normalize_active_lock_read
+
 def replace_exact(src, new, old, count=1):
     assert src.count(new)==count,(new,src.count(new),count)
     return src.replace(new,old)
 
 def normalize_waitqueue_read(path,src):
+    src=normalize_active_lock_read(path,src)
     if path == 'kernel/sched/psi.c':
         if 't->poll_wait' not in src and 'wait_queue_head_t *poll_wait)' not in src:
             return src
