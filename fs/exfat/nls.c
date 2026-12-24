@@ -138,12 +138,12 @@ s32 exfat_nls_sfn_to_uni16s(struct super_block *sb, DOS_NAME_T *p_dosname, UNI_N
  */
 static inline bool is_high_surrogate(u32 c)
 {
-	return (c & 0xFC00) == 0xD800;
+	return (c & 0xFFFFFC00) == 0xD800;
 }
 
 static inline bool is_low_surrogate(u32 c)
 {
-	return (c & 0xFC00) == 0xDC00;
+	return (c & 0xFFFFFC00) == 0xDC00;
 }
 
 static s32 __nls_utf16s_to_vfsname(struct super_block *sb, UNI_NAME_T *p_uniname, u8 *p_cstring, s32 buflen)
