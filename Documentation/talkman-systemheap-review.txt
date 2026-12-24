@@ -41,7 +41,7 @@ Prior exact compiled source tree ac4b00880213c43788d6fbb61158972aa09d7348:
   ioctl plus current standard KGSL/mutex/exFAT objects verified.
 This documents compiler proof only, not hardware interoperability.
 
-Current exact compiled source tree 54c7542a5ea359494e7bdaf96d71b16d319e7a4b:
+Prior exact compiled source tree 54c7542a5ea359494e7bdaf96d71b16d319e7a4b:
 - clean standalone mmo GCC4.9 ARM64 Image.gz-dtb and modules, exit 0
   in 129 seconds; Image.gz-dtb SHA256:
   9ab8e6ca2895a5d731825b083f2475e25df97c889361e794645edce28eaadaf5
@@ -53,6 +53,23 @@ Current exact compiled source tree 54c7542a5ea359494e7bdaf96d71b16d319e7a4b:
   layout and display operation call counts agree with the normal build.
   The optional exporter still rejects the old maskless KGSL class device.
 No device execution, GPU retirement, DMA coherency or optical proof.
+
+Current exact compiled source tree 3e01578d5f6da4beff62b9fc5936ab42a4d07d03:
+- refresh to ordinary aggregate #92, preserving the separate two-option
+  enabled review only; ordinary defconfig and owner build unchanged.
+- clean standalone mmo GCC4.9 ARM64 Image.gz-dtb and modules, exit 0
+  in 109 seconds; Image.gz-dtb SHA256:
+  086f54f0eed3429958eb3951e0789b9bf912930396a936ee153e48a70d7f99d8
+- exact prior enabled configuration and both pinned DTBs, all 8369
+  previous enabled export records/CRCs unchanged. Compared with
+  standard #92: 27 extra exports, 52 changed CRCs; all 17 rebuilt
+  modules / 806 imports / 489 distinct / 823 version records verified,
+  zero changed imported references. Keep review modules separate.
+- all 27 original neutral source checks pass without projections;
+  actual linked current PSI/kernfs/cgroup, ION pool, DSPP/PCC and
+  earlier DMA/WW/registry/SYNC/mask/reset functions checked.
+  No v2 freezer, strict SD or MAP_FIXED_NOREPLACE in this review.
+  No runtime/device/phone or hardware interoperability verification.
 
 This is not evidence that the hardware or Android ROM works. There
 has been no device boot, real heap allocation, DMA, CPU cache test or
