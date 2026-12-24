@@ -686,6 +686,13 @@ static int kernfs_fop_open(struct inode *inode, struct file *file)
 	 */
 	if (has_mmap)
 		mutex_init(&of->mutex);
+	else if (kn->flags & KERNFS_HAS_RELEASE)
+		/*
+		 * Draining takes @of->mutex of these files under locks which
+		 * writers of other files take inside theirs.  Give them their
+		 * own key; their write must not take those locks.
+		 */
+		mutex_init(&of->mutex);
 	else
 		mutex_init(&of->mutex);
 
