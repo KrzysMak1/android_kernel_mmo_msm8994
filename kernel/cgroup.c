@@ -3531,12 +3531,20 @@ static ssize_t cgroup_pressure_write(struct kernfs_open_file *of, char *buf,
 	if (!poll_wait)
 		return -EINVAL;
 
-	cgrp = cgroup_kn_lock_live(of->kn, false);
-	if (!cgrp)
+	/*
+	 * Keep the active reference held by kernfs_fop_write(). Breaking
+	 * it and taking cgroup_mutex under of->mutex can deadlock with
+	 * kernfs drain. A writer already active may race marking the
+	 * cgroup dead; drain waits for it before releasing any trigger.
+	 */
+	cgrp = of_css(of)->cgroup;
+	if (!cgroup_tryget(cgrp))
 		return -ENODEV;
 
-	cgroup_get(cgrp);
-	cgroup_kn_unlock(of->kn);
+	if (!(READ_ONCE(cgrp->self.flags) & CSS_ONLINE)) {
+		cgroup_put(cgrp);
+		return -ENODEV;
+	}
 
 	/* Allow only one trigger per file descriptor */
 	if (of->priv) {
