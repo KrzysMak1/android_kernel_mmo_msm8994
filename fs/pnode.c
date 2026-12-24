@@ -421,12 +421,13 @@ void propagate_remount(struct mount *mnt)
 	struct mount *p = mnt, *m;
 	struct super_block *sb = mnt->mnt.mnt_sb;
 
-	if (!sb->s_op->copy_mnt_data)
+	if (!sb->s_op->copy_mnt_data || !mnt->mnt.data)
 		return;
 	for (p = propagation_next(parent, parent); p;
 				p = propagation_next(p, parent)) {
 		m = __lookup_mnt(&p->mnt, mnt->mnt_mountpoint, 0);
-		if (m)
+		/* A matching mountpoint need not contain the same filesystem. */
+		if (m && m->mnt.mnt_sb == sb && m->mnt.data)
 			sb->s_op->copy_mnt_data(m->mnt.data, mnt->mnt.data);
 	}
 }
