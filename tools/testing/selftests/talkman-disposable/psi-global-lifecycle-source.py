@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: GPL-2.0
 """Neutral source and abstract ownership order checks; no PSI/process/worker operations."""
 from pathlib import Path
+from psi_kernfs_waitqueue_projection import normalize_waitqueue_read
 from psi_window_arithmetic_projection import normalize_arithmetic_source
 import itertools,re,subprocess,sys
 ROOT=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else Path(__file__).resolve().parents[4]
-def read(p): return (ROOT/p).read_text()
+def read(p): return normalize_waitqueue_read(p,(ROOT/p).read_text())
 def blob(sha): return subprocess.check_output(['git','-C',str(ROOT),'cat-file','blob',sha],text=True)
 def fn(s,n):
  m=re.search(r'^[A-Za-z_][\w \t*]*?\b'+n+r'\([^;{}]*\)\s*\n\{',s,re.M)

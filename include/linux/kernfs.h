@@ -47,6 +47,7 @@ enum kernfs_node_flag {
 	KERNFS_STATIC_NAME	= 0x0200,
 	KERNFS_SUICIDAL		= 0x0400,
 	KERNFS_SUICIDED		= 0x0800,
+	KERNFS_HAS_FILE_POLL_WAIT = 0x1000,
 	KERNFS_HAS_RELEASE	= 0x2000,
 };
 
@@ -315,6 +316,14 @@ struct kernfs_node *__kernfs_create_file(struct kernfs_node *parent,
 					 void *priv, const void *ns,
 					 bool name_is_static,
 					 struct lock_class_key *key);
+struct kernfs_node *__kernfs_create_file_poll(struct kernfs_node *parent,
+					 const char *name,
+					 umode_t mode, loff_t size,
+					 const struct kernfs_ops *ops,
+					 void *priv, const void *ns,
+					 bool name_is_static,
+					 struct lock_class_key *key);
+wait_queue_head_t *kernfs_file_poll_wait(struct kernfs_open_file *of);
 struct kernfs_node *kernfs_create_link(struct kernfs_node *parent,
 				       const char *name,
 				       struct kernfs_node *target);

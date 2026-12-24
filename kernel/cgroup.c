@@ -3525,6 +3525,11 @@ static ssize_t cgroup_pressure_write(struct kernfs_open_file *of, char *buf,
 {
 	struct psi_trigger *new;
 	struct cgroup *cgrp;
+	wait_queue_head_t *poll_wait;
+
+	poll_wait = kernfs_file_poll_wait(of);
+	if (!poll_wait)
+		return -EINVAL;
 
 	cgrp = cgroup_kn_lock_live(of->kn, false);
 	if (!cgrp)
@@ -3539,7 +3544,7 @@ static ssize_t cgroup_pressure_write(struct kernfs_open_file *of, char *buf,
 		return -EBUSY;
 	}
 
-	new = psi_trigger_create(&cgrp->psi, buf, nbytes, res);
+	new = psi_trigger_create(&cgrp->psi, buf, nbytes, res, poll_wait);
 	if (IS_ERR(new)) {
 		cgroup_put(cgrp);
 		return PTR_ERR(new);
@@ -3580,7 +3585,11 @@ static unsigned int cgroup_pressure_poll(struct kernfs_open_file *of,
 
 static void cgroup_pressure_release(struct kernfs_open_file *of)
 {
-	psi_trigger_destroy(of->priv);
+	struct psi_trigger *t = of->priv;
+
+	/* Release may run during drain, before the final file reference. */
+	smp_store_release(&of->priv, NULL);
+	psi_trigger_destroy(t);
 }
 #endif /* CONFIG_PSI */
 
@@ -3757,9 +3766,18 @@ static int cgroup_add_file(struct cgroup_subsys_state *css, struct cgroup *cgrp,
 #ifdef CONFIG_DEBUG_LOCK_ALLOC
 	key = &cft->lockdep_key;
 #endif
-	kn = __kernfs_create_file(cgrp->kn, cgroup_file_name(cgrp, cft, name),
-				  cgroup_file_mode(cft), 0, cft->kf_ops, cft,
-				  NULL, false, key);
+#ifdef CONFIG_PSI
+	if (cft->poll == cgroup_pressure_poll)
+		kn = __kernfs_create_file_poll(cgrp->kn,
+				cgroup_file_name(cgrp, cft, name),
+				cgroup_file_mode(cft), 0, cft->kf_ops, cft,
+				NULL, false, key);
+	else
+#endif
+		kn = __kernfs_create_file(cgrp->kn,
+				cgroup_file_name(cgrp, cft, name),
+				cgroup_file_mode(cft), 0, cft->kf_ops, cft,
+				NULL, false, key);
 	if (IS_ERR(kn))
 		return PTR_ERR(kn);
 

@@ -39,6 +39,22 @@ struct kernfs_open_node {
 	struct list_head	files; /* goes through kernfs_open_file.list */
 };
 
+/* For opted-in files whose ->release() can precede their final fput. */
+struct kernfs_open_file_poll {
+	/* First member: the existing kfree(of) frees the whole allocation. */
+	struct kernfs_open_file of;
+	wait_queue_head_t wait;
+};
+
+/* Caller holds a live open file; the immutable flag identifies its type. */
+wait_queue_head_t *kernfs_file_poll_wait(struct kernfs_open_file *of)
+{
+	if (WARN_ON_ONCE(!(of->kn->flags & KERNFS_HAS_FILE_POLL_WAIT)))
+		return NULL;
+
+	return &container_of(of, struct kernfs_open_file_poll, of)->wait;
+}
+
 /*
  * kernfs_notify() may be called from any context and bounces notifications
  * through a work item.  To minimize space overhead in kernfs_node, the
@@ -639,9 +655,19 @@ static int kernfs_fop_open(struct inode *inode, struct file *file)
 
 	/* allocate a kernfs_open_file for the file */
 	error = -ENOMEM;
-	of = kzalloc(sizeof(struct kernfs_open_file), GFP_KERNEL);
-	if (!of)
-		goto err_out;
+	if (kn->flags & KERNFS_HAS_FILE_POLL_WAIT) {
+		struct kernfs_open_file_poll *of_poll;
+
+		of_poll = kzalloc(sizeof(*of_poll), GFP_KERNEL);
+		if (!of_poll)
+			goto err_out;
+		init_waitqueue_head(&of_poll->wait);
+		of = &of_poll->of;
+	} else {
+		of = kzalloc(sizeof(struct kernfs_open_file), GFP_KERNEL);
+		if (!of)
+			goto err_out;
+	}
 
 	/*
 	 * The following is done to give a different lockdep key to
@@ -939,7 +965,7 @@ const struct file_operations kernfs_file_fops = {
 };
 
 /**
- * __kernfs_create_file - kernfs internal function to create a file
+ * __kernfs_create_file_common - kernfs internal function to create a file
  * @parent: directory to create the file in
  * @name: name of the file
  * @mode: mode of the file
@@ -949,22 +975,29 @@ const struct file_operations kernfs_file_fops = {
  * @ns: optional namespace tag of the file
  * @name_is_static: don't copy file name
  * @key: lockdep key for the file's active_ref, %NULL to disable lockdep
+ * @file_poll_wait: allocate a persistent independent waitqueue per open
  *
  * Returns the created node on success, ERR_PTR() value on error.
  */
-struct kernfs_node *__kernfs_create_file(struct kernfs_node *parent,
+static struct kernfs_node *__kernfs_create_file_common(struct kernfs_node *parent,
 					 const char *name,
 					 umode_t mode, loff_t size,
 					 const struct kernfs_ops *ops,
 					 void *priv, const void *ns,
 					 bool name_is_static,
-					 struct lock_class_key *key)
+					 struct lock_class_key *key,
+					 bool file_poll_wait)
 {
 	struct kernfs_node *kn;
 	unsigned flags;
 	int rc;
 
 	flags = KERNFS_FILE;
+	if (file_poll_wait) {
+		if (!ops->poll || !ops->release)
+			return ERR_PTR(-EINVAL);
+		flags |= KERNFS_HAS_FILE_POLL_WAIT;
+	}
 	if (name_is_static)
 		flags |= KERNFS_STATIC_NAME;
 
@@ -1002,4 +1035,29 @@ struct kernfs_node *__kernfs_create_file(struct kernfs_node *parent,
 		return ERR_PTR(rc);
 	}
 	return kn;
+}
+
+struct kernfs_node *__kernfs_create_file(struct kernfs_node *parent,
+					 const char *name,
+					 umode_t mode, loff_t size,
+					 const struct kernfs_ops *ops,
+					 void *priv, const void *ns,
+					 bool name_is_static,
+					 struct lock_class_key *key)
+{
+	return __kernfs_create_file_common(parent, name, mode, size, ops, priv,
+					   ns, name_is_static, key, false);
+}
+
+/* Opt in only when the caller uses the per-open waitqueue. */
+struct kernfs_node *__kernfs_create_file_poll(struct kernfs_node *parent,
+					 const char *name,
+					 umode_t mode, loff_t size,
+					 const struct kernfs_ops *ops,
+					 void *priv, const void *ns,
+					 bool name_is_static,
+					 struct lock_class_key *key)
+{
+	return __kernfs_create_file_common(parent, name, mode, size, ops, priv,
+					   ns, name_is_static, key, true);
 }
