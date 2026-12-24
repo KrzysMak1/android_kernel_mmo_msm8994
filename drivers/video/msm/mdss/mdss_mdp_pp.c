@@ -2905,19 +2905,27 @@ int mdss_mdp_igc_lut_config(struct mdp_igc_lut_data *config,
 			memcpy(&mdss_pp_res->igc_lut_c2[disp_num][0],
 			config->c2_data, config->len * sizeof(u32));
 		} else {
+			/* Shared staging is serialized by mdss_pp_mutex. */
+			static u32 c0c1_staged[IGC_LUT_ENTRIES];
+			static u32 c2_staged[IGC_LUT_ENTRIES];
+
 			if (copy_from_user(
-				&mdss_pp_res->igc_lut_c0c1[disp_num][0],
+				c0c1_staged,
 				config->c0_c1_data,
 				config->len * sizeof(u32))) {
 				ret = -EFAULT;
 				goto igc_config_exit;
 			}
 			if (copy_from_user(
-				&mdss_pp_res->igc_lut_c2[disp_num][0],
+				c2_staged,
 				config->c2_data, config->len * sizeof(u32))) {
 				ret = -EFAULT;
 				goto igc_config_exit;
 			}
+			memcpy(&mdss_pp_res->igc_lut_c0c1[disp_num][0],
+				c0c1_staged, config->len * sizeof(u32));
+			memcpy(&mdss_pp_res->igc_lut_c2[disp_num][0],
+				c2_staged, config->len * sizeof(u32));
 		}
 		mdss_pp_res->igc_disp_cfg[disp_num] = *config;
 		mdss_pp_res->igc_disp_cfg[disp_num].c0_c1_data =
@@ -3160,6 +3168,10 @@ int mdss_mdp_argc_config(struct mdp_pgc_lut_data *config,
 		*copyback = 1;
 		mdss_mdp_clk_ctrl(MDP_BLOCK_POWER_OFF);
 	} else {
+		struct mdp_ar_gc_lut_data r_staged[GC_LUT_SEGMENTS];
+		struct mdp_ar_gc_lut_data g_staged[GC_LUT_SEGMENTS];
+		struct mdp_ar_gc_lut_data b_staged[GC_LUT_SEGMENTS];
+
 		r_size = config->num_r_stages *
 			sizeof(struct mdp_ar_gc_lut_data);
 		g_size = config->num_g_stages *
@@ -3177,21 +3189,25 @@ int mdss_mdp_argc_config(struct mdp_pgc_lut_data *config,
 				__func__);
 			goto argc_config_exit;
 		}
-		if (copy_from_user(&mdss_pp_res->gc_lut_r[disp_num][0],
+		if (copy_from_user(r_staged,
 			config->r_data, r_size)) {
 			ret = -EFAULT;
 			goto argc_config_exit;
 		}
-		if (copy_from_user(&mdss_pp_res->gc_lut_g[disp_num][0],
+		if (copy_from_user(g_staged,
 			config->g_data, g_size)) {
 			ret = -EFAULT;
 			goto argc_config_exit;
 		}
-		if (copy_from_user(&mdss_pp_res->gc_lut_b[disp_num][0],
+		if (copy_from_user(b_staged,
 			config->b_data, b_size)) {
 			ret = -EFAULT;
 			goto argc_config_exit;
 		}
+
+		memcpy(&mdss_pp_res->gc_lut_r[disp_num][0], r_staged, r_size);
+		memcpy(&mdss_pp_res->gc_lut_g[disp_num][0], g_staged, g_size);
+		memcpy(&mdss_pp_res->gc_lut_b[disp_num][0], b_staged, b_size);
 
 		*pgc_ptr = *config;
 		pgc_ptr->r_data =
