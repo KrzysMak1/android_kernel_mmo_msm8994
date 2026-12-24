@@ -92,11 +92,12 @@ static struct page *alloc_buffer_page(struct ion_system_heap *heap,
 
 static void free_buffer_page(struct ion_system_heap *heap,
 			     struct ion_buffer *buffer, struct page *page,
-			     unsigned int order)
+			     unsigned int order, bool bypass_pool)
 {
 	bool cached = ion_buffer_cached(buffer);
 
-	if (!(buffer->private_flags & ION_PRIV_FLAG_SHRINKER_FREE)) {
+	if (!bypass_pool &&
+	    !(buffer->private_flags & ION_PRIV_FLAG_SHRINKER_FREE)) {
 		struct ion_page_pool *pool;
 		if (cached)
 			pool = heap->cached_pools[order_to_index(order)];
@@ -245,7 +246,7 @@ static int ion_system_heap_allocate(struct ion_heap *heap,
 
 	i = 0;
 	sg = table->sgl;
-	sg_sync = table_sync.sgl;
+	sg_sync = nents_sync ? table_sync.sgl : NULL;
 
 	/*
 	 * We now have two separate lists. One list contains pages from the
@@ -293,11 +294,9 @@ static int ion_system_heap_allocate(struct ion_heap *heap,
 	return 0;
 err_free_sg2:
 	/* We failed to zero buffers. Bypass pool */
-	buffer->flags |= ION_PRIV_FLAG_SHRINKER_FREE;
-
 	for_each_sg(table->sgl, sg, table->nents, i)
 		free_buffer_page(sys_heap, buffer, sg_page(sg),
-				get_order(sg->length));
+				get_order(sg->length), true);
 	if (nents_sync)
 		sg_free_table(&table_sync);
 err_free_sg:
@@ -308,11 +307,11 @@ err_free_data_pages:
 	msm_ion_heap_free_pages_mem(&data);
 err:
 	list_for_each_entry_safe(info, tmp_info, &pages, list) {
-		free_buffer_page(sys_heap, buffer, info->page, info->order);
+		free_buffer_page(sys_heap, buffer, info->page, info->order, true);
 		kfree(info);
 	}
 	list_for_each_entry_safe(info, tmp_info, &pages_from_pool, list) {
-		free_buffer_page(sys_heap, buffer, info->page, info->order);
+		free_buffer_page(sys_heap, buffer, info->page, info->order, false);
 		kfree(info);
 	}
 	return -ENOMEM;
@@ -327,14 +326,15 @@ void ion_system_heap_free(struct ion_buffer *buffer)
 	struct sg_table *table = buffer->sg_table;
 	struct scatterlist *sg;
 	LIST_HEAD(pages);
+	bool zero_failed = false;
 	int i;
 
 	if (!(buffer->private_flags & ION_PRIV_FLAG_SHRINKER_FREE))
-		msm_ion_heap_buffer_zero(buffer);
+		zero_failed = msm_ion_heap_buffer_zero(buffer) != 0;
 
 	for_each_sg(table->sgl, sg, table->nents, i)
 		free_buffer_page(sys_heap, buffer, sg_page(sg),
-				get_order(sg->length));
+				get_order(sg->length), zero_failed);
 	sg_free_table(table);
 	kfree(table);
 }
