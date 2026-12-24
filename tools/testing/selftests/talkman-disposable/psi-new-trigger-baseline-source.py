@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0
 """Exact source and neutral integer/list checks, no actual PSI or task operations."""
 from pathlib import Path
+from psi_window_arithmetic_projection import normalize_arithmetic_source
 import itertools,re,subprocess,sys
 ROOT=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else Path(__file__).resolve().parents[4]
 def read(p): return (ROOT/p).read_text()
@@ -11,6 +12,7 @@ def fn(s,n):
  return '' if not m else s[m.start():s.index('\n}',m.end())+2]
 def cp(s): return re.sub(r'\s+','',re.sub(r'/\*.*?\*/','',s,flags=re.S))
 src=read('kernel/sched/psi.c'); old=blob('c778c7cb121d2e6f26387fae4e69bcfb829f3ce3')
+src=normalize_arithmetic_source(src)
 hdr=read('include/linux/psi_types.h'); oldhdr=blob('0023052eab23f8e9a7b68fbb49245417b4a297b4')
 field='\t/* True after the first actual polling sample sets the baseline. */\n\tbool window_initialized;\n\n'
 head='\t/* Tracking window */\n\tstruct psi_window win;'
@@ -63,6 +65,11 @@ Pending=P==cp(helper.strip()) and ordered(P,'list_for_each_entry(t,&group->trigg
 Worker=ordered(W,'mutex_lock(&group->trigger_lock);','now=sched_clock();','collect_percpu_times(group,PSI_POLL,&changed_states);','if(changed_states&group->poll_states){','if(now>group->polling_until)init_triggers(group,now);','if(now>group->polling_until){group->polling_next_update=ULLONG_MAX;gotoout;}','init_pending_triggers(group,now);','if(now>=group->polling_next_update)group->polling_next_update=update_triggers(group,now);','psi_schedule_poll_work(group,','mutex_unlock(&group->trigger_lock);')
 legacy_old=blob('fb18b39ea97391ea7e16d9fd4d40fcb80cd49c8b')
 legacy=read('tools/testing/selftests/talkman-disposable/psi-global-lifecycle-source.py')
+# The arithmetic follow-up adds only these exact import/projection lines.
+for arithmetic_line in ('from psi_window_arithmetic_projection import normalize_arithmetic_source\n',
+                        'src=normalize_arithmetic_source(src)\n'):
+ assert legacy.count(arithmetic_line)==1
+ legacy=legacy.replace(arithmetic_line,'',1)
 approved_legacy_normalizer=r'''# Exact inverse projection of the later private trigger baseline fix.
 # Retain every original lifecycle assertion on the normalized source; the
 # separate baseline fixture checks the complete raw forward projection.
