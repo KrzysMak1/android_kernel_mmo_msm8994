@@ -866,6 +866,17 @@ config CGROUP_FREEZER
 	  Provides a way to freeze and unfreeze all tasks in a
 	  cgroup.
 
+config TALKMAN_CGROUP_V2_FREEZER
+	bool "Talkman cgroup v2 freezer and cgroup.kill"
+	default n
+	help
+	  Add cgroup.freeze, cgroup.kill and the "frozen" key of
+	  cgroup.events to the default (v2) hierarchy, as used by the
+	  process management of current Android releases. The cgroup v1
+	  freezer is not changed.
+
+	  Say N if userspace does not require it.
+
 config CGROUP_PIDS
 	bool "PIDs cgroup subsystem"
 	help

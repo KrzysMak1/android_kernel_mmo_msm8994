@@ -97,6 +97,9 @@ DEFINE_MUTEX(cgroup_mutex);
 DEFINE_SPINLOCK(css_set_lock);
 EXPORT_SYMBOL_GPL(cgroup_mutex);
 EXPORT_SYMBOL_GPL(css_set_lock);
+#elif defined(CONFIG_TALKMAN_CGROUP_V2_FREEZER)
+static DEFINE_MUTEX(cgroup_mutex);
+DEFINE_SPINLOCK(css_set_lock);		/* also cgroup_v2_freezer.c */
 #else
 static DEFINE_MUTEX(cgroup_mutex);
 static DEFINE_SPINLOCK(css_set_lock);
@@ -639,6 +642,14 @@ static void css_set_update_populated(struct css_set *cset, bool populated)
 		cgroup_update_populated(link->cgrp, populated);
 }
 
+/* A task joined (@delta 1) or left (-1) @cset. */
+static void css_set_count_task(struct css_set *cset, int delta)
+{
+#ifdef CONFIG_TALKMAN_CGROUP_V2_FREEZER
+	cset->dfl_cgrp->freezer.nr_tasks += delta;
+#endif
+}
+
 /**
  * css_set_move_task - move a task from one css_set to another
  * @task: task being moved
@@ -681,6 +692,7 @@ static void css_set_move_task(struct task_struct *task,
 				css_task_iter_advance(it);
 
 		list_del_init(&task->cg_list);
+		css_set_count_task(from_cset, -1);
 		if (!css_set_populated(from_cset))
 			css_set_update_populated(from_cset, false);
 	} else {
@@ -699,6 +711,7 @@ static void css_set_move_task(struct task_struct *task,
 		cgroup_move_task(task, to_cset);
 		list_add_tail(&task->cg_list, use_mg_tasks ? &to_cset->mg_tasks :
 							     &to_cset->tasks);
+		css_set_count_task(to_cset, 1);
 	}
 }
 
@@ -1863,6 +1876,7 @@ static void cgroup_enable_task_cg_lists(void)
 			if (!css_set_populated(cset))
 				css_set_update_populated(cset, true);
 			list_add_tail(&p->cg_list, &cset->tasks);
+			css_set_count_task(cset, 1);
 			get_css_set(cset);
 			cset->nr_tasks++;
 		}
@@ -2502,6 +2516,12 @@ static int cgroup_taskset_migrate(struct cgroup_taskset *tset,
 			get_css_set(to_cset);
 			to_cset->nr_tasks++;
 			css_set_move_task(task, from_cset, to_cset, true);
+#ifdef CONFIG_TALKMAN_CGROUP_V2_FREEZER
+			if (from_cset->dfl_cgrp != to_cset->dfl_cgrp)
+				cgroup_freezer_migrate_task(task,
+							    from_cset->dfl_cgrp,
+							    to_cset->dfl_cgrp);
+#endif
 			put_css_set_locked(from_cset);
 			from_cset->nr_tasks--;
 		}
@@ -3486,8 +3506,98 @@ static int cgroup_events_show(struct seq_file *seq, void *v)
 {
 	seq_printf(seq, "populated %d\n",
 		   cgroup_is_populated(seq_css(seq)->cgroup));
+#ifdef CONFIG_TALKMAN_CGROUP_V2_FREEZER
+	seq_printf(seq, "frozen %d\n",
+		   test_bit(CGRP_FROZEN, &seq_css(seq)->cgroup->flags));
+#endif
 	return 0;
 }
+
+#ifdef CONFIG_TALKMAN_CGROUP_V2_FREEZER
+static int cgroup_freeze_show(struct seq_file *seq, void *v)
+{
+	seq_printf(seq, "%d\n", seq_css(seq)->cgroup->freezer.freeze);
+	return 0;
+}
+
+static ssize_t cgroup_freeze_write(struct kernfs_open_file *of, char *buf,
+				   size_t nbytes, loff_t off)
+{
+	struct cgroup *cgrp;
+	int freeze, ret;
+
+	ret = kstrtoint(strstrip(buf), 0, &freeze);
+	if (ret)
+		return ret;
+	if (freeze < 0 || freeze > 1)
+		return -ERANGE;
+
+	cgrp = cgroup_kn_lock_live(of->kn, false);
+	if (!cgrp)
+		return -ENOENT;
+
+	cgroup_freeze(cgrp, freeze);
+
+	cgroup_kn_unlock(of->kn);
+	return nbytes;
+}
+
+static void cgroup_kill_one(struct cgroup *cgrp)
+{
+	struct css_task_iter it;
+	struct task_struct *task;
+
+	lockdep_assert_held(&cgroup_mutex);
+
+	/* A child forked while ->kill_seq is odd or changes is killed too. */
+	spin_lock_irq(&css_set_lock);
+	cgrp->kill_seq++;
+	spin_unlock_irq(&css_set_lock);
+
+	css_task_iter_start(&cgrp->self, &it);
+	while ((task = css_task_iter_next(&it))) {
+		if (task->flags & PF_KTHREAD)
+			continue;
+		if (__fatal_signal_pending(task))
+			continue;
+		/*
+		 * To the whole process: a signal aimed at one exiting thread
+		 * would leave the rest of its group running.
+		 */
+		do_send_sig_info(SIGKILL, SEND_SIG_NOINFO, task, true);
+	}
+	css_task_iter_end(&it);
+
+	spin_lock_irq(&css_set_lock);
+	cgrp->kill_seq++;
+	spin_unlock_irq(&css_set_lock);
+}
+
+static ssize_t cgroup_kill_write(struct kernfs_open_file *of, char *buf,
+				 size_t nbytes, loff_t off)
+{
+	struct cgroup_subsys_state *css;
+	struct cgroup *cgrp;
+	int kill, ret;
+
+	ret = kstrtoint(strstrip(buf), 0, &kill);
+	if (ret)
+		return ret;
+	if (kill != 1)
+		return -ERANGE;
+
+	cgrp = cgroup_kn_lock_live(of->kn, false);
+	if (!cgrp)
+		return -ENOENT;
+
+	css_for_each_descendant_pre(css, &cgrp->self)
+		if (!cgroup_is_dead(css->cgroup))
+			cgroup_kill_one(css->cgroup);
+
+	cgroup_kn_unlock(of->kn);
+	return nbytes;
+}
+#endif /* CONFIG_TALKMAN_CGROUP_V2_FREEZER */
 
 static int cgroup_file_open(struct kernfs_open_file *of)
 {
@@ -5085,6 +5195,19 @@ static struct cftype cgroup_dfl_base_files[] = {
 		.file_offset = offsetof(struct cgroup, events_file),
 		.seq_show = cgroup_events_show,
 	},
+#ifdef CONFIG_TALKMAN_CGROUP_V2_FREEZER
+	{
+		.name = "cgroup.freeze",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cgroup_freeze_show,
+		.write = cgroup_freeze_write,
+	},
+	{
+		.name = "cgroup.kill",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.write = cgroup_kill_write,
+	},
+#endif
 #ifdef CONFIG_PSI
 	{
 		.name = "io.pressure",
@@ -5507,6 +5630,24 @@ static struct cgroup *cgroup_create(struct cgroup *parent)
 	 */
 	cgroup_idr_replace(&root->cgroup_idr, cgrp, cgrp->id);
 
+#ifdef CONFIG_TALKMAN_CGROUP_V2_FREEZER
+	if (cgroup_on_dfl(cgrp)) {
+		/* A child of a frozen cgroup is born frozen. */
+		cgrp->freezer.e_freeze = parent->freezer.e_freeze;
+		if (cgrp->freezer.e_freeze) {
+			set_bit(CGRP_FREEZE, &cgrp->flags);
+			set_bit(CGRP_FROZEN, &cgrp->flags);
+		}
+		spin_lock_irq(&css_set_lock);
+		for (tcgrp = parent; tcgrp; tcgrp = cgroup_parent(tcgrp)) {
+			tcgrp->freezer.nr_descendants++;
+			if (cgrp->freezer.e_freeze)
+				tcgrp->freezer.nr_frozen_descendants++;
+		}
+		spin_unlock_irq(&css_set_lock);
+	}
+#endif
+
 	trace_cgroup_mkdir(cgrp);
 
 	/*
@@ -5723,6 +5864,21 @@ static int cgroup_destroy_locked(struct cgroup *cgrp)
 	spin_lock_irq(&css_set_lock);
 	list_for_each_entry(link, &cgrp->cset_links, cset_link)
 		link->cset->dead = true;
+#ifdef CONFIG_TALKMAN_CGROUP_V2_FREEZER
+	if (cgroup_on_dfl(cgrp)) {
+		struct cgroup *tcgrp;
+
+		for (tcgrp = cgroup_parent(cgrp); tcgrp;
+		     tcgrp = cgroup_parent(tcgrp)) {
+			tcgrp->freezer.nr_descendants--;
+			if (test_bit(CGRP_FROZEN, &cgrp->flags))
+				tcgrp->freezer.nr_frozen_descendants--;
+		}
+		for (tcgrp = cgroup_parent(cgrp); tcgrp;
+		     tcgrp = cgroup_parent(tcgrp))
+			cgroup_update_frozen(tcgrp);
+	}
+#endif
 	spin_unlock_irq(&css_set_lock);
 
 	/* initiate massacre of all css's */
@@ -6108,6 +6264,12 @@ void cgroup_fork(struct task_struct *child)
 {
 	RCU_INIT_POINTER(child->cgroups, &init_css_set);
 	INIT_LIST_HEAD(&child->cg_list);
+#ifdef CONFIG_TALKMAN_CGROUP_V2_FREEZER
+	child->cgroup_frozen = false;
+	rcu_read_lock();
+	child->cgroup_kill_seq = ACCESS_ONCE(task_dfl_cgroup(current)->kill_seq);
+	rcu_read_unlock();
+#endif
 }
 
 /**
@@ -6173,6 +6335,7 @@ void cgroup_post_fork(struct task_struct *child)
 {
 	struct cgroup_subsys *ss;
 	int i;
+	bool kill = false;
 
 	/*
 	 * This may race against cgroup_enable_task_cg_lists().  As that
@@ -6205,8 +6368,33 @@ void cgroup_post_fork(struct task_struct *child)
 			cset->nr_tasks++;
 			css_set_move_task(child, NULL, cset, false);
 		}
+#ifdef CONFIG_TALKMAN_CGROUP_V2_FREEZER
+		/*
+		 * Tested under css_set_lock after @child was linked: either
+		 * cgroup.freeze and cgroup.kill find it on the list, or we
+		 * see here what they did.
+		 */
+		if (!(child->flags & PF_KTHREAD)) {
+			struct cgroup *cgrp = cset->dfl_cgrp;
+
+			kill = child->cgroup_kill_seq != cgrp->kill_seq ||
+			       (cgrp->kill_seq & 1);
+			if (test_bit(CGRP_FREEZE, &cgrp->flags)) {
+				/*
+				 * The frozen state is updated when @child
+				 * traps, before it runs any user code.
+				 */
+				spin_lock(&child->sighand->siglock);
+				child->jobctl |= JOBCTL_TRAP_FREEZE;
+				set_tsk_thread_flag(child, TIF_SIGPENDING);
+				spin_unlock(&child->sighand->siglock);
+			}
+		}
+#endif
 		spin_unlock_irq(&css_set_lock);
 	}
+	if (unlikely(kill))
+		do_send_sig_info(SIGKILL, SEND_SIG_NOINFO, child, true);
 
 	/*
 	 * Call ss->fork().  This must happen after @child is linked on
@@ -6251,8 +6439,19 @@ void cgroup_exit(struct task_struct *tsk)
 
 	if (!list_empty(&tsk->cg_list)) {
 		spin_lock_irq(&css_set_lock);
+#ifdef CONFIG_TALKMAN_CGROUP_V2_FREEZER
+		/* Every way out of the freeze trap clears ->cgroup_frozen. */
+		if (WARN_ON_ONCE(tsk->cgroup_frozen)) {
+			tsk->cgroup_frozen = false;
+			cset->dfl_cgrp->freezer.nr_frozen_tasks--;
+		}
+#endif
 		css_set_move_task(tsk, cset, NULL, false);
 		cset->nr_tasks--;
+#ifdef CONFIG_TALKMAN_CGROUP_V2_FREEZER
+		if (test_bit(CGRP_FREEZE, &cset->dfl_cgrp->flags))
+			cgroup_update_frozen(cset->dfl_cgrp);
+#endif
 		spin_unlock_irq(&css_set_lock);
 	} else {
 		get_css_set(cset);

@@ -777,4 +777,39 @@ static inline void put_cgroup_ns(struct cgroup_namespace *ns)
 		free_cgroup_ns(ns);
 }
 
+#ifdef CONFIG_TALKMAN_CGROUP_V2_FREEZER
+/* cgroup v2 freezer, kernel/cgroup_v2_freezer.c */
+void cgroup_enter_frozen(void);
+void cgroup_leave_frozen(bool always_leave);
+void cgroup_update_frozen(struct cgroup *cgrp);
+void cgroup_freeze(struct cgroup *cgrp, bool freeze);
+void cgroup_freezer_migrate_task(struct task_struct *task,
+				 struct cgroup *src, struct cgroup *dst);
+
+static inline bool cgroup_task_frozen(struct task_struct *task)
+{
+	return task->cgroup_frozen;
+}
+
+/* Whether current has to enter the freeze trap now. A dying task does not. */
+static inline bool cgroup_freeze_trap_pending(void)
+{
+	return (current->jobctl & JOBCTL_TRAP_FREEZE) &&
+	       !__fatal_signal_pending(current);
+}
+#else
+static inline void cgroup_enter_frozen(void) {}
+static inline void cgroup_leave_frozen(bool always_leave) {}
+
+static inline bool cgroup_task_frozen(struct task_struct *task)
+{
+	return false;
+}
+
+static inline bool cgroup_freeze_trap_pending(void)
+{
+	return false;
+}
+#endif /* CONFIG_TALKMAN_CGROUP_V2_FREEZER */
+
 #endif /* _LINUX_CGROUP_H */

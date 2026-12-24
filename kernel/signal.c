@@ -29,6 +29,7 @@
 #include <linux/tracehook.h>
 #include <linux/capability.h>
 #include <linux/freezer.h>
+#include <linux/cgroup.h>
 #include <linux/pid_namespace.h>
 #include <linux/nsproxy.h>
 #include <linux/user_namespace.h>
@@ -133,7 +134,8 @@ static inline int has_pending_signals(sigset_t *signal, sigset_t *blocked)
 
 static int recalc_sigpending_tsk(struct task_struct *t)
 {
-	if ((t->jobctl & JOBCTL_PENDING_MASK) ||
+	if ((t->jobctl & (JOBCTL_PENDING_MASK | JOBCTL_TRAP_FREEZE)) ||
+	    cgroup_task_frozen(t) ||
 	    PENDING(&t->pending, &t->blocked) ||
 	    PENDING(&t->signal->shared_pending, &t->blocked)) {
 		set_tsk_thread_flag(t, TIF_SIGPENDING);
@@ -1943,8 +1945,10 @@ static void ptrace_stop(int exit_code, int why, int clear_code, siginfo_t *info)
 		 */
 		preempt_disable();
 		read_unlock(&tasklist_lock);
+		cgroup_enter_frozen();
 		preempt_enable_no_resched();
 		freezable_schedule();
+		cgroup_leave_frozen(true);
 	} else {
 		/*
 		 * By the time we got the lock, our tracer went away.
@@ -2122,6 +2126,7 @@ static bool do_signal_stop(int signr)
 		}
 
 		/* Now we don't run again until woken by SIGCONT or SIGKILL */
+		cgroup_enter_frozen();
 		freezable_schedule();
 		return true;
 	} else {
@@ -2166,6 +2171,26 @@ static void do_jobctl_trap(void)
 		ptrace_stop(signr, CLD_STOPPED, 0, NULL);
 		current->exit_code = 0;
 	}
+}
+
+/**
+ * do_freezer_trap - stop a task for the cgroup v2 freezer
+ *
+ * It sleeps here, where it holds no lock and can still be killed, stopped or
+ * traced. Every wakeup goes through get_signal_to_deliver() again.
+ *
+ * CONTEXT:
+ * Must be called with @current->sighand->siglock held, which is released.
+ */
+static void do_freezer_trap(void)
+	__releases(&current->sighand->siglock)
+{
+	__set_current_state(TASK_INTERRUPTIBLE);
+	/* Any signal sent from now on sets it again and wakes us up. */
+	clear_thread_flag(TIF_SIGPENDING);
+	spin_unlock_irq(&current->sighand->siglock);
+	cgroup_enter_frozen();
+	freezable_schedule();
 }
 
 static int ptrace_signal(int signr, siginfo_t *info)
@@ -2284,6 +2309,23 @@ relock:
 		if (unlikely(current->jobctl & JOBCTL_TRAP_MASK)) {
 			do_jobctl_trap();
 			spin_unlock_irq(&sighand->siglock);
+			goto relock;
+		}
+
+		if (unlikely(cgroup_freeze_trap_pending())) {
+			do_freezer_trap();
+			goto relock;
+		}
+
+		/*
+		 * Leaving the frozen state: a thaw, SIGCONT or a fatal signal.
+		 * While the cgroup is freezing, only a dying task leaves it.
+		 */
+		if (unlikely(cgroup_task_frozen(current))) {
+			bool dying = __fatal_signal_pending(current);
+
+			spin_unlock_irq(&sighand->siglock);
+			cgroup_leave_frozen(dying);
 			goto relock;
 		}
 

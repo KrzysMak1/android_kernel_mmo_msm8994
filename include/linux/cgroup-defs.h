@@ -61,6 +61,10 @@ enum {
 	 * specified at mount time and thus is implemented here.
 	 */
 	CGRP_CPUSET_CLONE_CHILDREN,
+	/* cgroup v2 freezer: this cgroup has to be frozen */
+	CGRP_FREEZE,
+	/* cgroup v2 freezer: this cgroup is frozen */
+	CGRP_FROZEN,
 };
 
 /* cgroup_root->flags */
@@ -228,6 +232,21 @@ struct css_set {
 	struct rcu_head rcu_head;
 };
 
+#ifdef CONFIG_TALKMAN_CGROUP_V2_FREEZER
+/*
+ * cgroup v2 freezer state, only kept on the default hierarchy. ->freeze and
+ * ->e_freeze are protected by cgroup_mutex, the counters by css_set_lock.
+ */
+struct cgroup_freezer_state {
+	bool freeze;		/* cgroup.freeze of this cgroup */
+	bool e_freeze;		/* set here or in an ancestor */
+	int nr_descendants;	/* cgroups below, without removed ones */
+	int nr_frozen_descendants;
+	int nr_tasks;		/* tasks of this cgroup itself */
+	int nr_frozen_tasks;	/* of those frozen, stopped or traced */
+};
+#endif
+
 struct cgroup {
 	/* self css with NULL ->ss, points back to this cgroup */
 	struct cgroup_subsys_state self;
@@ -327,6 +346,12 @@ struct cgroup {
 
 	/* used to store eBPF programs */
 	struct cgroup_bpf bpf;
+
+#ifdef CONFIG_TALKMAN_CGROUP_V2_FREEZER
+	struct cgroup_freezer_state freezer;
+	/* odd while cgroup.kill runs, protected by css_set_lock */
+	unsigned int kill_seq;
+#endif
 
 	/* ids of the ancestors at each level including self */
 	int ancestor_ids[];
