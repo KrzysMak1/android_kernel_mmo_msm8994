@@ -5421,6 +5421,8 @@ static struct cgroup *cgroup_create(struct cgroup *parent)
 
 	ret = cgroup_bpf_inherit(cgrp);
 	if (ret) {
+		if (cgroup_on_dfl(cgrp))
+			psi_cgroup_free(cgrp);
 		cgroup_idr_remove(&root->cgroup_idr, cgrp->id);
 		goto out_cancel_ref;
 	}
