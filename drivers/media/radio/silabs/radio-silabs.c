@@ -600,15 +600,25 @@ static int send_cmd(struct silabs_fm_device *radio, u8 total_len)
 
 	retval = silabs_fm_i2c_write(radio, total_len);
 
-	if (retval > 0)	{
+	if (retval == 1)	{
 		FMDBG("In %s, successfully written command %x to soc\n",
 			  __func__, radio->write_buf[0]);
 	} else {
 		FMDERR("In %s, error %d writing command %d to soc\n",
 			   __func__, retval, radio->write_buf[1]);
+		/* No valid response belongs to a failed command write. */
+		memset(radio->read_buf, 0, READ_REG_NUM);
+		return retval < 0 ? retval : -EIO;
 	}
 
 	retval = read_cts_bit(radio);
+
+	/* A command the chip never acknowledged did not succeed. */
+	if (retval >= 0 && !(radio->read_buf[0] & CTS_INT_BIT_MASK)) {
+		FMDERR("%s: no CTS for cmd %x, status %x\n",
+				__func__, radio->cmd, radio->read_buf[0]);
+		retval = -ETIMEDOUT;
+	}
 
 	return retval;
 }
