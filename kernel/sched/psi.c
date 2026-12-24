@@ -177,6 +177,13 @@ static struct psi_group psi_system = {
 	.pcpu = &system_group_pcpu,
 };
 
+/*
+ * Serialize slow trigger operations across groups so shared poll work
+ * cannot be reinitialized until the retiring worker is gone.
+ * The worker and scheduler paths never acquire this mutex.
+ */
+static DEFINE_MUTEX(psi_trigger_lifecycle_lock);
+
 static void psi_avgs_work(struct work_struct *work);
 
 static void group_init(struct psi_group *group)
@@ -1046,6 +1053,7 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group,
 	t->last_event_time = 0;
 	init_waitqueue_head(&t->event_wait);
 
+	mutex_lock(&psi_trigger_lifecycle_lock);
 	mutex_lock(&group->trigger_lock);
 
 	if (!rcu_access_pointer(group->poll_kworker)) {
@@ -1058,6 +1066,7 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group,
 		if (IS_ERR(kworker)) {
 			kfree(t);
 			mutex_unlock(&group->trigger_lock);
+			mutex_unlock(&psi_trigger_lifecycle_lock);
 			return ERR_CAST(kworker);
 		}
 		sched_setscheduler_nocheck(kworker->task, SCHED_FIFO, &param);
@@ -1073,6 +1082,7 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group,
 	group->poll_states |= (1 << t->state);
 
 	mutex_unlock(&group->trigger_lock);
+	mutex_unlock(&psi_trigger_lifecycle_lock);
 
 	return t;
 }
@@ -1096,6 +1106,7 @@ void psi_trigger_destroy(struct psi_trigger *t)
 	 */
 	wake_up_interruptible(&t->event_wait);
 
+	mutex_lock(&psi_trigger_lifecycle_lock);
 	mutex_lock(&group->trigger_lock);
 
 	if (!list_empty(&t->node)) {
@@ -1146,6 +1157,7 @@ void psi_trigger_destroy(struct psi_trigger *t)
 		kthread_destroy_worker(kworker_to_destroy);
 	}
 	kfree(t);
+	mutex_unlock(&psi_trigger_lifecycle_lock);
 }
 
 unsigned int psi_trigger_poll(void **trigger_ptr, struct file *file,
