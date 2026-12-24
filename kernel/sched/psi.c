@@ -949,6 +949,7 @@ void psi_cgroup_free(struct cgroup *cgroup)
 void cgroup_move_task(struct task_struct *task, struct css_set *to)
 {
 	unsigned int task_flags = 0;
+	unsigned long flags;
 	struct rq *rq;
 
 	if (static_branch_likely(&psi_disabled)) {
@@ -960,7 +961,7 @@ void cgroup_move_task(struct task_struct *task, struct css_set *to)
 		return;
 	}
 
-	rq = __task_rq_lock(task);
+	rq = task_rq_lock(task, &flags);
 
 	if (task->on_rq == 1)
 		task_flags = TSK_RUNNING;
@@ -979,7 +980,7 @@ void cgroup_move_task(struct task_struct *task, struct css_set *to)
 	if (task_flags)
 		psi_task_change(task, 0, task_flags);
 
-	__task_rq_unlock(rq);
+	task_rq_unlock(rq, task, &flags);
 }
 #endif /* CONFIG_CGROUPS */
 
