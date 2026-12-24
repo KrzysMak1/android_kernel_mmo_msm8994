@@ -112,6 +112,9 @@ struct psi_trigger {
 	/* Pending event flag */
 	int event;
 
+	/* True after the first actual polling sample sets the baseline. */
+	bool window_initialized;
+
 	/* Tracking window */
 	struct psi_window win;
 

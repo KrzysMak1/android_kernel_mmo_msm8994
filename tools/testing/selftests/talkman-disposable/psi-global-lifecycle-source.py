@@ -13,6 +13,40 @@ def fn(s,n):
 def cp(s): return re.sub(r'\s+','',re.sub(r'/\*.*?\*/','',s,flags=re.S))
 src=read('kernel/sched/psi.c'); old=blob('76e6313c77376fcbc58481ae425cfe41bd2c59b6')
 hdr=read('include/linux/psi_types.h'); oldhdr=blob('0023052eab23f8e9a7b68fbb49245417b4a297b4')
+# Exact inverse projection of the later private trigger baseline fix.
+# Retain every original lifecycle assertion on the normalized source; the
+# separate baseline fixture checks the complete raw forward projection.
+if 'window_initialized' in src or 'window_initialized' in hdr:
+ baseline_field='\t/* True after the first actual polling sample sets the baseline. */\n\tbool window_initialized;\n\n'
+ assert hdr.count(baseline_field)==1
+ hdr=hdr.replace(baseline_field,'',1)
+ baseline_create='\twindow_reset(&t->win, 0, 0, 0);\n'
+ baseline_init=('\tlist_for_each_entry(t, &group->triggers, node)\n'
+                '\t\twindow_reset(&t->win, now,\n'
+                '\t\t\t\tgroup->total[PSI_POLL][t->state], 0);\n')
+ baseline_helper="""static void init_pending_triggers(struct psi_group *group, u64 now)
+{
+\tstruct psi_trigger *t;
+
+\t/* Newly added triggers form a prefix at the head of the list. */
+\tlist_for_each_entry(t, &group->triggers, node) {
+\t\tif (t->window_initialized)
+\t\t\tbreak;
+\t\twindow_reset(&t->win, now,
+\t\t\t\tgroup->total[PSI_POLL][t->state], 0);
+\t\tt->window_initialized = true;
+\t}
+}
+
+"""
+ baseline_update_anchor='static u64 update_triggers(struct psi_group *group, u64 now)'
+ baseline_worker='\tif (now >= group->polling_next_update)\n'
+ for a,b in ((baseline_create+'\tt->window_initialized = false;\n',baseline_create),
+              (baseline_init.replace('node)\n','node) {\n',1)+'\t\tt->window_initialized = true;\n\t}\n',baseline_init),
+              (baseline_helper+baseline_update_anchor,baseline_update_anchor),
+              ('\tinit_pending_triggers(group, now);\n\n'+baseline_worker,baseline_worker)):
+  assert src.count(a)==1
+  src=src.replace(a,b,1)
 names=('group_init','psi_trigger_create','psi_trigger_destroy')
 current={n:fn(src,n) for n in names}; expected={n:fn(old,n) for n in names}
 def rep(n,a,b):
