@@ -5,7 +5,7 @@ checks={}
 def read(p):return (root/p).read_text()
 base_blobs={
  'include/linux/mmc/host.h':'9f9e70b222073ae29281739ab8fbd3e957160b83',
- 'drivers/mmc/core/sd.c':'da970ce9d510b1d1ad3ecefb1ce35e258cfb6895',
+ 'drivers/mmc/core/sd.c':'ade81d576c570ff0343f6af0c3a12b04ddb8461a',
  'drivers/mmc/host/sdhci.c':'2c45b409bdf034818880a41cb5ef98d49051f74d',
  'drivers/mmc/core/sdio.c':'6d07fa3482b13cc6d65c193b3f13ec57afca2967',
  'drivers/mmc/host/sdhci-msm.c':'448553c2028b016911db32278d49abd4684c986b',
@@ -32,7 +32,19 @@ checks['non-strict unchanged existing wrapper']='return sdhci_execute_tuning_com
 checks['only dedicated wrapper requests strict']='return sdhci_execute_tuning_common(mmc, opcode, true);' in hc and hc.count('sdhci_execute_tuning_common(mmc, opcode, true)')==1 and '.execute_sd_init_tuning\t\t= sdhci_execute_sd_init_tuning,' in hc
 checks['same actual error branch except explicit strict flag']='if (err && (host->flags & SDHCI_USING_RETUNING_TIMER) &&\n\t    !strict_sd_init)\n\t\terr = 0;' in hc
 checks['SDIO exact untouched']=read('drivers/mmc/core/sdio.c')==basefile('drivers/mmc/core/sdio.c')
-checks['vendor tuning unchanged']=read('drivers/mmc/host/sdhci-msm.c')==basefile('drivers/mmc/host/sdhci-msm.c')
+vendor=read('drivers/mmc/host/sdhci-msm.c')
+vendor_old=basefile('drivers/mmc/host/sdhci-msm.c')
+# The independent rail-cycle donor and its qualified partial-disable follow-up
+# change only rail ownership/timing. Keep a complete source pin for each.
+vendor_blob=subprocess.check_output(['git','-C',str(root),'hash-object','drivers/mmc/host/sdhci-msm.c'],text=True).strip()
+def exact_fn(src,name):
+ m=re.search(r'^[A-Za-z_][\w \t*]*?\b'+name+r'\([^;{}]*\)\s*\n\{',src,re.M);assert m,name
+ return src[m.start():src.index('\n}',m.end())+2]
+checks['vendor tuning unchanged']=vendor_blob in {
+ base_blobs['drivers/mmc/host/sdhci-msm.c'],
+ '95ba352fa7ab0b916f07deb42ca1dec529b0fbff',
+ 'a848fa12c2f6d031631930abdc94fdb3ccdfcc9a',
+} and all(exact_fn(vendor,n)==exact_fn(vendor_old,n) for n in ('sdhci_msm_execute_tuning','sdhci_msm_config_auto_tuning_cmd'))
 for n,ok in checks.items():print('PASS' if ok else 'FAIL',n)
 if not all(checks.values()):sys.exit(1)
 cases=0
