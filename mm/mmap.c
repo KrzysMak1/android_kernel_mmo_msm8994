@@ -1248,15 +1248,15 @@ unsigned long do_mmap_pgoff(struct file *file, unsigned long addr,
 {
 	struct mm_struct * mm = current->mm;
 	vm_flags_t vm_flags;
-	bool noreplace = flags & MAP_FIXED_NOREPLACE;
+	/* Without the option the flag stays an unknown one: only a hint. */
+	bool noreplace = IS_ENABLED(CONFIG_TALKMAN_MAP_FIXED_NOREPLACE) &&
+		(flags & MAP_FIXED_NOREPLACE);
 	unsigned long requested_addr;
 
 	*populate = 0;
 
 	if (!len)
 		return -EINVAL;
-	if (noreplace && !IS_ENABLED(CONFIG_TALKMAN_MAP_FIXED_NOREPLACE))
-		return -EOPNOTSUPP;
 
 	/*
 	 * Does the application expect PROT_READ to imply PROT_EXEC?

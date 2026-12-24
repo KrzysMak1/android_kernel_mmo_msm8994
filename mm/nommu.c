@@ -1273,10 +1273,6 @@ unsigned long do_mmap_pgoff(struct file *file,
 
 	*populate = 0;
 
-	/* The no-replace contract is only implemented for the MMU target. */
-	if (flags & MAP_FIXED_NOREPLACE)
-		return -EOPNOTSUPP;
-
 	/* decide whether we should attempt the mapping, and if so what sort of
 	 * mapping */
 	ret = validate_mmap_request(file, addr, len, prot, flags, pgoff,
