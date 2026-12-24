@@ -1546,8 +1546,10 @@ config TALKMAN_MAP_FIXED_NOREPLACE
 	  Add the fixed-address mmap flag which refuses an already mapped
 	  range for ARM64 and AArch32 compatibility tasks on the Talkman
 	  configuration. Existing mmap flags are kept. When this option is
-	  disabled the new flag returns -EOPNOTSUPP. Leave this disabled
-	  until the selected mapping paths have been runtime-qualified.
+	  disabled the flag is ignored (ordinary mmap semantics); it cannot
+	  guarantee the requested address or prevent an explicit MAP_FIXED
+	  replacement. Leave this disabled until the selected mapping paths
+	  have been runtime-qualified.
 
 config SIGNALFD
 	bool "Enable signalfd() system call" if EXPERT
