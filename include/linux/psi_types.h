@@ -112,6 +112,9 @@ struct psi_trigger {
 	/* Pending event flag */
 	int event;
 
+	/* True after the first actual polling sample sets the baseline. */
+	bool window_initialized;
+
 	/* Tracking window */
 	struct psi_window win;
 
@@ -120,6 +123,9 @@ struct psi_trigger {
 	 * events to one per window
 	 */
 	u64 last_event_time;
+
+	/* Borrowed per-open queue, or the embedded queue for proc files. */
+	wait_queue_head_t *poll_wait;
 };
 
 struct psi_group {

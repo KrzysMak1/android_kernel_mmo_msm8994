@@ -3525,13 +3525,26 @@ static ssize_t cgroup_pressure_write(struct kernfs_open_file *of, char *buf,
 {
 	struct psi_trigger *new;
 	struct cgroup *cgrp;
+	wait_queue_head_t *poll_wait;
 
-	cgrp = cgroup_kn_lock_live(of->kn, false);
-	if (!cgrp)
+	poll_wait = kernfs_file_poll_wait(of);
+	if (!poll_wait)
+		return -EINVAL;
+
+	/*
+	 * Keep the active reference held by kernfs_fop_write(). Breaking
+	 * it and taking cgroup_mutex under of->mutex can deadlock with
+	 * kernfs drain. A writer already active may race marking the
+	 * cgroup dead; drain waits for it before releasing any trigger.
+	 */
+	cgrp = of_css(of)->cgroup;
+	if (!cgroup_tryget(cgrp))
 		return -ENODEV;
 
-	cgroup_get(cgrp);
-	cgroup_kn_unlock(of->kn);
+	if (!(READ_ONCE(cgrp->self.flags) & CSS_ONLINE)) {
+		cgroup_put(cgrp);
+		return -ENODEV;
+	}
 
 	/* Allow only one trigger per file descriptor */
 	if (of->priv) {
@@ -3539,7 +3552,7 @@ static ssize_t cgroup_pressure_write(struct kernfs_open_file *of, char *buf,
 		return -EBUSY;
 	}
 
-	new = psi_trigger_create(&cgrp->psi, buf, nbytes, res);
+	new = psi_trigger_create(&cgrp->psi, buf, nbytes, res, poll_wait);
 	if (IS_ERR(new)) {
 		cgroup_put(cgrp);
 		return PTR_ERR(new);
@@ -3580,7 +3593,11 @@ static unsigned int cgroup_pressure_poll(struct kernfs_open_file *of,
 
 static void cgroup_pressure_release(struct kernfs_open_file *of)
 {
-	psi_trigger_destroy(of->priv);
+	struct psi_trigger *t = of->priv;
+
+	/* Release may run during drain, before the final file reference. */
+	smp_store_release(&of->priv, NULL);
+	psi_trigger_destroy(t);
 }
 #endif /* CONFIG_PSI */
 
@@ -3687,6 +3704,30 @@ static struct kernfs_ops cgroup_kf_ops = {
 };
 
 /*
+ * Do not advertise a release callback for cftypes without one. A no-op
+ * release can make kernfs drain wait on a writer's of->mutex while that
+ * writer is waiting on cgroup_mutex.
+ */
+static struct kernfs_ops cgroup_kf_single_ops_no_release = {
+	.atomic_write_len	= PAGE_SIZE,
+	.open			= cgroup_file_open,
+	.write			= cgroup_file_write,
+	.poll			= cgroup_file_poll,
+	.seq_show		= cgroup_seqfile_show,
+};
+
+static struct kernfs_ops cgroup_kf_ops_no_release = {
+	.atomic_write_len	= PAGE_SIZE,
+	.open			= cgroup_file_open,
+	.write			= cgroup_file_write,
+	.poll			= cgroup_file_poll,
+	.seq_start		= cgroup_seqfile_start,
+	.seq_next		= cgroup_seqfile_next,
+	.seq_stop		= cgroup_seqfile_stop,
+	.seq_show		= cgroup_seqfile_show,
+};
+
+/*
  * cgroup_rename - Only allow simple rename of directories in place.
  */
 static int cgroup_rename(struct kernfs_node *kn, struct kernfs_node *new_parent,
@@ -3757,9 +3798,18 @@ static int cgroup_add_file(struct cgroup_subsys_state *css, struct cgroup *cgrp,
 #ifdef CONFIG_DEBUG_LOCK_ALLOC
 	key = &cft->lockdep_key;
 #endif
-	kn = __kernfs_create_file(cgrp->kn, cgroup_file_name(cgrp, cft, name),
-				  cgroup_file_mode(cft), 0, cft->kf_ops, cft,
-				  NULL, false, key);
+#ifdef CONFIG_PSI
+	if (cft->poll == cgroup_pressure_poll)
+		kn = __kernfs_create_file_poll(cgrp->kn,
+				cgroup_file_name(cgrp, cft, name),
+				cgroup_file_mode(cft), 0, cft->kf_ops, cft,
+				NULL, false, key);
+	else
+#endif
+		kn = __kernfs_create_file(cgrp->kn,
+				cgroup_file_name(cgrp, cft, name),
+				cgroup_file_mode(cft), 0, cft->kf_ops, cft,
+				NULL, false, key);
 	if (IS_ERR(kn))
 		return PTR_ERR(kn);
 
@@ -3883,9 +3933,11 @@ static int cgroup_init_cftypes(struct cgroup_subsys *ss, struct cftype *cfts)
 		WARN_ON(cft->ss || cft->kf_ops);
 
 		if (cft->seq_start)
-			kf_ops = &cgroup_kf_ops;
+			kf_ops = cft->release ? &cgroup_kf_ops :
+					      &cgroup_kf_ops_no_release;
 		else
-			kf_ops = &cgroup_kf_single_ops;
+			kf_ops = cft->release ? &cgroup_kf_single_ops :
+					      &cgroup_kf_single_ops_no_release;
 
 		/*
 		 * Ugh... if @cft wants a custom max_write_len, we need to
@@ -5421,6 +5473,8 @@ static struct cgroup *cgroup_create(struct cgroup *parent)
 
 	ret = cgroup_bpf_inherit(cgrp);
 	if (ret) {
+		if (cgroup_on_dfl(cgrp))
+			psi_cgroup_free(cgrp);
 		cgroup_idr_remove(&root->cgroup_idr, cgrp->id);
 		goto out_cancel_ref;
 	}

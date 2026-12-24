@@ -177,6 +177,13 @@ static struct psi_group psi_system = {
 	.pcpu = &system_group_pcpu,
 };
 
+/*
+ * Serialize slow trigger operations across groups so shared poll work
+ * cannot be reinitialized until the retiring worker is gone.
+ * The worker and scheduler paths never acquire this mutex.
+ */
+static DEFINE_MUTEX(psi_trigger_lifecycle_lock);
+
 static void psi_avgs_work(struct work_struct *work);
 
 static void group_init(struct psi_group *group)
@@ -451,6 +458,28 @@ static void window_reset(struct psi_window *win, u64 now, u64 value,
 	win->prev_growth = prev_growth;
 }
 
+/* Exact floor(prev_growth * remaining / size) for windows up to 10s. */
+static u64 window_interpolate(u64 prev_growth, u64 remaining, u64 size)
+{
+	u64 whole, rem, high, frac_rem;
+
+	if (!prev_growth || !remaining)
+		return 0;
+	if (remaining == size)
+		return prev_growth;
+	if (prev_growth <= U32_MAX && remaining <= U32_MAX)
+		return div64_u64(prev_growth * remaining, size);
+
+	/*
+	 * Divide first, then split the remainder product into radix-65536
+	 * limbs. Both partial products fit u64 for size <= 10s in ns.
+	 */
+	whole = div64_u64_rem(prev_growth, size, &rem);
+	high = div64_u64_rem(rem * (remaining >> 16), size, &frac_rem);
+	return whole * remaining + (high << 16) +
+		div64_u64((frac_rem << 16) + rem * (remaining & 0xffff), size);
+}
+
 /*
  * PSI growth tracking window update and growth calculation routine.
  *
@@ -462,10 +491,12 @@ static void window_reset(struct psi_window *win, u64 now, u64 value,
  * positive direction and over relatively small window sizes the growth
  * is close to linear.
  */
-static u64 window_update(struct psi_window *win, u64 now, u64 value)
+static bool window_update(struct psi_window *win, u64 now, u64 value,
+			  u64 threshold)
 {
 	u64 elapsed;
 	u64 growth;
+	u64 remaining;
 
 	elapsed = now - win->start_time;
 	growth = value - win->start_value;
@@ -476,28 +507,45 @@ static u64 window_update(struct psi_window *win, u64 now, u64 value)
 	 * win->prev_growth is then used to interpolate additional
 	 * growth from the previous window assuming it was linear.
 	 */
-	if (elapsed > win->size)
+	if (elapsed > win->size) {
 		window_reset(win, now, value, growth);
-	else {
-		u32 remaining;
-
-		remaining = win->size - elapsed;
-		growth += div64_u64(win->prev_growth * remaining, win->size);
+		return growth >= threshold;
 	}
 
-	return growth;
+	/* Compare the estimated sum without overflowing the addition. */
+	remaining = win->size - elapsed;
+	if (growth >= threshold)
+		return true;
+	return window_interpolate(win->prev_growth, remaining, win->size) >=
+		threshold - growth;
 }
 
 static void init_triggers(struct psi_group *group, u64 now)
 {
 	struct psi_trigger *t;
 
-	list_for_each_entry(t, &group->triggers, node)
+	list_for_each_entry(t, &group->triggers, node) {
 		window_reset(&t->win, now,
 				group->total[PSI_POLL][t->state], 0);
+		t->window_initialized = true;
+	}
 	memcpy(group->polling_total, group->total[PSI_POLL],
 		   sizeof(group->polling_total));
 	group->polling_next_update = now + group->poll_min_period;
+}
+
+static void init_pending_triggers(struct psi_group *group, u64 now)
+{
+	struct psi_trigger *t;
+
+	/* Newly added triggers form a prefix at the head of the list. */
+	list_for_each_entry(t, &group->triggers, node) {
+		if (t->window_initialized)
+			break;
+		window_reset(&t->win, now,
+				group->total[PSI_POLL][t->state], 0);
+		t->window_initialized = true;
+	}
 }
 
 static u64 update_triggers(struct psi_group *group, u64 now)
@@ -511,8 +559,6 @@ static u64 update_triggers(struct psi_group *group, u64 now)
 	 * watchers know when their specified thresholds are exceeded.
 	 */
 	list_for_each_entry(t, &group->triggers, node) {
-		u64 growth;
-
 		/* Check for stall activity */
 		if (group->polling_total[t->state] == total[t->state])
 			continue;
@@ -526,8 +572,7 @@ static u64 update_triggers(struct psi_group *group, u64 now)
 		new_stall = true;
 
 		/* Calculate growth since last update */
-		growth = window_update(&t->win, now, total[t->state]);
-		if (growth < t->threshold)
+		if (!window_update(&t->win, now, total[t->state], t->threshold))
 			continue;
 
 		/* Limit event signaling to once per window */
@@ -536,7 +581,7 @@ static u64 update_triggers(struct psi_group *group, u64 now)
 
 		/* Generate an event */
 		if (cmpxchg(&t->event, 0, 1) == 0)
-			wake_up_interruptible(&t->event_wait);
+			wake_up_interruptible(t->poll_wait);
 		t->last_event_time = now;
 	}
 
@@ -612,6 +657,8 @@ static void psi_poll_work(struct kthread_work *work)
 		group->polling_next_update = ULLONG_MAX;
 		goto out;
 	}
+
+	init_pending_triggers(group, now);
 
 	if (now >= group->polling_next_update)
 		group->polling_next_update = update_triggers(group, now);
@@ -1004,7 +1051,8 @@ static int psi_cpu_open(struct inode *inode, struct file *file)
 }
 
 struct psi_trigger *psi_trigger_create(struct psi_group *group,
-			char *buf, size_t nbytes, enum psi_res res)
+			char *buf, size_t nbytes, enum psi_res res,
+			wait_queue_head_t *poll_wait)
 {
 	struct psi_trigger *t;
 	enum psi_states state;
@@ -1041,11 +1089,14 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group,
 	t->threshold = threshold_us * NSEC_PER_USEC;
 	t->win.size = window_us * NSEC_PER_USEC;
 	window_reset(&t->win, 0, 0, 0);
+	t->window_initialized = false;
 
 	t->event = 0;
 	t->last_event_time = 0;
 	init_waitqueue_head(&t->event_wait);
+	t->poll_wait = poll_wait ?: &t->event_wait;
 
+	mutex_lock(&psi_trigger_lifecycle_lock);
 	mutex_lock(&group->trigger_lock);
 
 	if (!rcu_access_pointer(group->poll_kworker)) {
@@ -1058,6 +1109,7 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group,
 		if (IS_ERR(kworker)) {
 			kfree(t);
 			mutex_unlock(&group->trigger_lock);
+			mutex_unlock(&psi_trigger_lifecycle_lock);
 			return ERR_CAST(kworker);
 		}
 		sched_setscheduler_nocheck(kworker->task, SCHED_FIFO, &param);
@@ -1073,6 +1125,7 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group,
 	group->poll_states |= (1 << t->state);
 
 	mutex_unlock(&group->trigger_lock);
+	mutex_unlock(&psi_trigger_lifecycle_lock);
 
 	return t;
 }
@@ -1094,8 +1147,9 @@ void psi_trigger_destroy(struct psi_trigger *t)
 	 * Wakeup waiters to stop polling. Can happen if cgroup is deleted
 	 * from under a polling process.
 	 */
-	wake_up_interruptible(&t->event_wait);
+	wake_up_interruptible(t->poll_wait);
 
+	mutex_lock(&psi_trigger_lifecycle_lock);
 	mutex_lock(&group->trigger_lock);
 
 	if (!list_empty(&t->node)) {
@@ -1146,6 +1200,7 @@ void psi_trigger_destroy(struct psi_trigger *t)
 		kthread_destroy_worker(kworker_to_destroy);
 	}
 	kfree(t);
+	mutex_unlock(&psi_trigger_lifecycle_lock);
 }
 
 unsigned int psi_trigger_poll(void **trigger_ptr, struct file *file,
@@ -1161,7 +1216,7 @@ unsigned int psi_trigger_poll(void **trigger_ptr, struct file *file,
 	if (!t)
 		return DEFAULT_POLLMASK | POLLERR | POLLPRI;
 
-	poll_wait(file, &t->event_wait, wait);
+	poll_wait(file, t->poll_wait, wait);
 
 	if (cmpxchg(&t->event, 1, 0) == 1)
 		ret |= POLLPRI;
@@ -1200,7 +1255,7 @@ static ssize_t psi_write(struct file *file, const char __user *user_buf,
 		return -EBUSY;
 	}
 
-	new = psi_trigger_create(&psi_system, buf, nbytes, res);
+	new = psi_trigger_create(&psi_system, buf, nbytes, res, NULL);
 	if (IS_ERR(new)) {
 		mutex_unlock(&seq->lock);
 		return PTR_ERR(new);
