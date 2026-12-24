@@ -26,14 +26,17 @@
 
 #include <linux/file.h>
 #include <linux/err.h>
+#include <linux/export.h>
 #include <linux/scatterlist.h>
 #include <linux/list.h>
 #include <linux/dma-mapping.h>
 #include <linux/fs.h>
 
 struct device;
+struct module;
 struct dma_buf;
 struct dma_buf_attachment;
+struct reservation_object;
 
 /**
  * struct dma_buf_ops - operations possible on struct dma_buf
@@ -115,6 +118,8 @@ struct dma_buf_ops {
  * @exp_name: name of the exporter; useful for debugging.
  * @list_node: node for dma_buf accounting and debugging.
  * @priv: exporter specific private data for this buffer object.
+ * @resv: reservation linked to this export, valid while a dma_buf reference
+ *	  is held. Do not assign to this pointer after publication.
  */
 struct dma_buf {
 	size_t size;
@@ -128,6 +133,7 @@ struct dma_buf {
 	const char *exp_name;
 	struct list_head list_node;
 	void *priv;
+	struct reservation_object *resv;
 };
 
 /**
@@ -147,6 +153,61 @@ struct dma_buf_attachment {
 	struct list_head node;
 	void *priv;
 };
+
+#ifdef CONFIG_DMABUF_HEAPS_SYSTEM
+/**
+ * struct dma_buf_full_sync_ops - qualified full-buffer CPU synchronization
+ * @begin: prepare entire buffer for CPU access, returning real errno
+ * @end: complete entire buffer CPU access, returning real errno
+ *
+ * Both callbacks must be provided together. The core waits on the export's
+ * reservation before START. The exporter owns cache coherency and must
+ * validate DMA mapping compatibility before modifying cache state. The
+ * callbacks are immutable for the export lifetime. A qualified exporter
+ * also must retain backing if release detects an outstanding live vmap
+ * (violated caller reference contract); it cannot infer device quiescence.
+ * This exception to the old vmap BUG_ON does not repair a dangling caller.
+ */
+struct dma_buf_full_sync_ops {
+	int (*begin)(struct dma_buf *, enum dma_data_direction);
+	int (*end)(struct dma_buf *, enum dma_data_direction);
+};
+#endif
+
+/**
+ * struct dma_buf_export_info - explicit export ownership and metadata
+ * @exp_name: name of exporter (must outlive export)
+ * @owner: module implementing the exporter; NULL for built-in code
+ * @ops: exporter buffer operations
+ * @size: size of buffer
+ * @flags: file mode flags
+ * @resv: initialized external reservation, or NULL for a wrapper-owned one
+ * @priv: exporter-specific private data
+ * @full_sync_ops: optional paired full-buffer callbacks (system heap config)
+ *
+ * An external reservation is not owned by the core. The exporter must hold
+ * its backing reference until its release callback and ensure that no users
+ * of that reservation survive its eventual destruction.
+ */
+struct dma_buf_export_info {
+	const char *exp_name;
+	struct module *owner;
+	const struct dma_buf_ops *ops;
+	size_t size;
+	int flags;
+	struct reservation_object *resv;
+	void *priv;
+#ifdef CONFIG_DMABUF_HEAPS_SYSTEM
+	const struct dma_buf_full_sync_ops *full_sync_ops;
+#endif
+};
+
+#define DEFINE_DMA_BUF_EXPORT_INFO(a) \
+	struct dma_buf_export_info a = { .exp_name = KBUILD_MODNAME, \
+					 .owner = THIS_MODULE }
+
+struct dma_buf *dma_buf_export_with_info(
+				const struct dma_buf_export_info *exp_info);
 
 /**
  * get_dma_buf - convenience wrapper for get_file.
