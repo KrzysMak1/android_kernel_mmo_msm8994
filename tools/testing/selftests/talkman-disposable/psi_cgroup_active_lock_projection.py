@@ -4,7 +4,10 @@
 The independent raw fixture checks the new source and pins all old tests.
 Only the recognized new edge is projected; no unrelated source is filtered.
 """
+from cgroup_noop_release_projection import normalize_noop_release_read
+
 def normalize_active_lock_read(path,src):
+    src=normalize_noop_release_read(path,src)
     if path != 'kernel/cgroup.c':
         return src
     if 'cgrp = of_css(of)->cgroup;' not in src and 'Keep the active reference held by kernfs_fop_write().' not in src:

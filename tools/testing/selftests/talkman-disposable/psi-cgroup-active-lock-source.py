@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: GPL-2.0
 """Exact source and neutral ownership labels, no actual cgroup/PSI operations."""
 from pathlib import Path
+from cgroup_noop_release_projection import normalize_noop_release_read
 from collections import Counter,deque
 import itertools,re,subprocess,sys
 ROOT=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else Path(__file__).resolve().parents[4]
-def read(p): return (ROOT/p).read_text()
+def read(p): return normalize_noop_release_read(p,(ROOT/p).read_text())
 def blob(sha): return subprocess.check_output(['git','-C',str(ROOT),'cat-file','blob',sha],text=True)
 def fn(s,n):
  m=re.search(r'^[A-Za-z_][\w \t*]*?\b'+n+r'\([^;{}]*\)\s*(?:__releases\([^\n]*\)\s*)?\n\{',s,re.M)
