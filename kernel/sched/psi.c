@@ -458,6 +458,28 @@ static void window_reset(struct psi_window *win, u64 now, u64 value,
 	win->prev_growth = prev_growth;
 }
 
+/* Exact floor(prev_growth * remaining / size) for windows up to 10s. */
+static u64 window_interpolate(u64 prev_growth, u64 remaining, u64 size)
+{
+	u64 whole, rem, high, frac_rem;
+
+	if (!prev_growth || !remaining)
+		return 0;
+	if (remaining == size)
+		return prev_growth;
+	if (prev_growth <= U32_MAX && remaining <= U32_MAX)
+		return div64_u64(prev_growth * remaining, size);
+
+	/*
+	 * Divide first, then split the remainder product into radix-65536
+	 * limbs. Both partial products fit u64 for size <= 10s in ns.
+	 */
+	whole = div64_u64_rem(prev_growth, size, &rem);
+	high = div64_u64_rem(rem * (remaining >> 16), size, &frac_rem);
+	return whole * remaining + (high << 16) +
+		div64_u64((frac_rem << 16) + rem * (remaining & 0xffff), size);
+}
+
 /*
  * PSI growth tracking window update and growth calculation routine.
  *
@@ -469,10 +491,12 @@ static void window_reset(struct psi_window *win, u64 now, u64 value,
  * positive direction and over relatively small window sizes the growth
  * is close to linear.
  */
-static u64 window_update(struct psi_window *win, u64 now, u64 value)
+static bool window_update(struct psi_window *win, u64 now, u64 value,
+			  u64 threshold)
 {
 	u64 elapsed;
 	u64 growth;
+	u64 remaining;
 
 	elapsed = now - win->start_time;
 	growth = value - win->start_value;
@@ -483,16 +507,17 @@ static u64 window_update(struct psi_window *win, u64 now, u64 value)
 	 * win->prev_growth is then used to interpolate additional
 	 * growth from the previous window assuming it was linear.
 	 */
-	if (elapsed > win->size)
+	if (elapsed > win->size) {
 		window_reset(win, now, value, growth);
-	else {
-		u32 remaining;
-
-		remaining = win->size - elapsed;
-		growth += div64_u64(win->prev_growth * remaining, win->size);
+		return growth >= threshold;
 	}
 
-	return growth;
+	/* Compare the estimated sum without overflowing the addition. */
+	remaining = win->size - elapsed;
+	if (growth >= threshold)
+		return true;
+	return window_interpolate(win->prev_growth, remaining, win->size) >=
+		threshold - growth;
 }
 
 static void init_triggers(struct psi_group *group, u64 now)
@@ -534,8 +559,6 @@ static u64 update_triggers(struct psi_group *group, u64 now)
 	 * watchers know when their specified thresholds are exceeded.
 	 */
 	list_for_each_entry(t, &group->triggers, node) {
-		u64 growth;
-
 		/* Check for stall activity */
 		if (group->polling_total[t->state] == total[t->state])
 			continue;
@@ -549,8 +572,7 @@ static u64 update_triggers(struct psi_group *group, u64 now)
 		new_stall = true;
 
 		/* Calculate growth since last update */
-		growth = window_update(&t->win, now, total[t->state]);
-		if (growth < t->threshold)
+		if (!window_update(&t->win, now, total[t->state], t->threshold))
 			continue;
 
 		/* Limit event signaling to once per window */

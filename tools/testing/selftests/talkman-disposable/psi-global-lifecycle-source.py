@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0
 """Neutral source and abstract ownership order checks; no PSI/process/worker operations."""
 from pathlib import Path
+from psi_window_arithmetic_projection import normalize_arithmetic_source
 import itertools,re,subprocess,sys
 ROOT=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else Path(__file__).resolve().parents[4]
 def read(p): return (ROOT/p).read_text()
@@ -12,6 +13,7 @@ def fn(s,n):
  return s[m.start():s.index('\n}',m.end())+2]
 def cp(s): return re.sub(r'\s+','',re.sub(r'/\*.*?\*/','',s,flags=re.S))
 src=read('kernel/sched/psi.c'); old=blob('76e6313c77376fcbc58481ae425cfe41bd2c59b6')
+src=normalize_arithmetic_source(src)
 hdr=read('include/linux/psi_types.h'); oldhdr=blob('0023052eab23f8e9a7b68fbb49245417b4a297b4')
 # Exact inverse projection of the later private trigger baseline fix.
 # Retain every original lifecycle assertion on the normalized source; the
