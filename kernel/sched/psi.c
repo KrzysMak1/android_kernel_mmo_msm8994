@@ -581,7 +581,7 @@ static u64 update_triggers(struct psi_group *group, u64 now)
 
 		/* Generate an event */
 		if (cmpxchg(&t->event, 0, 1) == 0)
-			wake_up_interruptible(&t->event_wait);
+			wake_up_interruptible(t->poll_wait);
 		t->last_event_time = now;
 	}
 
@@ -1051,7 +1051,8 @@ static int psi_cpu_open(struct inode *inode, struct file *file)
 }
 
 struct psi_trigger *psi_trigger_create(struct psi_group *group,
-			char *buf, size_t nbytes, enum psi_res res)
+			char *buf, size_t nbytes, enum psi_res res,
+			wait_queue_head_t *poll_wait)
 {
 	struct psi_trigger *t;
 	enum psi_states state;
@@ -1093,6 +1094,7 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group,
 	t->event = 0;
 	t->last_event_time = 0;
 	init_waitqueue_head(&t->event_wait);
+	t->poll_wait = poll_wait ?: &t->event_wait;
 
 	mutex_lock(&psi_trigger_lifecycle_lock);
 	mutex_lock(&group->trigger_lock);
@@ -1145,7 +1147,7 @@ void psi_trigger_destroy(struct psi_trigger *t)
 	 * Wakeup waiters to stop polling. Can happen if cgroup is deleted
 	 * from under a polling process.
 	 */
-	wake_up_interruptible(&t->event_wait);
+	wake_up_interruptible(t->poll_wait);
 
 	mutex_lock(&psi_trigger_lifecycle_lock);
 	mutex_lock(&group->trigger_lock);
@@ -1214,7 +1216,7 @@ unsigned int psi_trigger_poll(void **trigger_ptr, struct file *file,
 	if (!t)
 		return DEFAULT_POLLMASK | POLLERR | POLLPRI;
 
-	poll_wait(file, &t->event_wait, wait);
+	poll_wait(file, t->poll_wait, wait);
 
 	if (cmpxchg(&t->event, 1, 0) == 1)
 		ret |= POLLPRI;
@@ -1253,7 +1255,7 @@ static ssize_t psi_write(struct file *file, const char __user *user_buf,
 		return -EBUSY;
 	}
 
-	new = psi_trigger_create(&psi_system, buf, nbytes, res);
+	new = psi_trigger_create(&psi_system, buf, nbytes, res, NULL);
 	if (IS_ERR(new)) {
 		mutex_unlock(&seq->lock);
 		return PTR_ERR(new);
