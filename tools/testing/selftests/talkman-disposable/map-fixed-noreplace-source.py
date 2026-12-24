@@ -44,7 +44,7 @@ wrapper=fn(mm,'mmap_region')
 nom=fn(nommu,'do_mmap_pgoff'); oldnom=fn(oldnommu,'do_mmap_pgoff')
 kg=fn(kgsl,'kgsl_get_unmapped_area'); oldkg=fn(oldkgsl,'kgsl_get_unmapped_area')
 assert dom and olddom and area and oldarea and oldregion and wrapper and nom and oldnom and kg and oldkg
-flag='boolnoreplace=flags&MAP_FIXED_NOREPLACE;'
+flag='boolnoreplace=IS_ENABLED(CONFIG_TALKMAN_MAP_FIXED_NOREPLACE)&&(flags&MAP_FIXED_NOREPLACE);'
 addr_decl='unsignedlongrequested_addr;'
 off='if(noreplace&&!IS_ENABLED(CONFIG_TALKMAN_MAP_FIXED_NOREPLACE))return-EOPNOTSUPP;'
 force='if(noreplace)flags|=MAP_FIXED;'
@@ -57,13 +57,12 @@ region_sig='staticunsignedlong__mmap_region(structfile*file,unsignedlongaddr,uns
 old_region_sig='unsignedlongmmap_region(structfile*file,unsignedlongaddr,unsignedlonglen,vm_flags_tvm_flags,unsignedlongpgoff)'
 legacy_region=old_region_sig+'{return__mmap_region(file,addr,len,vm_flags,pgoff,false);}'
 no_unmap='if(noreplace)return-EEXIST;'
-nomoff='if(flags&MAP_FIXED_NOREPLACE)return-EOPNOTSUPP;'
 kg_validate='ret=get_unmapped_area(NULL,addr,len,pgoff,flags);if(!ret||IS_ERR_VALUE(ret))gotoput;'
 kg_check=('if(IS_ENABLED(CONFIG_TALKMAN_MAP_FIXED_NOREPLACE)&&(flags&MAP_FIXED_NOREPLACE)){'
           'if(ret!=addr){ret=-EINVAL;gotoput;}'
           'if(find_vma_intersection(current->mm,addr,addr+len)){ret=-EEXIST;gotoput;}}')
 kg_map='ret_val=kgsl_check_gpu_addr_collision(private,entry,addr,len,0,0,0);'
-normalized_dom=(dom.replace(flag,'',1).replace(addr_decl,'',1).replace(off,'',1).replace(force,'',1)
+normalized_dom=(dom.replace(flag,'',1).replace(addr_decl,'',1).replace(force,'',1)
     .replace(requested,'',1).replace(collision,'',1)
     .replace(region_call,'addr=mmap_region(file,addr,len,vm_flags,pgoff);',1))
 normalized_region=(region.replace(region_sig,old_region_sig,1)
@@ -83,13 +82,16 @@ immutable={
  'drivers/android/binder.c':'f1ad735e0fc6e79eac5a74a88463b82103f37f98',
  'arch/arm/include/uapi/asm/mman.h':'41f99c573b93c918843ccbcd50ea2640bcb5e3ac',
 }
+# Preserve the earlier exact unrelated freezer option as well as this
+# fixture's originally pinned Kconfig. This is not a broad allowlist.
+freezer_delta='config TALKMAN_CGROUP_V2_FREEZER\n\tbool "Talkman cgroup v2 freezer and cgroup.kill"\n\tdefault n\n\thelp\n\t  Add cgroup.freeze, cgroup.kill and the "frozen" key of\n\t  cgroup.events to the default (v2) hierarchy, as used by the\n\t  process management of current Android releases. The cgroup v1\n\t  freezer is not changed.\n\n\t  Say N if userspace does not require it.\n\n'
 checks={
  'canonical-native-compat-and-independent-arch-uapi':all(constant_matches(p,v) for p,(_,v) in headers.items()),
  'no-other-uapi-flag-change':all(re.sub(r'^#define\s+MAP_FIXED_NOREPLACE[^\n]*\n','',read(p),flags=re.M)==blob(sha) for p,(sha,_) in headers.items()),
- 'only-added-kconfig-option': bool(section and config.replace(section.group(0)+'\n','',1)==oldconfig),
+ 'only-added-kconfig-option': bool(section and config.count(freezer_delta)==1 and config.replace(freezer_delta,'',1).replace(section.group(0)+'\n','',1)==oldconfig),
  'target-limited-default-off-option':bool(section and 'depends on ARM64 && MMU && !ARM64_64K_PAGES && !HUGETLBFS' in section.group(1) and 'default n' in section.group(1) and 'CONFIG_TALKMAN_MAP_FIXED_NOREPLACE=y' not in read('arch/arm64/configs/mmo_defconfig')),
- 'disabled-mm-reject-before-any-area-selection':flag in dom and off in dom and dom.index(off)<dom.index(getarea),
- 'nommu-explicit-reject-before-validation':nomoff in nom and nom.index(nomoff)<nom.index('validate_mmap_request(') and nom.replace(nomoff,'',1)==oldnom,
+ 'disabled-mm-retains-old-hint-policy':flag in dom and off not in dom and normalized_dom==olddom and 'disabled the flag is ignored (ordinary mmap semantics)' in section.group(1),
+ 'nommu-unchanged-legacy-policy':nommu==oldnommu and 'MAP_FIXED_NOREPLACE' not in nom,
  'fixed-address-internal-before-rounding':force+'if(!(flags&MAP_FIXED))addr=round_hint_to_min(addr);' in dom,
  'original-request-after-existing-length-and-offset-validation':requested+getarea+collision in dom,
  'half-open-exact-range-after-real-area-validation':collision in dom and 'if(vma&&end_addr<=vma->vm_start)vma=NULL;' in compact(read('include/linux/mm.h')),
@@ -148,12 +150,9 @@ for width in (32,39):
 # are hypothetical outcomes, not a simulator of graphics/CPU memory.
 # An unexpected second overlap tests the defensive CPU guard, not a claim
 # that the selected locked path could actually acquire an overlapping VMA.
-paths=0
-for enabled, flag, fixed, area_ok, relocated, collision, second_overlap in product((False,True),repeat=7):
+def path_sequence(enabled,flag,fixed,area_ok,relocated,collision,second_overlap):
     noreplace=flag and enabled
-    if flag and not enabled:
-        sequence=['unsupported']
-    elif not area_ok:
+    if not area_ok:
         sequence=['existing-validation-error']
     elif noreplace and relocated:
         sequence=['validated','reject-other-area']
@@ -167,9 +166,22 @@ for enabled, flag, fixed, area_ok, relocated, collision, second_overlap in produ
             sequence+=['old-replace-label']
         else:
             sequence+=['old-map-label']
-    if flag: assert 'old-replace-label' not in sequence
-    if flag and (not enabled or not area_ok or relocated or collision):
+    return sequence
+
+paths=0
+for enabled, flag, fixed, area_ok, relocated, collision, second_overlap in product((False,True),repeat=7):
+    noreplace=flag and enabled
+    sequence=path_sequence(enabled,flag,fixed,area_ok,relocated,collision,second_overlap)
+    if noreplace: assert 'old-replace-label' not in sequence
+    if noreplace and (not area_ok or relocated or collision):
         assert 'gpu-branch-label' not in sequence
+    if flag and not enabled:
+        # Unknown-bit behavior: identical to the legacy mapping request.
+        # An explicit MAP_FIXED still carries the old destructive contract.
+        assert sequence==path_sequence(False,False,fixed,area_ok,relocated,collision,second_overlap)
+        if area_ok and fixed and (collision or second_overlap):
+            assert 'old-replace-label' in sequence
+        if not fixed: assert 'old-replace-label' not in sequence
     paths+=1
 print(f'PASS: {cases} pure integer native/compat alignment/size/intersection cases; {paths} symbolic path order combinations.')
 print('Source contracts and scalar math only; no runtime or mapping operation.')

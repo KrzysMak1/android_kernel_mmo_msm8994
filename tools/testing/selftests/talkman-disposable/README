@@ -46,3 +46,22 @@ also passed on the earlier #14/#15 integrated image.
 
 These tests do not establish readiness of all Binder commands, Android
 init, Android policy, an Android 17 boot, or any device hardware.
+
+Owner-current cgroup and PSI source fixtures
+-----------------------------------------
+For the exact owner baseline dce19c6e494a80ff8dc3f4f1202c44fe2e1924eb
+or a candidate with its six cgroup/PSI source files unchanged, use:
+
+  python3 -B tools/testing/selftests/talkman-disposable/owner-cgroup-legacy-projection-source.py .
+
+Have both the owner baseline and historical review
+661287340927de0b0063c9440070f89b229c1ac6 available in the local Git
+object database (including the original fixture-pinned ancestors).
+This wrapper first requires the exact owner source and known delta,
+checks the actual owner structural invariants, then runs the nine
+unmodified historical fixtures against the exact verified inverse.
+The direct historical fixtures are intentionally pinned to the earlier
+tree, not the current owner implementation. Their projected results
+must not be reported as current kernel execution or hardware validation.
+The wrapper performs no kernel, scheduler, signal, mount or cgroup
+operation. It rejects unrecognized source or fixture changes.
