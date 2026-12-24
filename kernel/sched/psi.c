@@ -499,12 +499,28 @@ static void init_triggers(struct psi_group *group, u64 now)
 {
 	struct psi_trigger *t;
 
-	list_for_each_entry(t, &group->triggers, node)
+	list_for_each_entry(t, &group->triggers, node) {
 		window_reset(&t->win, now,
 				group->total[PSI_POLL][t->state], 0);
+		t->window_initialized = true;
+	}
 	memcpy(group->polling_total, group->total[PSI_POLL],
 		   sizeof(group->polling_total));
 	group->polling_next_update = now + group->poll_min_period;
+}
+
+static void init_pending_triggers(struct psi_group *group, u64 now)
+{
+	struct psi_trigger *t;
+
+	/* Newly added triggers form a prefix at the head of the list. */
+	list_for_each_entry(t, &group->triggers, node) {
+		if (t->window_initialized)
+			break;
+		window_reset(&t->win, now,
+				group->total[PSI_POLL][t->state], 0);
+		t->window_initialized = true;
+	}
 }
 
 static u64 update_triggers(struct psi_group *group, u64 now)
@@ -619,6 +635,8 @@ static void psi_poll_work(struct kthread_work *work)
 		group->polling_next_update = ULLONG_MAX;
 		goto out;
 	}
+
+	init_pending_triggers(group, now);
 
 	if (now >= group->polling_next_update)
 		group->polling_next_update = update_triggers(group, now);
@@ -1048,6 +1066,7 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group,
 	t->threshold = threshold_us * NSEC_PER_USEC;
 	t->win.size = window_us * NSEC_PER_USEC;
 	window_reset(&t->win, 0, 0, 0);
+	t->window_initialized = false;
 
 	t->event = 0;
 	t->last_event_time = 0;
