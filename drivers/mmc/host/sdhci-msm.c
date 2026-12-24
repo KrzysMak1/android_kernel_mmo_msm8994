@@ -2157,8 +2157,12 @@ static int sdhci_msm_setup_vreg(struct sdhci_msm_pltfm_data *pdata,
 				ret = sdhci_msm_vreg_enable(vreg_table[i]);
 			else
 				ret = sdhci_msm_vreg_disable(vreg_table[i]);
-			if (ret)
+			if (ret) {
+				/* VDD may already be off despite a later failure. */
+				if (!enable)
+					sdhci_msm_vdd_note_off(curr_slot);
 				goto out;
+			}
 		}
 	}
 
