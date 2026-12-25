@@ -1000,6 +1000,10 @@ enum {
 	SBI_POR_DOING,				/* recovery is doing or not */
 	SBI_NEED_SB_WRITE,			/* need to recover superblock */
 	SBI_NEED_CP,				/* need to checkpoint */
+#ifdef CONFIG_QUOTA
+	SBI_QUOTA_NEED_FLUSH,			/* hidden quota work pending */
+	SBI_QUOTA_NEED_REPAIR,			/* sticky hidden quota repair state */
+#endif
 };
 
 enum {
@@ -1172,6 +1176,8 @@ struct f2fs_sb_info {
 	nid_t hidden_quota_nid[MAXQUOTAS];
 	/* Additive dirty-page count for the validated hidden system files. */
 	atomic_t hidden_quota_dirty_pages;
+	/* Future checkpoint only takes the writer with a trylock. */
+	struct rw_semaphore hidden_quota_sem;
 #endif
 };
 
@@ -1415,6 +1421,56 @@ static inline void clear_ckpt_flags(struct f2fs_sb_info *sbi, unsigned int f)
 	__clear_ckpt_flags(F2FS_CKPT(sbi), f);
 	spin_unlock_irqrestore(&sbi->cp_lock, flags);
 }
+
+#ifdef CONFIG_QUOTA
+static inline bool f2fs_has_hidden_quota_identity(struct f2fs_sb_info *sbi)
+{
+	return sbi->hidden_quota_nid[USRQUOTA] &&
+		sbi->hidden_quota_nid[GRPQUOTA];
+}
+
+static inline void f2fs_hidden_quota_mark_pending(struct f2fs_sb_info *sbi)
+{
+	set_sbi_flag(sbi, SBI_QUOTA_NEED_FLUSH);
+	smp_mb__after_atomic();
+	set_sbi_flag(sbi, SBI_IS_DIRTY);
+}
+
+static inline void f2fs_hidden_quota_mark_repair(struct f2fs_sb_info *sbi)
+{
+	set_sbi_flag(sbi, SBI_QUOTA_NEED_REPAIR);
+	smp_mb__after_atomic();
+	set_sbi_flag(sbi, SBI_IS_DIRTY);
+}
+
+static inline void f2fs_restore_hidden_quota_repair(struct f2fs_sb_info *sbi)
+{
+	if (is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG))
+		set_sbi_flag(sbi, SBI_QUOTA_NEED_REPAIR);
+}
+
+/* Caller holds cp_lock. Do not clear a repair marker in this stage. */
+static inline void f2fs_update_hidden_quota_repair(struct f2fs_sb_info *sbi)
+{
+	if (f2fs_has_hidden_quota_identity(sbi) &&
+			is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR))
+		__set_ckpt_flags(F2FS_CKPT(sbi), CP_QUOTA_NEED_FSCK_FLAG);
+}
+
+/* Do not lose work or a repair notification during the CP dirty clear. */
+static inline void f2fs_redirty_hidden_quota(struct f2fs_sb_info *sbi)
+{
+	if (!f2fs_has_hidden_quota_identity(sbi))
+		return;
+
+	smp_mb__after_atomic();
+	if (is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) ||
+			atomic_read(&sbi->hidden_quota_dirty_pages) ||
+			(is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) &&
+			 !is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG)))
+		set_sbi_flag(sbi, SBI_IS_DIRTY);
+}
+#endif
 
 static inline void disable_nat_bits(struct f2fs_sb_info *sbi, bool lock)
 {
@@ -2466,6 +2522,7 @@ void f2fs_inode_synced(struct inode *inode);
 int f2fs_commit_super(struct f2fs_sb_info *sbi, bool recover);
 int f2fs_sync_fs(struct super_block *sb, int sync);
 #ifdef CONFIG_QUOTA
+extern const struct dquot_operations f2fs_hidden_quota_operations;
 struct inode *f2fs_grab_active_hidden_quota_inode(struct f2fs_sb_info *sbi,
 						int type);
 #endif
