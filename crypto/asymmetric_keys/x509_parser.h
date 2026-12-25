@@ -43,3 +43,11 @@ extern struct x509_certificate *x509_cert_parse(const void *data, size_t datalen
  */
 extern struct x509_certificate *x509_cert_parse_with_raw(const void *data,
 							size_t datalen);
+
+/*
+ * Verify the signature of a successfully parsed certificate against the
+ * supplied issuer's owned RSA DER. Keep the cert's original TBS/signature
+ * input alive until return. This does not establish certificate or key trust.
+ */
+int x509_verify_signature_raw(const struct x509_certificate *issuer,
+			      const struct x509_certificate *cert);
