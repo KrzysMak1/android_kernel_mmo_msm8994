@@ -259,6 +259,9 @@ next_op:
 			}
 		}
 		flags |= FLAG_MATCHED;
+		if (!(op & ASN1_OP_MATCH__ANY) && !(flags & FLAG_CONS) &&
+		    !(tag & ASN1_CONS_BIT))
+			flags |= FLAG_LAST_MATCHED;
 
 		len = data[dp++];
 		if (len > 0x7f) {
