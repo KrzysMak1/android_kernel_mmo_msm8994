@@ -923,6 +923,10 @@ static void default_options(struct f2fs_sb_info *sbi)
 #endif
 }
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+static int f2fs_remount_hidden_selected(struct super_block *sb, int *flags, char *data);
+#endif
+
 static int f2fs_remount(struct super_block *sb, int *flags, char *data)
 {
 	struct f2fs_sb_info *sbi = F2FS_SB(sb);
@@ -945,8 +949,13 @@ static int f2fs_remount(struct super_block *sb, int *flags, char *data)
 	active_logs = sbi->active_logs;
 
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
-	if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED))
-		return -EOPNOTSUPP;
+	if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED)) {
+		/* Project-clean initial/final ownership remains separate.
+		 * This live owner supports only the exact U/G provider. */
+		if (f2fs_hidden_quota_provider_mask(sbi) != F2FS_HIDDEN_QUOTA_MASK)
+			return -EOPNOTSUPP;
+		return f2fs_remount_hidden_selected(sb, flags, data);
+	}
 #endif
 
 	/* recover superblocks we couldn't write due to previous RO mount */
@@ -2017,6 +2026,9 @@ int f2fs_load_hidden_quotas_locked(struct f2fs_sb_info *sbi,
 	struct super_block *sb = sbi->sb;
 	struct quota_info *dqopt = sb_dqopt(sb);
 	bool por;
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	bool quiesced = false;
+#endif
 	unsigned int required;
 	int cnt, ret;
 
@@ -2045,6 +2057,16 @@ int f2fs_load_hidden_quotas_locked(struct f2fs_sb_info *sbi,
 		return -EBUSY;
 
 	por = is_sbi_flag_set(sbi, SBI_POR_DOING);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	if (!por && is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED)) {
+		lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+		if (required != F2FS_HIDDEN_QUOTA_MASK ||
+		    sbi->hidden_mount_phase != F2FS_HIDDEN_MOUNT_RO_OPENING ||
+		    !sb->s_readonly_remount)
+			return -EINVAL;
+		quiesced = true;
+	}
+#endif
 	if (por ? (sb->s_root || (sb->s_flags & MS_BORN)) :
 				(!sb->s_root || !(sb->s_flags & MS_BORN)))
 		return -EINVAL;
@@ -2114,7 +2136,13 @@ int f2fs_load_hidden_quotas_locked(struct f2fs_sb_info *sbi,
 
 		if (limits & (1U << cnt))
 			flags |= DQUOT_LIMITS_ENABLED;
-		ret = dquot_enable_sysfile_checked(state->held[cnt], cnt,
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (quiesced)
+			ret = dquot_enable_sysfile_checked_quiesced(state->held[cnt], cnt,
+							QFMT_VFS_V1, flags);
+		else
+#endif
+			ret = dquot_enable_sysfile_checked(state->held[cnt], cnt,
 							QFMT_VFS_V1, flags);
 		if (ret) {
 			f2fs_hidden_quota_mark_repair(sbi);
@@ -3415,6 +3443,299 @@ static void f2fs_put_hidden_selected_super(struct f2fs_sb_info *sbi)
 	/* No callback or allocation can now add entries or use stats. */
 	release_ino_entry(sbi, true);
 	f2fs_destroy_stats(sbi);
+}
+
+/*
+ * The live clean owner keeps its original options, and limits describe
+ * actual policy independently of mount flags. No option-change remounts
+ * or dirty recovery are admitted here.
+ */
+static bool f2fs_hidden_live_checkpoint_clean(struct f2fs_sb_info *sbi)
+{
+	return is_set_ckpt_flags(sbi, CP_UMOUNT_FLAG) &&
+		!is_set_ckpt_flags(sbi, CP_ORPHAN_PRESENT_FLAG) &&
+		!is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG) &&
+		!sbi->im[ORPHAN_INO].ino_num && !f2fs_cp_error(sbi) &&
+		!is_sbi_flag_set(sbi, SBI_NEED_FSCK) &&
+		!is_sbi_flag_set(sbi, SBI_IS_DIRTY) &&
+		!is_sbi_flag_set(sbi, SBI_NEED_CP) &&
+		!is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) &&
+		!f2fs_hidden_quota_cp_pending(sbi) &&
+		f2fs_hidden_por_cache_clean(sbi);
+}
+
+static bool f2fs_hidden_live_active_refs(struct f2fs_sb_info *sbi,
+					struct inode **refs, unsigned int limits)
+{
+	struct super_block *sb = sbi->sb;
+	int type;
+
+	if (!f2fs_hidden_quota_owner_all_active(sbi) ||
+	    f2fs_hidden_quota_refs_mask(refs) != F2FS_HIDDEN_QUOTA_MASK)
+		return false;
+	for (type = 0; type < F2FS_HIDDEN_QUOTA_TYPES; type++) {
+		struct inode *inode = f2fs_grab_active_hidden_quota_inode(sbi, type);
+		bool valid;
+
+		if (IS_ERR_OR_NULL(inode))
+			return false;
+		valid = inode == refs[type] &&
+			sb_has_quota_limits_enabled(sb, type) == !!(limits & (1U << type));
+		iput(inode);
+		if (!valid)
+			return false;
+	}
+	return true;
+}
+
+/* Current writers, not live read completions, belong to a live remount.
+ * The caller quiesces producers and clears real dirty work first. */
+static void f2fs_hidden_live_wait_writes(struct f2fs_sb_info *sbi)
+{
+	f2fs_flush_merged_writes(sbi);
+	f2fs_wait_write_bio_lifetime(sbi);
+}
+
+/* This is deliberately not the one-way dying-mount terminal flag. */
+static void f2fs_hidden_live_publish_ro_locked(struct f2fs_sb_info *sbi,
+						bool retained)
+{
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	down_write(&sbi->hidden_quota_sem);
+	f2fs_lock_all(sbi);
+	down_write(&sbi->node_write);
+	down_write(&sbi->hidden_terminal_write_sem);
+	sbi->sb->s_flags |= MS_RDONLY;
+	if (retained) {
+		sbi->hidden_mount_phase = F2FS_HIDDEN_MOUNT_RW_RETAINED;
+		f2fs_hidden_quota_mark_repair(sbi);
+	}
+	up_write(&sbi->hidden_terminal_write_sem);
+	up_write(&sbi->node_write);
+	f2fs_unlock_all(sbi);
+	up_write(&sbi->hidden_quota_sem);
+	/* VFS owns clearing s_readonly_remount on callback return. */
+	smp_wmb();
+}
+
+static void f2fs_hidden_live_drop_refs(struct inode **refs)
+{
+	int type;
+
+	for (type = 0; type < MAXQUOTAS; type++) {
+		if (refs[type]) {
+			iput(refs[type]);
+			refs[type] = NULL;
+		}
+	}
+}
+
+static void f2fs_hidden_live_stop_flush_locked(struct f2fs_sb_info *sbi)
+{
+	struct flush_cmd_control *fcc = SM_I(sbi)->fcc_info;
+
+	wake_up_all(&fcc->flush_wait_queue);
+	wait_event(fcc->flush_wait_queue, f2fs_hidden_final_flush_idle(sbi));
+	clear_opt(sbi, FLUSH_MERGE);
+	destroy_flush_cmd_control(sbi, false);
+}
+
+/* All aliases have been write-held and checked by VFS, including the
+ * forced-RO case. Keep actual raw mount refs until generic full off,
+ * final clean CP and the real DCC drain complete. */
+static int f2fs_hidden_live_close_locked(struct f2fs_sb_info *sbi)
+{
+	struct super_block *sb = sbi->sb;
+	struct inode **pins = sbi->hidden_mount_quota_inode;
+	struct inode *held[MAXQUOTAS] = { NULL };
+	unsigned int limits = 0;
+	bool prior;
+	int type, ret;
+
+	if (sbi->hidden_mount_phase != F2FS_HIDDEN_MOUNT_RW_ACTIVE ||
+	    !f2fs_hidden_live_active_refs(sbi, pins, sbi->hidden_mount_limit_mask) ||
+	    f2fs_cp_error(sbi) || is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR))
+		return -EIO;
+	ret = f2fs_pause_discard_worker_locked(sbi, &prior);
+	if (ret)
+		return ret;
+	/* Actual read-derived updates that were already admitted finish
+	 * before the new closing epoch. The checkpoint may still write. */
+	down_write(&sbi->hidden_terminal_write_sem);
+	sbi->hidden_mount_phase = F2FS_HIDDEN_MOUNT_RW_CLOSING;
+	up_write(&sbi->hidden_terminal_write_sem);
+	stop_gc_thread(sbi);
+	writeback_inodes_sb(sb, WB_REASON_SYNC);
+	sync_inodes_sb(sb);
+	f2fs_hidden_live_wait_writes(sbi);
+	f2fs_hidden_live_stop_flush_locked(sbi);
+
+	ret = f2fs_off_hidden_quotas_locked(sbi, held, &limits, CP_UMOUNT);
+	if (ret)
+		goto retained;
+	f2fs_hidden_live_wait_writes(sbi);
+	if (limits != sbi->hidden_mount_limit_mask ||
+	    !f2fs_hidden_final_unloaded(sbi) ||
+	    f2fs_hidden_quota_refs_mask(held) != F2FS_HIDDEN_QUOTA_MASK ||
+	    !f2fs_hidden_live_checkpoint_clean(sbi)) {
+		ret = -EIO;
+		goto retained;
+	}
+	for (type = 0; type < F2FS_HIDDEN_QUOTA_TYPES; type++)
+		if (held[type] != pins[type] || get_dirty_pages(held[type]) ||
+		    mapping_tagged(held[type]->i_mapping, PAGECACHE_TAG_DIRTY) ||
+		    mapping_tagged(held[type]->i_mapping, PAGECACHE_TAG_WRITEBACK)) {
+			ret = -EIO;
+			goto retained;
+		}
+
+	/* CP generated actual committed discard commands. Do not use the
+	 * dying-mount discard-entry destructor on a live filesystem. */
+	if (f2fs_readonly(sb) || f2fs_cp_error(sbi)) {
+		ret = -EIO;
+		goto retained;
+	}
+	f2fs_wait_discard_bios(sbi);
+	if (!f2fs_discard_transition_idle(sbi)) {
+		ret = -EIO;
+		goto retained;
+	}
+
+	f2fs_hidden_live_publish_ro_locked(sbi, false);
+	f2fs_hidden_live_wait_writes(sbi);
+	if (!f2fs_hidden_live_checkpoint_clean(sbi)) {
+		ret = -EIO;
+		goto retained;
+	}
+	f2fs_hidden_live_drop_refs(held);
+	f2fs_hidden_live_drop_refs(pins);
+	if (!f2fs_hidden_live_checkpoint_clean(sbi)) {
+		ret = -EIO;
+		goto retained;
+	}
+	sbi->hidden_mount_phase = F2FS_HIDDEN_MOUNT_RO_INACTIVE;
+	sbi->mount_opt.opt = sbi->hidden_mount_requested_opts & ~F2FS_MOUNT_FLUSH_MERGE;
+	return 0;
+
+retained:
+	/* No fake rollback: if clean stop failed, the actual former RW
+	 * resources remain owned by this read-only mount until final. */
+	f2fs_hidden_live_publish_ro_locked(sbi, true);
+	f2fs_hidden_live_wait_writes(sbi);
+	f2fs_hidden_live_drop_refs(held);
+	sbi->mount_opt.opt = sbi->hidden_mount_requested_opts &
+		~(F2FS_MOUNT_DISCARD | F2FS_MOUNT_FLUSH_MERGE);
+	return ret;
+}
+
+/* Ordinary RO->RW first loads real selected U/G slots while all aliases
+ * remain write-held. Existing read I/O may proceed, but new raw writes
+ * and background workers are explicitly gated by RO_OPENING. */
+static int f2fs_hidden_live_open_locked(struct f2fs_sb_info *sbi)
+{
+	struct super_block *sb = sbi->sb;
+	struct f2fs_hidden_quota_load_state state = { };
+	struct inode **pins = sbi->hidden_mount_quota_inode;
+	unsigned long opts = sbi->hidden_mount_requested_opts;
+	unsigned long long version;
+	int type, ret;
+
+	if (sbi->hidden_mount_phase != F2FS_HIDDEN_MOUNT_RO_INACTIVE ||
+	    f2fs_hidden_quota_refs_mask(pins) || !f2fs_hidden_final_unloaded(sbi) ||
+	    !f2fs_hidden_live_checkpoint_clean(sbi) ||
+	    is_sbi_flag_set(sbi, SBI_NEED_SB_WRITE) || sbi->gc_thread ||
+	    !f2fs_discard_transition_idle(sbi) ||
+	    !f2fs_hidden_final_flush_idle(sbi) || SM_I(sbi)->fcc_info->f2fs_issue_flush)
+		return -EIO;
+
+	version = cur_cp_version(F2FS_CKPT(sbi));
+	/* All regular write admissions are still excluded by the VFS
+	 * transition flag while the actual generic loader sees writable. */
+	down_write(&sbi->hidden_terminal_write_sem);
+	sbi->hidden_mount_phase = F2FS_HIDDEN_MOUNT_RO_OPENING;
+	smp_wmb();
+	sb->s_flags &= ~MS_RDONLY;
+	up_write(&sbi->hidden_terminal_write_sem);
+	sbi->mount_opt.opt = opts & ~(F2FS_MOUNT_DISCARD | F2FS_MOUNT_FLUSH_MERGE);
+	if (opts & F2FS_MOUNT_FLUSH_MERGE) {
+		ret = f2fs_prepare_flush_thread_locked(sbi);
+		if (ret)
+			goto retained;
+	}
+	ret = f2fs_load_hidden_quotas_locked(sbi, sbi->hidden_mount_limit_mask, &state);
+	if (ret)
+		goto retained;
+	if (state.por || state.required != F2FS_HIDDEN_QUOTA_MASK ||
+	    state.loaded != F2FS_HIDDEN_QUOTA_MASK ||
+	    state.cp_version != version ||
+	    !f2fs_hidden_live_active_refs(sbi, state.held, sbi->hidden_mount_limit_mask)) {
+		ret = -EIO;
+		goto retained;
+	}
+	if (opts & F2FS_MOUNT_BG_GC) {
+		ret = f2fs_prepare_gc_thread_locked(sbi);
+		if (ret)
+			goto retained;
+	}
+	if (f2fs_readonly(sb) || cur_cp_version(F2FS_CKPT(sbi)) != version ||
+	    !f2fs_hidden_live_checkpoint_clean(sbi) ||
+	    !f2fs_clean_mount_producers_ready(sbi, opts, true)) {
+		ret = -EIO;
+		goto retained;
+	}
+	for (type = 0; type < MAXQUOTAS; type++) {
+		pins[type] = state.held[type];
+		state.held[type] = NULL;
+	}
+	sbi->mount_opt.opt = opts;
+	sbi->hidden_mount_phase = F2FS_HIDDEN_MOUNT_RW_ACTIVE;
+	f2fs_wake_flush_thread_locked(sbi);
+	f2fs_wake_gc_thread_locked(sbi);
+	f2fs_restore_discard_worker_locked(sbi, false);
+	return 0;
+
+retained:
+	/* Keep actual partial refs and slots; a live mount must not use a
+	 * dying-mount discard or pretend the previous RO state was restored. */
+	for (type = 0; type < MAXQUOTAS; type++) {
+		pins[type] = state.held[type];
+		state.held[type] = NULL;
+	}
+	f2fs_hidden_live_publish_ro_locked(sbi, true);
+	stop_gc_thread(sbi);
+	f2fs_hidden_live_stop_flush_locked(sbi);
+	f2fs_hidden_live_wait_writes(sbi);
+	return ret;
+}
+
+static int f2fs_remount_hidden_selected(struct super_block *sb, int *flags, char *data)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+	bool ro = !!(*flags & MS_RDONLY);
+	int ret;
+
+	lockdep_assert_held(&sb->s_umount);
+	/* First profile: explicit mode-only transition, no option changes. */
+	if ((data && *data) || ro == f2fs_readonly(sb) ||
+	    ((*flags ^ sb->s_flags) & (MS_RMT_MASK & ~MS_RDONLY)))
+		return -EOPNOTSUPP;
+	if (!down_write_trylock(&sbi->hidden_quota_lifecycle_sem))
+		return -EAGAIN;
+	if (!f2fs_hidden_final_pair(sbi) || !(sb->s_flags & MS_ACTIVE) ||
+	    is_sbi_flag_set(sbi, SBI_POR_DOING) ||
+	    is_sbi_flag_set(sbi, SBI_IS_CLOSE) ||
+	    f2fs_hidden_terminal_no_write(sbi) || !SM_I(sbi)->fcc_info) {
+		ret = -EIO;
+		goto out;
+	}
+	ret = ro ? sb_recheck_remount_ro(sb) : sb_prepare_remount_rw(sb);
+	if (!ret)
+		ret = ro ? f2fs_hidden_live_close_locked(sbi) :
+			   f2fs_hidden_live_open_locked(sbi);
+out:
+	up_write(&sbi->hidden_quota_lifecycle_sem);
+	return ret;
 }
 
 #endif

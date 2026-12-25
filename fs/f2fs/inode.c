@@ -100,7 +100,8 @@ static void __set_inode_rdev(struct inode *inode, struct f2fs_inode *ri)
 	}
 }
 
-static void __recover_inline_status(struct inode *inode, struct page *ipage)
+static void __recover_inline_status(struct inode *inode, struct page *ipage,
+					 bool mutate)
 {
 	void *inline_data = inline_data_addr(inode, ipage);
 	__le32 *start = inline_data;
@@ -110,7 +111,7 @@ static void __recover_inline_status(struct inode *inode, struct page *ipage)
 		if (*start++) {
 			/* In-memory data-present interpretation is still required
 			 * for reads, but never dirty the raw inline flag on RO. */
-			if (f2fs_hidden_selected_no_write(F2FS_I_SB(inode))) {
+			if (!mutate) {
 				set_bit(FI_DATA_EXIST, &F2FS_I(inode)->flags);
 				return;
 			}
@@ -391,22 +392,25 @@ static int do_read_inode(struct inode *inode)
 	fi->i_pino = le32_to_cpu(ri->i_pino);
 	fi->i_dir_level = ri->i_dir_level;
 
-	if (f2fs_hidden_selected_no_write(sbi)) {
-		struct f2fs_extent extent;
+	{
+		bool mutate = f2fs_hidden_lookup_write_begin(sbi);
 
-		/* The extent cache can discard an unusable largest extent.
-		 * Interpret a local copy on RO, not the raw node page. */
-		memcpy(&extent, &ri->i_ext, sizeof(extent));
-		f2fs_init_extent_tree(inode, &extent);
-	} else if (f2fs_init_extent_tree(inode, &ri->i_ext)) {
-		set_page_dirty(node_page);
+		if (!mutate) {
+			struct f2fs_extent extent;
+
+			/* Interpret a local copy without a raw node mutation. */
+			memcpy(&extent, &ri->i_ext, sizeof(extent));
+			f2fs_init_extent_tree(inode, &extent);
+		} else if (f2fs_init_extent_tree(inode, &ri->i_ext)) {
+			set_page_dirty(node_page);
+		}
+
+		get_inline_info(inode, ri);
+		if (f2fs_has_inline_data(inode) && !f2fs_exist_data(inode))
+			__recover_inline_status(inode, node_page, mutate);
+		if (mutate)
+			f2fs_hidden_lookup_write_end(sbi);
 	}
-
-	get_inline_info(inode, ri);
-
-	/* check data exist */
-	if (f2fs_has_inline_data(inode) && !f2fs_exist_data(inode))
-		__recover_inline_status(inode, node_page);
 
 	/* get rdev by using inline_info */
 	__get_inode_rdev(inode, ri);

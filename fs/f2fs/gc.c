@@ -1173,7 +1173,7 @@ gc_more:
 		ret = -EIO;
 		goto stop;
 	}
-	if (unlikely(f2fs_hidden_selected_no_write(sbi))) {
+	if (unlikely(f2fs_hidden_lookup_no_write(sbi))) {
 		ret = f2fs_hidden_terminal_no_write(sbi) ? -EIO : -EROFS;
 		goto stop;
 	}
