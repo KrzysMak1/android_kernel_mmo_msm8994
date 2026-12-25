@@ -3493,8 +3493,11 @@ struct page *get_tmp_page(struct f2fs_sb_info *sbi, pgoff_t index);
 struct page *f2fs_get_summary_page(struct f2fs_sb_info *sbi, pgoff_t index,
 						bool is_meta);
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+bool f2fs_valid_quiet_hidden_quota_node(struct f2fs_sb_info *sbi,
+						nid_t nid, const struct f2fs_node *node);
 int f2fs_verify_quiet_checkpoint_locked(struct f2fs_sb_info *sbi,
-					unsigned long long version, int old_pack);
+					unsigned long long version, int old_pack,
+					struct inode *root, struct inode * const *held);
 #endif
 bool is_valid_blkaddr(struct f2fs_sb_info *sbi, block_t blkaddr, int type);
 int ra_meta_pages(struct f2fs_sb_info *sbi, block_t start, int nrpages,

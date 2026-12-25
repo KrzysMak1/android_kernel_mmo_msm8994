@@ -702,28 +702,40 @@ static void write_orphan_inodes(struct f2fs_sb_info *sbi, block_t start_blk)
  * an actual cache eviction before the fresh checked metadata read.
  * Neither dirty cache invalidation nor a cached CRC comparison proves
  * that the new checkpoint reached its committed media address. */
-static int f2fs_verify_quiet_checkpoint_block(struct f2fs_sb_info *sbi,
-						block_t blkaddr, unsigned int offset)
+static struct page *f2fs_read_quiet_checkpoint_page(struct f2fs_sb_info *sbi,
+						block_t blkaddr, bool is_meta)
 {
 	struct address_space *mapping = META_MAPPING(sbi);
-	struct f2fs_checkpoint *ckpt = F2FS_CKPT(sbi), *disk;
 	struct page *page;
 	int ret;
 
 	ret = invalidate_inode_pages2_range(mapping, blkaddr, blkaddr);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 	page = find_get_page(mapping, blkaddr);
 	if (page) {
 		put_page(page);
-		return -EBUSY;
+		return ERR_PTR(-EBUSY);
 	}
+	page = f2fs_get_summary_page(sbi, blkaddr, is_meta);
+	if (!IS_ERR(page) && (PageDirty(page) || PageWriteback(page))) {
+		f2fs_put_page(page, 1);
+		return ERR_PTR(-EBUSY);
+	}
+	return page;
+}
 
-	page = f2fs_get_summary_page(sbi, blkaddr, true);
+static int f2fs_verify_quiet_checkpoint_block(struct f2fs_sb_info *sbi,
+						block_t blkaddr, unsigned int offset)
+{
+	struct f2fs_checkpoint *ckpt = F2FS_CKPT(sbi), *disk;
+	struct page *page;
+	int ret = 0;
+
+	page = f2fs_read_quiet_checkpoint_page(sbi, blkaddr, true);
 	if (IS_ERR(page))
 		return PTR_ERR(page);
 	disk = page_address(page);
-	ret = 0;
 	if (memcmp(disk, ckpt, F2FS_BLKSIZE) ||
 	    !f2fs_crc_valid(sbi, cur_cp_crc(ckpt), disk, offset))
 		ret = -EIO;
@@ -731,8 +743,202 @@ static int f2fs_verify_quiet_checkpoint_block(struct f2fs_sb_info *sbi,
 	return ret;
 }
 
+/* The committed header was freshly verified, including the NAT bitmap.
+ * Select the actual HOT_DATA journal in the same committed pack, not the
+ * in-memory current summary. For each held inode, resolve the real
+ * journal/NAT owner and read its physical inode from storage. This is
+ * identity/readback evidence, not a full checkpoint or filesystem audit.
+ */
+static int f2fs_verify_quiet_checkpoint_inodes(struct f2fs_sb_info *sbi,
+			struct inode *root, struct inode * const *held,
+			unsigned int blocks, unsigned int checksum_offset)
+{
+	struct f2fs_nm_info *nm_i = NM_I(sbi);
+	struct f2fs_checkpoint *ckpt = F2FS_CKPT(sbi);
+	struct f2fs_journal *journal;
+	struct f2fs_nat_entry entries[3];
+	struct inode *inodes[3];
+	bool found[3] = { false, false, false };
+	unsigned int sum_offset, data_blocks, nat_offset;
+	block_t sum_addr;
+	u64 nat_end;
+	struct page *page;
+	int i, j, ret;
+
+	lockdep_assert_held(&sbi->cp_mutex);
+	if (!root || !held || !held[USRQUOTA] || !held[GRPQUOTA] ||
+	    held[PRJQUOTA] || root->i_sb != sbi->sb ||
+	    root->i_ino != F2FS_ROOT_INO(sbi) || !S_ISDIR(root->i_mode) ||
+	    !root->i_nlink || !nm_i || !nm_i->nat_bitmap || nm_i->dirty_nat_cnt)
+		return -EINVAL;
+	inodes[0] = root;
+	inodes[1] = held[USRQUOTA];
+	inodes[2] = held[GRPQUOTA];
+	for (i = 1; i < ARRAY_SIZE(inodes); i++) {
+		struct inode *inode = inodes[i];
+		int type = i == 1 ? USRQUOTA : GRPQUOTA;
+
+		if (inode->i_sb != sbi->sb ||
+		    inode->i_ino != sbi->hidden_quota_nid[type] ||
+		    !S_ISREG(inode->i_mode) || !IS_NOQUOTA(inode) ||
+		    !IS_IMMUTABLE(inode) || inode->i_nlink != 1)
+			return -EINVAL;
+	}
+	for (i = 0; i < ARRAY_SIZE(inodes); i++) {
+		if (check_nid_range(sbi, inodes[i]->i_ino))
+			return -EINVAL;
+		for (j = 0; j < i; j++)
+			if (inodes[i]->i_ino == inodes[j]->i_ino)
+				return -EINVAL;
+	}
+
+	/* With or without CP payload the NAT bitmap is in the first block.
+	 * The exact bytes there have already been compared to media and CRC
+	 * checked. Do not select a NAT address using unverified bitmap data.
+	 */
+	nat_offset = offsetof(struct f2fs_checkpoint, sit_nat_version_bitmap);
+	if (!__cp_payload(sbi)) {
+		if (__bitmap_size(sbi, SIT_BITMAP) > checksum_offset - nat_offset)
+			return -EINVAL;
+		nat_offset += __bitmap_size(sbi, SIT_BITMAP);
+	}
+	if (nm_i->bitmap_size != __bitmap_size(sbi, NAT_BITMAP) ||
+	    nat_offset > checksum_offset ||
+	    nm_i->bitmap_size > checksum_offset - nat_offset ||
+	    memcmp(nm_i->nat_bitmap, __bitmap_ptr(sbi, NAT_BITMAP), nm_i->bitmap_size))
+		return -EIO;
+	nat_end = (u64)nm_i->nat_blkaddr + (u64)nm_i->nat_blocks * 2;
+	if (nm_i->nat_blkaddr != le32_to_cpu(sbi->raw_super->nat_blkaddr) ||
+	    nat_end != le32_to_cpu(sbi->raw_super->ssa_blkaddr))
+		return -EINVAL;
+
+	sum_offset = le32_to_cpu(ckpt->cp_pack_start_sum);
+	/* CP_UMOUNT was verified and no orphan block is admitted. */
+	if (sum_offset != 1 + __cp_payload(sbi) ||
+	    sum_offset >= blocks || blocks - sum_offset <= NR_CURSEG_NODE_TYPE + 1)
+		return -EINVAL;
+	data_blocks = blocks - sum_offset - NR_CURSEG_NODE_TYPE - 1;
+	if (is_set_ckpt_flags(sbi, CP_COMPACT_SUM_FLAG)) {
+		if (!data_blocks || data_blocks >= NR_CURSEG_DATA_TYPE)
+			return -EINVAL;
+		sum_addr = start_sum_block(sbi);
+	} else {
+		if (data_blocks != NR_CURSEG_DATA_TYPE)
+			return -EINVAL;
+		sum_addr = sum_blk_addr(sbi, NR_CURSEG_TYPE, CURSEG_HOT_DATA);
+	}
+	if (sum_addr != start_sum_block(sbi) ||
+	    !is_valid_blkaddr(sbi, sum_addr, META_CP))
+		return -EINVAL;
+	page = f2fs_read_quiet_checkpoint_page(sbi, sum_addr, true);
+	if (IS_ERR(page))
+		return PTR_ERR(page);
+	if (is_set_ckpt_flags(sbi, CP_COMPACT_SUM_FLAG)) {
+		journal = page_address(page);
+	} else {
+		struct f2fs_summary_block *sum = page_address(page);
+
+		if (GET_SUM_TYPE((&sum->footer)) != SUM_TYPE_DATA) {
+			ret = -EIO;
+			goto out_summary;
+		}
+		journal = &sum->journal;
+	}
+	ret = -EIO;
+	if (nats_in_cursum(journal) > NAT_JOURNAL_ENTRIES)
+		goto out_summary;
+	for (i = 0; i < nats_in_cursum(journal); i++) {
+		for (j = 0; j < ARRAY_SIZE(inodes); j++) {
+			if (le32_to_cpu(nid_in_journal(journal, i)) != inodes[j]->i_ino)
+				continue;
+			if (found[j])
+				goto out_summary;
+			entries[j] = nat_in_journal(journal, i);
+			found[j] = true;
+		}
+	}
+	ret = 0;
+out_summary:
+	f2fs_put_page(page, 1);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < ARRAY_SIZE(inodes); i++) {
+		struct inode *inode = inodes[i];
+		nid_t nid = inode->i_ino;
+		struct node_info live = { .nid = nid };
+		struct f2fs_inode *ri;
+		block_t addr;
+		struct page *cached;
+		unsigned int block_off = NAT_BLOCK_OFFSET(nid);
+
+		if (!found[i]) {
+			pgoff_t index;
+
+			if (block_off >= nm_i->nat_blocks ||
+			    block_off / BITS_PER_BYTE >= nm_i->bitmap_size)
+				return -EINVAL;
+			index = current_nat_addr(sbi, nid);
+			if (index < nm_i->nat_blkaddr || index >= nat_end)
+				return -EINVAL;
+			page = f2fs_read_quiet_checkpoint_page(sbi, index, true);
+			if (IS_ERR(page))
+				return PTR_ERR(page);
+			entries[i] = ((struct f2fs_nat_block *)page_address(page))->
+					entries[nid - START_NID(nid)];
+			f2fs_put_page(page, 1);
+		}
+		addr = le32_to_cpu(entries[i].block_addr);
+		if (le32_to_cpu(entries[i].ino) != nid ||
+		    !is_valid_blkaddr(sbi, addr, META_POR))
+			return -EIO;
+		get_node_info(sbi, nid, &live);
+		if (f2fs_cp_error(sbi) || live.ino != nid || live.blk_addr != addr ||
+		    live.version != entries[i].version)
+			return -EIO;
+		/* Read the physical node through a freshly invalidated META page;
+		 * the live NODE mapping is independent of that media read. */
+		page = f2fs_read_quiet_checkpoint_page(sbi, addr, false);
+		if (IS_ERR(page))
+			return PTR_ERR(page);
+		ri = F2FS_INODE(page);
+		ret = -EIO;
+		if (!IS_INODE(page) || ofs_of_node(page) || nid_of_node(page) != nid ||
+		    le16_to_cpu(ri->i_mode) != inode->i_mode ||
+		    le32_to_cpu(ri->i_links) != inode->i_nlink ||
+		    le32_to_cpu(ri->i_uid) != i_uid_read(inode) ||
+		    le32_to_cpu(ri->i_gid) != i_gid_read(inode) ||
+		    le32_to_cpu(ri->i_generation) != inode->i_generation ||
+		    (i && !f2fs_valid_quiet_hidden_quota_node(sbi, nid, F2FS_NODE(page))) ||
+		    le64_to_cpu(ri->i_size) != i_size_read(inode) ||
+		    le64_to_cpu(ri->i_blocks) != SECTOR_TO_BLOCK(inode->i_blocks) + 1)
+			goto out_node;
+		/* A real extant NODE cache page offers an additional byte-level
+		 * comparison. A cache miss is ordinary reclaim: do not refill
+		 * from the same media and mislabel it independent evidence. */
+		cached = find_lock_page(NODE_MAPPING(sbi), nid);
+		if (cached) {
+			if (cached->mapping != NODE_MAPPING(sbi) || cached->index != nid ||
+			    PageDirty(cached) || PageWriteback(cached) || PageError(cached) ||
+			    (PageUptodate(cached) &&
+			     memcmp(F2FS_NODE(cached), F2FS_NODE(page), F2FS_BLKSIZE))) {
+				f2fs_put_page(cached, 1);
+				goto out_node;
+			}
+			f2fs_put_page(cached, 1);
+		}
+		ret = 0;
+	out_node:
+		f2fs_put_page(page, 1);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 int f2fs_verify_quiet_checkpoint_locked(struct f2fs_sb_info *sbi,
-					unsigned long long version, int old_pack)
+					unsigned long long version, int old_pack,
+					struct inode *root, struct inode * const *held)
 {
 	struct super_block *sb = sbi->sb;
 	struct f2fs_checkpoint *ckpt = F2FS_CKPT(sbi);
@@ -743,6 +949,7 @@ int f2fs_verify_quiet_checkpoint_locked(struct f2fs_sb_info *sbi,
 	lockdep_assert_held(&sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
 	lockdep_assert_held(&sbi->gc_mutex);
+	lockdep_assert_held(&sbi->cp_mutex);
 
 	if (!is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) ||
 	    f2fs_hidden_quota_provider_mask(sbi) != F2FS_HIDDEN_QUOTA_MASK ||
@@ -782,10 +989,18 @@ int f2fs_verify_quiet_checkpoint_locked(struct f2fs_sb_info *sbi,
 	ret = f2fs_verify_quiet_checkpoint_block(sbi, start, offset);
 	if (!ret)
 		ret = f2fs_verify_quiet_checkpoint_block(sbi, start + blocks - 1,
-								offset);
+							offset);
+	if (!ret)
+		ret = f2fs_verify_quiet_checkpoint_inodes(sbi, root, held, blocks, offset);
 	f2fs_wait_bio_lifetime(sbi);
 	if (!ret && (f2fs_cp_error(sbi) || !f2fs_hidden_por_cache_clean(sbi)))
 		ret = -EIO;
+	/* These MAIN physical read pages are temporary, like the earlier POR
+	 * scan. No stale physical alias survives publication. Cancellation
+	 * owns the dying cache if a real read or ownership check failed. */
+	if (!ret)
+		truncate_inode_pages_range(META_MAPPING(sbi),
+			(loff_t)MAIN_BLKADDR(sbi) << PAGE_SHIFT, -1);
 	return ret;
 }
 #endif

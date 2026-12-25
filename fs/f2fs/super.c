@@ -2647,9 +2647,12 @@ static int f2fs_commit_quiet_hidden_mount_locked(struct f2fs_sb_info *sbi,
 	up_write(&sbi->hidden_terminal_write_sem);
 	mutex_lock(&sbi->gc_mutex);
 	ret = f2fs_hidden_quota_checkpoint_locked(sbi, CP_UMOUNT);
-	if (!ret)
+	if (!ret) {
+		mutex_lock(&sbi->cp_mutex);
 		ret = f2fs_verify_quiet_checkpoint_locked(sbi, state->cp_version,
-							state->cp_pack);
+					state->cp_pack, state->root->d_inode, state->load.held);
+		mutex_unlock(&sbi->cp_mutex);
+	}
 	mutex_unlock(&sbi->gc_mutex);
 	if (ret)
 		return ret;
