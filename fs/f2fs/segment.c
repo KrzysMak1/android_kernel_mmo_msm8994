@@ -1675,7 +1675,7 @@ void f2fs_drain_hidden_final_discards_locked(struct f2fs_sb_info *sbi)
 
 	lockdep_assert_held(&sbi->sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
-	if (!sbi->hidden_mount_writable)
+	if (!f2fs_hidden_mount_rw_owner(sbi))
 		return;
 
 	issue = !f2fs_readonly(sbi->sb) && !f2fs_cp_error(sbi) &&

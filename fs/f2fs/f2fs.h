@@ -1052,6 +1052,19 @@ enum {
 	MAX_TIME,
 };
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+/* Actual published quota ownership, independent of the live MS_RDONLY
+ * flag. An original RW owner can become read-only while still retaining
+ * its real raw pins. DRAINED is final-only: DCC ownership can remain. */
+enum f2fs_hidden_mount_phase {
+	F2FS_HIDDEN_MOUNT_UNPUBLISHED = 0,
+	F2FS_HIDDEN_MOUNT_RO_INACTIVE,
+	F2FS_HIDDEN_MOUNT_RW_ACTIVE,
+	F2FS_HIDDEN_MOUNT_RW_RETAINED,
+	F2FS_HIDDEN_MOUNT_RW_DRAINED,
+};
+#endif
+
 struct f2fs_sb_info {
 	struct super_block *sb;			/* pointer to VFS super block */
 	struct proc_dir_entry *s_proc;		/* proc entry */
@@ -1225,8 +1238,10 @@ struct f2fs_sb_info {
 	nid_t hidden_quota_nid[MAXQUOTAS];
 	unsigned int hidden_quota_identity_mask;
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
-	/* Initial owner mode and linked refs survive later forced read-only. */
-	bool hidden_mount_writable;
+	/* Actual owner phase, producer request and desired quota policy. */
+	enum f2fs_hidden_mount_phase hidden_mount_phase;
+	unsigned long hidden_mount_requested_opts;
+	unsigned int hidden_mount_limit_mask;
 	/* Rendezvous actual node/meta writepage owners at terminal detach. */
 	struct rw_semaphore hidden_terminal_write_sem;
 	struct inode *hidden_mount_quota_inode[MAXQUOTAS];
@@ -1424,6 +1439,21 @@ static inline void clear_sbi_flag(struct f2fs_sb_info *sbi, unsigned int type)
 	clear_bit(type, &sbi->s_flag);
 }
 
+/* A RW phase denotes actual prior/live RW resources, not the current
+ * superblock flag. DRAINED still owns the original RW DCC until final. */
+static inline bool f2fs_hidden_mount_rw_owner(struct f2fs_sb_info *sbi)
+{
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	enum f2fs_hidden_mount_phase phase = ACCESS_ONCE(sbi->hidden_mount_phase);
+
+	return phase == F2FS_HIDDEN_MOUNT_RW_ACTIVE ||
+		phase == F2FS_HIDDEN_MOUNT_RW_RETAINED ||
+		phase == F2FS_HIDDEN_MOUNT_RW_DRAINED;
+#else
+	return false;
+#endif
+}
+
 /* Only the selected clean owner has this one-way no-new-write boundary.
  * Ordinary mounts and healthy selected checkpoints keep their old path. */
 static inline bool f2fs_hidden_terminal_no_write(struct f2fs_sb_info *sbi)
@@ -1444,6 +1474,7 @@ static inline bool f2fs_hidden_selected_no_write(struct f2fs_sb_info *sbi)
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
 	return is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) &&
 		((ACCESS_ONCE(sbi->sb->s_flags) & MS_RDONLY) ||
+		 ACCESS_ONCE(sbi->hidden_mount_phase) == F2FS_HIDDEN_MOUNT_RW_RETAINED ||
 		 f2fs_hidden_terminal_no_write(sbi));
 #else
 	return false;
@@ -1638,6 +1669,7 @@ static inline bool f2fs_clean_mount_workers_ready(struct f2fs_sb_info *sbi)
 
 	return !is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) ||
 		((flags & (MS_BORN | MS_ACTIVE)) == (MS_BORN | MS_ACTIVE) &&
+		 ACCESS_ONCE(sbi->hidden_mount_phase) == F2FS_HIDDEN_MOUNT_RW_ACTIVE &&
 		 !(flags & MS_RDONLY) &&
 		 !is_sbi_flag_set(sbi, SBI_POR_DOING) &&
 		 !is_sbi_flag_set(sbi, SBI_IS_CLOSE));

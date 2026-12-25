@@ -731,7 +731,7 @@ void f2fs_evict_inode(struct inode *inode)
 		/* The real VFS cache is being evicted, not its stored inode.
 		 * Keep the existing orphan, node and quota charge; release
 		 * only the dying inode's in-memory references below. */
-		if (sbi->hidden_mount_writable) {
+		if (f2fs_hidden_mount_rw_owner(sbi)) {
 			set_sbi_flag(sbi, SBI_NEED_FSCK);
 			f2fs_hidden_quota_mark_repair(sbi);
 		}
