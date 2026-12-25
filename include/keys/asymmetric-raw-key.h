@@ -42,6 +42,15 @@ extern int x509_raw_key_lookup(key_ref_t keyring,
 			       enum x509_raw_key_id_type type,
 			       const struct asymmetric_key_id *id,
 			       struct x509_raw_key_view *view);
+/* Match every supplied exact binary identity, in the caller's legitimate
+ * permission-bearing ring context.  No suffix/text or identity fallback.
+ * A key may have no SKID; issuer/serial identity remains mandatory.
+ * Lookup alone does not establish trust or grant permission.
+ */
+extern int x509_raw_key_lookup_ids(key_ref_t keyring,
+				  const struct asymmetric_key_id *issuer_serial,
+				  const struct asymmetric_key_id *skid,
+				  struct x509_raw_key_view *view);
 /* Direct member snapshot only; no recursive search or fallback.  Ring links
  * must be restricted, but the caller must explicitly own/choose a trusted
  * keyring and keep its legitimate possession context.  Seal does not prove
@@ -54,6 +63,12 @@ extern int x509_raw_key_lookup_sealed_direct(key_ref_t keyring,
 					const struct asymmetric_key_id *id,
 					struct x509_raw_key_view *view);
 extern void x509_raw_key_put(struct x509_raw_key_view *view);
+
+#ifdef CONFIG_SYSTEM_BLACKLIST_KEYRING
+struct x509_certificate;
+/* Actual certificate TBS hash policy, available only with real backend. */
+extern int x509_check_tbs_blacklist(const struct x509_certificate *cert);
+#endif
 
 #if defined(CONFIG_X509_RAW_KEY_SIG_VERIFY) || \
     defined(CONFIG_X509_RAW_KEY_SIG_VERIFY_MODULE)
