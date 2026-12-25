@@ -40,3 +40,12 @@ $(obj)/pkcs7_raw-asn1.o: $(obj)/pkcs7_raw-asn1.c $(obj)/pkcs7_raw-asn1.h
 clean-files += pkcs7_raw-asn1.c pkcs7_raw-asn1.h
 
 obj-$(CONFIG_PKCS7_RAW_SIG_VERIFY) += pkcs7_raw_verify.o
+
+
+# Built-in narrow fs-verity owner only; the raw CMS group remains separate.
+obj-$(CONFIG_PKCS7_FS_VERITY_OWNER) += pkcs7_fsverity_owner.o
+pkcs7_fsverity_owner-y := pkcs7-asn1.o pkcs7_parser.o pkcs7_verify.o pkcs7_trust.o
+
+$(obj)/pkcs7_parser.o: $(obj)/pkcs7-asn1.h
+$(obj)/pkcs7-asn1.o: $(obj)/pkcs7-asn1.c $(obj)/pkcs7-asn1.h
+clean-files += pkcs7-asn1.c pkcs7-asn1.h

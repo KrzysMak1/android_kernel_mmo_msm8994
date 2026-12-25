@@ -35,7 +35,7 @@ config X509_CERTIFICATE_PARSER
 	  data and provides the ability to instantiate a crypto key from a
 	  public key packet found inside the certificate.
 
-# No selector until the keyring-owned lifetime and later lookup are integrated.
+# Retained raw metadata remains disabled unless an actual owner selects it.
 config X509_RAW_KEY_PAYLOAD
 	bool
 	depends on X509_CERTIFICATE_PARSER && PUBLIC_KEY_ALGO_RSA
@@ -72,5 +72,29 @@ config PKCS7_RAW_SIG_VERIFY
 	help
 	  Compare detached CMS signatures against their embedded RSA keys.
 	  This does not establish certificate or keyring trust.
+
+# Static subsystem-owned trust only. No generic system sentinel backend.
+config PKCS7_FS_VERITY_OWNER
+	bool "PKCS#7 signature verification for the fs-verity owner"
+	depends on KEYS && ASYMMETRIC_KEY_TYPE = y
+	depends on ASYMMETRIC_PUBLIC_KEY_SUBTYPE = y && PUBLIC_KEY_ALGO_RSA = y
+	depends on X509_CERTIFICATE_PARSER = y
+	depends on CRYPTO_MANAGER = y
+	depends on CRYPTO_RSA_SIG = y && CRYPTO_RSA_SIG_TEST
+	depends on CRYPTO_RSA_RAW_TEST
+	depends on CRYPTO_SHA256 = y && CRYPTO_SHA512 = y
+	depends on SYSTEM_BLACKLIST_KEYRING
+	select X509_RAW_KEY_PAYLOAD
+	select X509_RAW_SIG_VERIFY
+	select X509_RAW_KEY_SIG_VERIFY
+	default n
+	help
+	  Build the internal standard DER SignedData verification path for
+	  the explicitly owned fs-verity keyring. It uses the actual RSA
+	  signature provider, its crypto-manager self-tests, retained raw
+	  X.509 identities, real system hash blacklist and checked held key
+	  references. It does not expose a generic system-keyring verifier
+	  or select a sentinel trust ring. This alone does not enable
+	  fs-verity for any filesystem.
 
 endif # ASYMMETRIC_KEY_TYPE
