@@ -324,8 +324,15 @@ extern void key_set_timeout(struct key *, unsigned);
  */
 static inline bool key_is_instantiated(const struct key *key)
 {
-	return test_bit(KEY_FLAG_INSTANTIATED, &key->flags) &&
-		!test_bit(KEY_FLAG_NEGATIVE, &key->flags);
+	unsigned long flags = ACCESS_ONCE(key->flags);
+
+	if (!(flags & (1UL << KEY_FLAG_INSTANTIATED)) ||
+	    (flags & (1UL << KEY_FLAG_NEGATIVE)))
+		return false;
+	/* Pair with publication of the positive key payload, including
+	 * a successful update of a negatively instantiated key. */
+	smp_rmb();
+	return true;
 }
 
 #define rcu_dereference_key(KEY)					\

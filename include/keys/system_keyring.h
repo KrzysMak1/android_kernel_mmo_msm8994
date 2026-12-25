@@ -20,4 +20,10 @@ extern struct key *system_trusted_keyring;
 
 #endif
 
+#ifdef CONFIG_SYSTEM_BLACKLIST_KEYRING
+extern int mark_hash_blacklisted(const char *hash);
+extern int is_hash_blacklisted(const u8 *hash, size_t hash_len,
+			       const char *type);
+#endif
+
 #endif /* _KEYS_SYSTEM_KEYRING_H */

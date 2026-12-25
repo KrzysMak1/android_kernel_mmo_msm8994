@@ -522,6 +522,146 @@ key_ref_t keyring_search(key_ref_t keyring,
 EXPORT_SYMBOL(keyring_search);
 
 #ifdef CONFIG_X509_RAW_KEY_PAYLOAD
+
+/*
+ * Search the same bounded ring tree as ordinary keyring search, but don't
+ * return an arbitrary key when an exact typed identity is ambiguous.
+ * This is a permission-bearing lookup only.  The caller must separately
+ * own/select its ring and must not interpret a lookup as trust.
+ */
+static key_ref_t keyring_search_asymmetric_unique(key_ref_t keyring_ref,
+					struct key_type *type,
+					const void *description,
+					key_match_func_t match)
+{
+	struct {
+		struct key *keyring;
+		struct keyring_list *keylist;
+		int kix;
+	} stack[KEYRING_SEARCH_MAX_DEPTH];
+	struct key *matched_path[KEYRING_SEARCH_MAX_DEPTH + 1];
+	const struct cred *cred = current_cred();
+	struct key *keyring = key_ref_to_ptr(keyring_ref), *key, *found = NULL;
+	struct keyring_list *keylist;
+	unsigned long possessed = is_key_possessed(keyring_ref);
+	key_ref_t result, ref;
+	int ret, nkeys, kix, sp = 0, depth = 0, i;
+	struct timespec now;
+
+	ret = key_task_permission(keyring_ref, cred, KEY_SEARCH);
+	if (ret)
+		return ERR_PTR(ret);
+	if (keyring->type != &key_type_keyring)
+		return ERR_PTR(-ENOTDIR);
+	ret = key_validate(keyring);
+	if (ret)
+		return ERR_PTR(ret);
+	if (!key_is_instantiated(keyring))
+		return ERR_PTR(-ENOKEY);
+
+	rcu_read_lock();
+descend:
+	if (!key_is_instantiated(keyring) || key_validate(keyring))
+		goto not_this_keyring;
+	keylist = rcu_dereference(keyring->payload.subscriptions);
+	if (!keylist)
+		goto not_this_keyring;
+
+	nkeys = keylist->nkeys;
+	smp_rmb();
+	for (kix = 0; kix < nkeys; kix++) {
+		key = rcu_dereference(keylist->keys[kix]);
+		if (key->type != type || !key_is_instantiated(key) ||
+		    key_validate(key) || !match(key, description))
+			continue;
+		ref = make_key_ref(key, possessed);
+		if (key_task_permission(ref, cred, KEY_SEARCH))
+			continue;
+		/* The same actual key may be linked into multiple rings. */
+		if (found == key)
+			continue;
+		if (found) {
+			result = ERR_PTR(-EKEYREJECTED);
+			goto out;
+		}
+		found = key;
+		for (i = 0; i < sp; i++)
+			matched_path[i] = stack[i].keyring;
+		matched_path[sp] = keyring;
+		depth = sp + 1;
+	}
+
+	kix = 0;
+ascend:
+	nkeys = keylist->nkeys;
+	smp_rmb();
+	for (; kix < nkeys; kix++) {
+		key = rcu_dereference(keylist->keys[kix]);
+		if (key->type != &key_type_keyring ||
+		    sp >= KEYRING_SEARCH_MAX_DEPTH)
+			continue;
+		if (key_task_permission(make_key_ref(key, possessed),
+					cred, KEY_SEARCH))
+			continue;
+		stack[sp].keyring = keyring;
+		stack[sp].keylist = keylist;
+		stack[sp].kix = kix;
+		sp++;
+		keyring = key;
+		goto descend;
+	}
+
+not_this_keyring:
+	if (sp > 0) {
+		sp--;
+		keyring = stack[sp].keyring;
+		keylist = stack[sp].keylist;
+		kix = stack[sp].kix + 1;
+		goto ascend;
+	}
+
+	/* A scan without an eligible identity is a normal lookup miss. */
+	result = ERR_PTR(-ENOKEY);
+	if (!found)
+		goto out;
+
+	/* Revalidate the observed authorized path and the actual member
+	 * before taking its reference.  This is an RCU lookup snapshot,
+	 * not permanent ring membership. */
+	for (i = 0; i < depth; i++) {
+		key = matched_path[i];
+		ret = key_task_permission(make_key_ref(key, possessed),
+					  cred, KEY_SEARCH);
+		if (!ret)
+			ret = key_validate(key);
+		if (!ret && !key_is_instantiated(key))
+			ret = -ENOKEY;
+		if (ret) {
+			result = ERR_PTR(ret);
+			goto out;
+		}
+	}
+	ret = key_task_permission(make_key_ref(found, possessed),
+				  cred, KEY_SEARCH);
+	if (!ret)
+		ret = key_validate(found);
+	if (!ret && !key_is_instantiated(found))
+		ret = -ENOKEY;
+	if (ret) {
+		result = ERR_PTR(ret);
+		goto out;
+	}
+	key_get(found);
+	now = current_kernel_time();
+	found->last_used_at = now.tv_sec;
+	for (i = 0; i < depth; i++)
+		matched_path[i]->last_used_at = now.tv_sec;
+	result = make_key_ref(found, possessed);
+out:
+	rcu_read_unlock();
+	return result;
+}
+
 /**
  * keyring_search_asymmetric_match - Search by typed asymmetric identity
  * @keyring: held permission-bearing reference to the root keyring
@@ -545,8 +685,7 @@ key_ref_t keyring_search_asymmetric_match(key_ref_t keyring,
 	    !description || !match)
 		return ERR_PTR(-EINVAL);
 
-	return keyring_search_aux(keyring, current_cred(), type,
-				  description, match, false);
+	return keyring_search_asymmetric_unique(keyring, type, description, match);
 }
 EXPORT_SYMBOL_GPL(keyring_search_asymmetric_match);
 
