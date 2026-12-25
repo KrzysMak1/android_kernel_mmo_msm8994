@@ -590,13 +590,11 @@ static bool is_alive(struct f2fs_sb_info *sbi, struct f2fs_summary *sum,
 	return true;
 }
 
-#ifdef CONFIG_FS_VERITY
 /*
- * Prepare the raw block migration needed by a future authenticated-data
- * owner.  Read the actual source before changing its SIT ownership.  Do
- * not use a cached source as proof of the current disk block's contents.
- * The phase-4 caller holds both DIO/GC semaphores and gc_mutex.  This
- * path is still selected only for the existing encrypted regular files.
+ * Move the existing encrypted regular file's raw block. Read the actual
+ * source before changing its SIT ownership; the phase-4 owner holds both
+ * DIO/GC semaphores and gc_mutex. Do not publish a new dnode address before
+ * the real destination has been accepted by the write path.
  */
 static int move_data_block_raw(struct inode *inode, block_t bidx,
 				unsigned int segno, int off)
@@ -754,118 +752,7 @@ static void move_encrypted_block(struct inode *inode, block_t bidx,
 {
 	move_data_block_raw(inode, bidx, segno, off);
 }
-#else
-static void move_encrypted_block(struct inode *inode, block_t bidx,
-							unsigned int segno, int off)
-{
-	struct f2fs_io_info fio = {
-		.sbi = F2FS_I_SB(inode),
-		.type = DATA,
-		.temp = COLD,
-		.op = REQ_OP_READ,
-		.op_flags = REQ_SYNC,
-		.encrypted_page = NULL,
-		.in_list = false,
-	};
-	struct dnode_of_data dn;
-	struct f2fs_summary sum;
-	struct node_info ni;
-	struct page *page;
-	block_t newaddr;
-	int err;
 
-	/* do not read out */
-	page = f2fs_grab_cache_page(inode->i_mapping, bidx, false);
-	if (!page)
-		return;
-
-	if (!check_valid_map(F2FS_I_SB(inode), segno, off))
-		goto out;
-
-	if (f2fs_is_atomic_file(inode))
-		goto out;
-
-	set_new_dnode(&dn, inode, NULL, NULL, 0);
-	err = get_dnode_of_data(&dn, bidx, LOOKUP_NODE);
-	if (err)
-		goto out;
-
-	if (unlikely(dn.data_blkaddr == NULL_ADDR)) {
-		ClearPageUptodate(page);
-		goto put_out;
-	}
-
-	/*
-	 * don't cache encrypted data into meta inode until previous dirty
-	 * data were writebacked to avoid racing between GC and flush.
-	 */
-	f2fs_wait_on_page_writeback(page, DATA, true);
-
-	get_node_info(fio.sbi, dn.nid, &ni);
-	set_summary(&sum, dn.nid, dn.ofs_in_node, ni.version);
-
-	/* read page */
-	fio.page = page;
-	fio.new_blkaddr = fio.old_blkaddr = dn.data_blkaddr;
-
-	allocate_data_block(fio.sbi, NULL, fio.old_blkaddr, &newaddr,
-					&sum, CURSEG_COLD_DATA, NULL, false);
-
-	fio.encrypted_page = f2fs_grab_cache_page(META_MAPPING(fio.sbi),
-							newaddr, true);
-	if (!fio.encrypted_page) {
-		err = -ENOMEM;
-		goto recover_block;
-	}
-
-	err = f2fs_submit_page_bio(&fio);
-	if (err)
-		goto put_page_out;
-
-	/* write page */
-	lock_page(fio.encrypted_page);
-
-	if (unlikely(fio.encrypted_page->mapping != META_MAPPING(fio.sbi))) {
-		err = -EIO;
-		goto put_page_out;
-	}
-	if (unlikely(!PageUptodate(fio.encrypted_page))) {
-		err = -EIO;
-		goto put_page_out;
-	}
-
-	set_page_dirty(fio.encrypted_page);
-	f2fs_wait_on_page_writeback(fio.encrypted_page, DATA, true);
-	if (clear_page_dirty_for_io(fio.encrypted_page))
-		dec_page_count(fio.sbi, F2FS_DIRTY_META);
-
-	set_page_writeback(fio.encrypted_page);
-
-	/* allocate block address */
-	f2fs_wait_on_page_writeback(dn.node_page, NODE, true);
-
-	fio.op = REQ_OP_WRITE;
-	fio.op_flags = REQ_SYNC | REQ_NOIDLE;
-	fio.new_blkaddr = newaddr;
-	f2fs_submit_page_write(&fio);
-
-	f2fs_update_data_blkaddr(&dn, newaddr);
-	set_inode_flag(inode, FI_APPEND_WRITE);
-	if (page->index == 0)
-		set_inode_flag(inode, FI_FIRST_BLOCK_WRITTEN);
-put_page_out:
-	f2fs_put_page(fio.encrypted_page, 1);
-recover_block:
-	if (err)
-		__f2fs_replace_block(fio.sbi, &sum, newaddr, fio.old_blkaddr,
-								true, true);
-put_out:
-	f2fs_put_dnode(&dn);
-out:
-	f2fs_put_page(page, 1);
-}
-
-#endif
 
 static void move_data_page(struct inode *inode, block_t bidx, int gc_type,
 							unsigned int segno, int off)
