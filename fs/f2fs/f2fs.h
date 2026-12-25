@@ -2829,6 +2829,11 @@ int lookup_journal_in_cursum(struct f2fs_journal *journal, int type,
 			unsigned int val, int alloc);
 void flush_sit_entries(struct f2fs_sb_info *sbi, struct cp_control *cpc);
 int build_segment_manager(struct f2fs_sb_info *sbi);
+#ifdef CONFIG_QUOTA
+int f2fs_build_segment_manager_deferred_discard(struct f2fs_sb_info *sbi);
+int f2fs_prepare_discard_thread_locked(struct f2fs_sb_info *sbi);
+void f2fs_wake_discard_thread_locked(struct f2fs_sb_info *sbi);
+#endif
 void destroy_segment_manager(struct f2fs_sb_info *sbi);
 int __init create_segment_manager_caches(void);
 void destroy_segment_manager_caches(void);
