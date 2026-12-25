@@ -1990,7 +1990,8 @@ EXPORT_SYMBOL(dquot_free_inode);
  * A transaction must be started when entering this function.
  *
  */
-int __dquot_transfer(struct inode *inode, struct dquot **transfer_to)
+static int __dquot_transfer_common(struct inode *inode, struct dquot **transfer_to,
+			const struct kqid *project_from, const struct kqid *project_to)
 {
 	qsize_t space, cur_space;
 	qsize_t rsv_space = 0;
@@ -2004,7 +2005,7 @@ int __dquot_transfer(struct inode *inode, struct dquot **transfer_to)
 	/* First test before acquiring mutex - solves deadlocks when we
          * re-enter the quota code and are already holding the mutex */
 	if (IS_NOQUOTA(inode))
-		return 0;
+		return project_from ? -EINVAL : 0;
 	/* Initialize the arrays */
 	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
 		warn_to[cnt].w_type = QUOTA_NL_NOWARN;
@@ -2014,7 +2015,24 @@ int __dquot_transfer(struct inode *inode, struct dquot **transfer_to)
 	down_write(&sb_dqopt(inode->i_sb)->dqptr_sem);
 	if (IS_NOQUOTA(inode)) {	/* File without quota accounting? */
 		up_write(&sb_dqopt(inode->i_sb)->dqptr_sem);
-		return 0;
+		return project_from ? -EINVAL : 0;
+	}
+	if (project_from) {
+		struct super_block *sb = inode->i_sb;
+		struct dquot *from = inode->i_dquot[PRJQUOTA];
+		struct dquot *to = transfer_to[PRJQUOTA];
+
+		/* Prepared project refs may not be silently skipped. */
+		if (!project_to || transfer_to[USRQUOTA] || transfer_to[GRPQUOTA] ||
+		    !sb->dq_op || !sb->dq_op->get_projid ||
+		    !sb_has_quota_active(sb, PRJQUOTA) ||
+		    !from || !to || from == to ||
+		    from->dq_sb != sb || to->dq_sb != sb ||
+		    !qid_eq(from->dq_id, *project_from) ||
+		    !qid_eq(to->dq_id, *project_to)) {
+			up_write(&sb_dqopt(sb)->dqptr_sem);
+			return -EINVAL;
+		}
 	}
 	spin_lock(&dq_data_lock);
 	cur_space = inode_get_bytes(inode);
@@ -2088,6 +2106,10 @@ over_quota:
 	flush_warnings(warn_to);
 	return ret;
 }
+int __dquot_transfer(struct inode *inode, struct dquot **transfer_to)
+{
+	return __dquot_transfer_common(inode, transfer_to, NULL, NULL);
+}
 EXPORT_SYMBOL(__dquot_transfer);
 
 /* Wrapper for transferring ownership of an inode for uid/gid only
@@ -2155,6 +2177,47 @@ out_put:
 	return ret;
 }
 EXPORT_SYMBOL(dquot_transfer_checked);
+
+/*
+ * The filesystem caller owns the live inode and stable quota lifecycle.
+ * Acquire the real target dquot before taking its filesystem transaction
+ * lock; generic acquire/release may perform quota I/O.
+ */
+struct dquot *dquot_prepare_project_transfer(struct inode *inode, kprojid_t projid)
+{
+	struct super_block *sb = inode->i_sb;
+
+	if (IS_NOQUOTA(inode) || !sb->dq_op || !sb->dq_op->get_projid ||
+	    !sb_has_quota_active(sb, PRJQUOTA))
+		return ERR_PTR(-EINVAL);
+	return dqget_checked(sb, make_kqid_projid(projid));
+}
+EXPORT_SYMBOL_GPL(dquot_prepare_project_transfer);
+
+/*
+ * Caller still owns the inode and quota-state lifetime and must establish
+ * its transaction. On success replace the prepared target with the prior
+ * project reference; release that reference after the transaction unlock.
+ * On error the caller keeps the prepared target reference unchanged.
+ */
+int dquot_transfer_project_prepared(struct inode *inode, kprojid_t old,
+				    kprojid_t new, struct dquot **prepared)
+{
+	struct dquot *transfer_to[MAXQUOTAS] = {};
+	struct kqid from = make_kqid_projid(old);
+	struct kqid to = make_kqid_projid(new);
+	int ret;
+
+	if (!prepared || IS_ERR_OR_NULL(*prepared) || projid_eq(old, new))
+		return -EINVAL;
+	transfer_to[PRJQUOTA] = *prepared;
+	ret = __dquot_transfer_common(inode, transfer_to, &from, &to);
+	if (!ret)
+		*prepared = transfer_to[PRJQUOTA];
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dquot_transfer_project_prepared);
+
 
 /*
  * Write info of quota file to disk
