@@ -352,6 +352,10 @@ int x509_note_signature(void *context, size_t hdrlen,
 		return -EINVAL;
 	}
 
+	/* Retain the RSA BIT STRING representation used by both verify paths. */
+	if (vlen < 1 || *(const u8 *)value != 0)
+		return -EBADMSG;
+
 	ctx->cert->sig = value;
 	ctx->cert->sig_size = vlen;
 	return 0;
@@ -516,7 +520,9 @@ int x509_extract_key_data(void *context, size_t hdrlen,
 	if (ctx->last_oid != OID_rsaEncryption)
 		return -ENOPKG;
 
-	/* There seems to be an extraneous 0 byte on the front of the data */
+	/* Discard the octet-aligned RSA BIT STRING metadata. */
+	if (vlen < 1 || *(const u8 *)value != 0)
+		return -EBADMSG;
 	ctx->cert->pkey_algo = PKEY_ALGO_RSA;
 	ctx->key = value + 1;
 	ctx->key_size = vlen - 1;
