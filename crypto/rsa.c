@@ -178,9 +178,11 @@ static int rsa_check_key_length(unsigned int len)
 static int rsa_check_mpi_key(struct rsa_mpi_key *key, bool private)
 {
 	unsigned int bits = mpi_get_nbits(key->n);
+	unsigned int e_bits = mpi_get_nbits(key->e);
 
 	if (rsa_check_key_length(bits) || !mpi_test_bit(key->n, 0) ||
-	    mpi_cmp_ui(key->e, 3) < 0 || !mpi_test_bit(key->e, 0) ||
+	    e_bits < 2 || mpi_cmp_ui(key->e, 3) < 0 ||
+	    !mpi_test_bit(key->e, 0) ||
 	    mpi_cmp(key->e, key->n) >= 0)
 		return -EINVAL;
 
@@ -188,7 +190,7 @@ static int rsa_check_mpi_key(struct rsa_mpi_key *key, bool private)
 	 * mature provider's additional modulus and exponent bounds.
 	 */
 	if (fips_enabled && (bits < 2048 ||
-	    mpi_cmp_ui(key->e, 65536) <= 0 || mpi_get_nbits(key->e) > 256))
+	    mpi_cmp_ui(key->e, 65536) <= 0 || e_bits > 256))
 		return -EINVAL;
 
 	if (private && (mpi_cmp_ui(key->d, 0) <= 0 ||
