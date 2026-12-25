@@ -11,6 +11,8 @@
 
 #include <crypto/public_key.h>
 
+struct asymmetric_key_id;
+
 struct x509_certificate {
 	struct x509_certificate *next;
 	struct public_key *pub;			/* Public key details */
@@ -29,6 +31,8 @@ struct x509_certificate {
 	size_t		sig_size;		/* Size of sigature */
 	u8		*raw_key;		/* Owned RSAPublicKey DER, optional */
 	unsigned int	raw_key_size;
+	struct asymmetric_key_id *raw_id;	/* Owned issuer/serial ID */
+	struct asymmetric_key_id *raw_skid;	/* Owned optional SKID */
 };
 
 /*
@@ -37,7 +41,8 @@ struct x509_certificate {
 extern void x509_free_certificate(struct x509_certificate *cert);
 extern struct x509_certificate *x509_cert_parse(const void *data, size_t datalen);
 /*
- * The raw DER copy belongs to the certificate until x509_free_certificate().
+ * The raw DER copy and binary identities belong to the certificate until
+ * x509_free_certificate().  These identities do not establish trust.
  * TBS and signature pointers still borrow the original input; keep it alive
  * for as long as those pointers are used.
  */
