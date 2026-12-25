@@ -561,6 +561,14 @@ static int recover_orphan_inode(struct f2fs_sb_info *sbi, nid_t ino)
 		return PTR_ERR(inode);
 	}
 
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		err = f2fs_initialize_dquot(inode);
+		if (err) {
+			iput(inode);
+			set_sbi_flag(sbi, SBI_NEED_FSCK);
+			return err;
+		}
+	}
 	clear_nlink(inode);
 
 	/* truncate all the data during iput */

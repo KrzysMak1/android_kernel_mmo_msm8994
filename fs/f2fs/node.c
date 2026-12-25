@@ -19,6 +19,9 @@
 #include "f2fs.h"
 #include "node.h"
 #include "segment.h"
+#ifdef CONFIG_QUOTA
+#include "xattr.h"
+#endif
 #include "trace.h"
 #include <trace/events/f2fs.h>
 
@@ -2226,6 +2229,31 @@ int recover_xattr_data(struct inode *inode, struct page *page, block_t blkaddr)
 	set_node_addr(sbi, &ni, NULL_ADDR, false);
 
 recover_xnid:
+#ifdef CONFIG_QUOTA
+	/*
+	 * Mature replay allocates a fresh xattr node and uses the ordinary
+	 * charged node-page transaction. Do not ignore quota/space errors or
+	 * copy the old footer over that newly allocated node.
+	 */
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		struct dnode_of_data dn;
+
+		if (!alloc_nid(sbi, &new_xnid))
+			return -ENOSPC;
+		set_new_dnode(&dn, inode, NULL, NULL, new_xnid);
+		xpage = new_node_page(&dn, XATTR_NODE_OFFSET, NULL);
+		if (IS_ERR(xpage)) {
+			alloc_nid_failed(sbi, new_xnid);
+			return PTR_ERR(xpage);
+		}
+		alloc_nid_done(sbi, new_xnid);
+		update_inode_page(inode);
+		memcpy(F2FS_NODE(xpage), F2FS_NODE(page), VALID_XATTR_BLOCK_SIZE);
+		set_page_dirty(xpage);
+		f2fs_put_page(xpage, 1);
+		return 0;
+	}
+#endif
 	/* 2: update xattr nid in inode */
 	remove_free_nid(sbi, new_xnid);
 	f2fs_i_xnid_write(inode, new_xnid);
@@ -2255,6 +2283,9 @@ int recover_inode_page(struct f2fs_sb_info *sbi, struct page *page)
 	nid_t ino = ino_of_node(page);
 	struct node_info old_ni, new_ni;
 	struct page *ipage;
+#ifdef CONFIG_QUOTA
+	bool hidden = f2fs_hidden_quota_cp_enabled(sbi);
+#endif
 
 	get_node_info(sbi, ino, &old_ni);
 
@@ -2267,6 +2298,16 @@ retry:
 		goto retry;
 	}
 
+#ifdef CONFIG_QUOTA
+	if (hidden) {
+		int err = inc_valid_node_count(sbi, NULL, true);
+
+		if (err) {
+			f2fs_put_page(ipage, 1);
+			return err;
+		}
+	}
+#endif
 	/* Should not use this inode from free nid list */
 	remove_free_nid(sbi, ino);
 
@@ -2287,8 +2328,11 @@ retry:
 	new_ni = old_ni;
 	new_ni.ino = ino;
 
-	if (unlikely(inc_valid_node_count(sbi, NULL, true)))
-		WARN_ON(1);
+#ifdef CONFIG_QUOTA
+	if (!hidden)
+#endif
+		if (unlikely(inc_valid_node_count(sbi, NULL, true)))
+			WARN_ON(1);
 	set_node_addr(sbi, &new_ni, NEW_ADDR, false);
 	inc_valid_inode_count(sbi);
 	set_page_dirty(ipage);

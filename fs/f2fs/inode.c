@@ -481,6 +481,31 @@ int f2fs_write_inode(struct inode *inode, struct writeback_control *wbc)
 	return 0;
 }
 
+#ifdef CONFIG_QUOTA
+/*
+ * Called under the operation lock for ordinary setattr, or during exclusive
+ * POR. Keep the inode owner and the already transferred quota references
+ * coherent before later fallible metadata changes.
+ */
+int f2fs_transfer_hidden_quota(struct inode *inode, struct iattr *attr)
+{
+	int err = dquot_transfer_checked(inode, attr);
+
+	if (err) {
+		/* A limit refusal does not change counters or imply repair. */
+		if (err != -EDQUOT)
+			f2fs_hidden_quota_mark_repair(F2FS_I_SB(inode));
+		return err;
+	}
+	if (attr->ia_valid & ATTR_UID)
+		inode->i_uid = attr->ia_uid;
+	if (attr->ia_valid & ATTR_GID)
+		inode->i_gid = attr->ia_gid;
+	f2fs_mark_inode_dirty_sync(inode, true);
+	return 0;
+}
+#endif
+
 /*
  * Called at the last iput() if i_nlink is zero
  */
@@ -509,7 +534,10 @@ void f2fs_evict_inode(struct inode *inode)
 	if (inode->i_nlink || is_bad_inode(inode))
 		goto no_delete;
 
-	dquot_initialize(inode);
+	/* Eviction cannot return an error. Checked initialization marks the
+	 * hidden quota metadata for repair; complete the existing cleanup.
+	 */
+	(void)f2fs_initialize_dquot(inode);
 
 	remove_ino_entry(sbi, inode->i_ino, APPEND_INO);
 	remove_ino_entry(sbi, inode->i_ino, UPDATE_INO);
@@ -543,7 +571,15 @@ retry:
 
 	if (err)
 		update_inode_page(inode);
-	dquot_free_inode(inode);
+	/* A hidden quota inode charge is released with the inode node, not
+	 * merely because this VFS inode is being evicted.
+	 */
+	if (!f2fs_use_hidden_quota_accounting(inode))
+		dquot_free_inode(inode);
+#ifdef CONFIG_QUOTA
+	else if (err)
+		f2fs_hidden_quota_mark_repair(sbi);
+#endif
 	sb_end_intwrite(inode->i_sb);
 no_delete:
 	dquot_drop(inode);

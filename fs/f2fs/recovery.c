@@ -69,7 +69,8 @@ static struct fsync_inode_entry *get_fsync_inode(struct list_head *head,
 }
 
 static struct fsync_inode_entry *add_fsync_inode(struct f2fs_sb_info *sbi,
-					struct list_head *head, nid_t ino)
+					struct list_head *head, nid_t ino,
+					bool replay, bool quota_inode)
 {
 	struct inode *inode;
 	struct fsync_inode_entry *entry;
@@ -77,6 +78,23 @@ static struct fsync_inode_entry *add_fsync_inode(struct f2fs_sb_info *sbi,
 	inode = f2fs_iget_retry(sbi->sb, ino);
 	if (IS_ERR(inode))
 		return ERR_CAST(inode);
+
+#ifdef CONFIG_QUOTA
+	/* Check-only scans must not acquire persistent quota structures.
+	 * POR owns both active quota types before actual recovery.
+	 */
+	if (replay && f2fs_use_hidden_quota_accounting(inode)) {
+		int err = f2fs_initialize_dquot(inode);
+
+		if (!err && quota_inode)
+			err = dquot_alloc_inode(inode);
+		if (err) {
+			f2fs_hidden_quota_mark_repair(sbi);
+			iput(inode);
+			return ERR_PTR(err);
+		}
+	}
+#endif
 
 	entry = f2fs_kmem_cache_alloc(fsync_entry_slab, GFP_F2FS_ZERO);
 	entry->inode = inode;
@@ -107,7 +125,7 @@ static int recover_dentry(struct inode *inode, struct page *ipage,
 
 	entry = get_fsync_inode(dir_list, pino);
 	if (!entry) {
-		entry = add_fsync_inode(F2FS_I_SB(inode), dir_list, pino);
+		entry = add_fsync_inode(F2FS_I_SB(inode), dir_list, pino, true, false);
 		if (IS_ERR(entry)) {
 			dir = ERR_CAST(entry);
 			err = PTR_ERR(entry);
@@ -139,6 +157,13 @@ retry:
 			if (err == -ENOENT)
 				err = -EEXIST;
 			goto out_unmap_put;
+		}
+		if (f2fs_use_hidden_quota_accounting(einode)) {
+			err = f2fs_initialize_dquot(einode);
+			if (err) {
+				iput(einode);
+				goto out_unmap_put;
+			}
 		}
 		err = acquire_orphan_inode(F2FS_I_SB(inode));
 		if (err) {
@@ -173,11 +198,39 @@ out:
 	return err;
 }
 
-static void recover_inode(struct inode *inode, struct page *page)
+static int recover_inode(struct inode *inode, struct page *page)
 {
 	struct f2fs_inode *raw = F2FS_INODE(page);
 	char *name;
 
+#ifdef CONFIG_QUOTA
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		struct iattr attr;
+		int err;
+
+		memset(&attr, 0, sizeof(attr));
+		/* This 3.10 tree uses init_user_ns in its on-disk UID/GID
+		 * helpers; no project ID or extra-attribute layout is implied.
+		 */
+		attr.ia_uid = make_kuid(&init_user_ns, le32_to_cpu(raw->i_uid));
+		attr.ia_gid = make_kgid(&init_user_ns, le32_to_cpu(raw->i_gid));
+		if (!uid_valid(attr.ia_uid) || !gid_valid(attr.ia_gid)) {
+			f2fs_hidden_quota_mark_repair(F2FS_I_SB(inode));
+			return -EINVAL;
+		}
+		if (!uid_eq(attr.ia_uid, inode->i_uid))
+			attr.ia_valid |= ATTR_UID;
+		if (!gid_eq(attr.ia_gid, inode->i_gid))
+			attr.ia_valid |= ATTR_GID;
+		if (attr.ia_valid) {
+			err = f2fs_transfer_hidden_quota(inode, &attr);
+			if (err) {
+				f2fs_hidden_quota_mark_repair(F2FS_I_SB(inode));
+				return err;
+			}
+		}
+	}
+#endif
 	inode->i_mode = le16_to_cpu(raw->i_mode);
 	f2fs_i_size_write(inode, le64_to_cpu(raw->i_size));
 	inode->i_atime.tv_sec = le64_to_cpu(raw->i_atime);
@@ -196,6 +249,7 @@ static void recover_inode(struct inode *inode, struct page *page)
 
 	f2fs_msg(inode->i_sb, KERN_NOTICE, "recover_inode: ino = %x, name = %s",
 			ino_of_node(page), name);
+	return 0;
 }
 
 static int find_fsync_dnodes(struct f2fs_sb_info *sbi, struct list_head *head,
@@ -226,21 +280,31 @@ static int find_fsync_dnodes(struct f2fs_sb_info *sbi, struct list_head *head,
 
 		entry = get_fsync_inode(head, ino_of_node(page));
 		if (!entry) {
+			bool quota_inode = false;
+
 			if (!check_only &&
 					IS_INODE(page) && is_dent_dnode(page)) {
 				err = recover_inode_page(sbi, page);
 				if (err)
 					break;
+				quota_inode = true;
 			}
 
 			/*
 			 * CP | dnode(F) | inode(DF)
 			 * For this case, we should not give up now.
 			 */
-			entry = add_fsync_inode(sbi, head, ino_of_node(page));
+			entry = add_fsync_inode(sbi, head, ino_of_node(page),
+							!check_only, quota_inode);
 			if (IS_ERR(entry)) {
 				err = PTR_ERR(entry);
 				if (err == -ENOENT) {
+#ifdef CONFIG_QUOTA
+					if (quota_inode && f2fs_hidden_quota_cp_enabled(sbi)) {
+						f2fs_hidden_quota_mark_repair(sbi);
+						break;
+					}
+#endif
 					err = 0;
 					goto next;
 				}
@@ -332,6 +396,14 @@ got_it:
 		inode = f2fs_iget_retry(sbi->sb, ino);
 		if (IS_ERR(inode))
 			return PTR_ERR(inode);
+		if (f2fs_use_hidden_quota_accounting(inode)) {
+			int err = f2fs_initialize_dquot(inode);
+
+			if (err) {
+				iput(inode);
+				return err;
+			}
+		}
 	} else {
 		inode = dn->inode;
 	}
@@ -438,7 +510,13 @@ retry_dn:
 		 */
 		if (dest == NEW_ADDR) {
 			truncate_data_blocks_range(&dn, 1);
-			reserve_new_block(&dn);
+			if (f2fs_use_hidden_quota_accounting(inode)) {
+				err = reserve_new_block(&dn);
+				if (err)
+					goto err;
+			} else {
+				reserve_new_block(&dn);
+			}
 			continue;
 		}
 
@@ -448,11 +526,13 @@ retry_dn:
 			if (src == NULL_ADDR) {
 				err = reserve_new_block(&dn);
 #ifdef CONFIG_F2FS_FAULT_INJECTION
-				while (err)
-					err = reserve_new_block(&dn);
+				if (!f2fs_use_hidden_quota_accounting(inode))
+					while (err)
+						err = reserve_new_block(&dn);
 #endif
-				/* We should not get -ENOSPC */
-				f2fs_bug_on(sbi, err);
+				/* Hidden quota reservation can report a real error. */
+				if (!f2fs_use_hidden_quota_accounting(inode))
+					f2fs_bug_on(sbi, err);
 				if (err)
 					goto err;
 			}
@@ -524,8 +604,13 @@ static int recover_data(struct f2fs_sb_info *sbi, struct list_head *inode_list,
 		 * In this case, we can lose the latest inode(x).
 		 * So, call recover_inode for the inode update.
 		 */
-		if (IS_INODE(page))
-			recover_inode(entry->inode, page);
+		if (IS_INODE(page)) {
+			err = recover_inode(entry->inode, page);
+			if (err) {
+				f2fs_put_page(page, 1);
+				break;
+			}
+		}
 		if (entry->last_dentry == blkaddr) {
 			err = recover_dentry(entry->inode, page, dir_list);
 			if (err) {
