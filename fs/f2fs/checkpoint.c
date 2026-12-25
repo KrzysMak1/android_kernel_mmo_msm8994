@@ -1399,7 +1399,7 @@ int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 	bool quota_cp = false, quota_synced = false;
 	bool had_quota_marker;
 
-	if (f2fs_hidden_quota_cp_enabled(sbi) && !quota_locked)
+	if (f2fs_has_hidden_quota_identity(sbi) && !quota_locked)
 		return -EAGAIN;
 #endif
 
@@ -1522,7 +1522,7 @@ out:
 /* Known VFS/mount/recovery callers already hold s_umount. */
 int write_checkpoint_locked(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 {
-	if (f2fs_hidden_quota_cp_enabled(sbi))
+	if (f2fs_has_hidden_quota_identity(sbi))
 		lockdep_assert_held(&sbi->sb->s_umount);
 	return write_checkpoint_common(sbi, cpc, true);
 }
@@ -1530,7 +1530,7 @@ int write_checkpoint_locked(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 /* Direct filesystem callers cannot assume ownership of s_umount. */
 int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 {
-	if (f2fs_hidden_quota_cp_enabled(sbi)) {
+	if (f2fs_has_hidden_quota_identity(sbi)) {
 		int ret;
 
 		if (!down_read_trylock(&sbi->sb->s_umount))

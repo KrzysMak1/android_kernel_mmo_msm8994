@@ -487,6 +487,15 @@ void f2fs_balance_fs_bg(struct f2fs_sb_info *sbi)
 			excess_prefree_segs(sbi) ||
 			excess_dirty_nats(sbi) ||
 			f2fs_time_over(sbi, CP_TIME)) {
+#ifdef CONFIG_QUOTA
+		bool owned = f2fs_has_hidden_quota_identity(sbi);
+
+		/* DATA_FLUSH is already checkpoint-related work. Serialize it
+		 * before any data writeback, including preselector transitions.
+		 */
+		if (owned && !down_read_trylock(&sbi->sb->s_umount))
+			return;
+#endif
 		if (test_opt(sbi, DATA_FLUSH)) {
 			struct blk_plug plug;
 
@@ -494,7 +503,13 @@ void f2fs_balance_fs_bg(struct f2fs_sb_info *sbi)
 			sync_dirty_inodes(sbi, FILE_INODE);
 			blk_finish_plug(&plug);
 		}
-		f2fs_sync_fs(sbi->sb, true);
+#ifdef CONFIG_QUOTA
+		if (owned) {
+			f2fs_sync_fs_locked(sbi->sb, true);
+			up_read(&sbi->sb->s_umount);
+		} else
+#endif
+			f2fs_sync_fs(sbi->sb, true);
 		stat_inc_bg_cp_count(sbi->stat_info);
 	}
 }
