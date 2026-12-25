@@ -123,135 +123,50 @@ static bool check_layout_compatibility(struct super_block *sb,
 		return false;
 	}
 	/*
-	 * The Android 12L image profile uses single-block compressed
-	 * pclusters, not the newer shared COMPR_CFGS/BIG_PCLUSTER bit.
-	 * Reject those layouts rather than changing their interpretation.
+	 * The Android 12L profile stays single-block by default. The shared
+	 * COMPR_CFGS/BIG_PCLUSTER bit is supported only by the separately
+	 * selected bounded LZ4 profile, with its config checked below.
 	 */
 	if (feature & EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER) {
-		erofs_err(sb, "compression configs/big pclusters unsupported in legacy profile");
-		return false;
+		if (!IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER) ||
+		    !(feature & EROFS_FEATURE_INCOMPAT_LZ4_0PADDING)) {
+			erofs_err(sb, "compression configuration outside selected profile");
+			return false;
+		}
 	}
 	return true;
 }
 
 #ifdef CONFIG_EROFS_FS_ZIP
-/* read variable-sized metadata, offset will be aligned by 4-byte */
-static void *erofs_read_metadata(struct super_block *sb, struct page **pagep,
-				 erofs_off_t *offset, int *lengthp)
-{
-	struct page *page = *pagep;
-	u8 *buffer, *ptr;
-	int len, i, cnt;
-	erofs_blk_t blk;
-
-	*offset = round_up(*offset, 4);
-	blk = erofs_blknr(*offset);
-
-	if (!page || page->index != blk) {
-		if (page) {
-			unlock_page(page);
-			put_page(page);
-		}
-		page = erofs_get_meta_page(sb, blk);
-		if (IS_ERR(page))
-			goto err_nullpage;
-	}
-
-	ptr = kmap(page);
-	len = le16_to_cpu(*(__le16 *)&ptr[erofs_blkoff(*offset)]);
-	if (!len)
-		len = U16_MAX + 1;
-	buffer = kmalloc(len, GFP_KERNEL);
-	if (!buffer) {
-		buffer = ERR_PTR(-ENOMEM);
-		goto out;
-	}
-	*offset += sizeof(__le16);
-	*lengthp = len;
-
-	for (i = 0; i < len; i += cnt) {
-		cnt = min(EROFS_BLKSIZ - (int)erofs_blkoff(*offset), len - i);
-		blk = erofs_blknr(*offset);
-
-		if (!page || page->index != blk) {
-			if (page) {
-				kunmap(page);
-				unlock_page(page);
-				put_page(page);
-			}
-			page = erofs_get_meta_page(sb, blk);
-			if (IS_ERR(page)) {
-				kfree(buffer);
-				goto err_nullpage;
-			}
-			ptr = kmap(page);
-		}
-		memcpy(buffer + i, ptr + erofs_blkoff(*offset), cnt);
-		*offset += cnt;
-	}
-out:
-	kunmap(page);
-	*pagep = page;
-	return buffer;
-err_nullpage:
-	*pagep = NULL;
-	return page;
-}
-
+/*
+ * The selected 8 KiB profile has exactly the original LZ4 config record,
+ * adjacent to the unextended superblock in the already-held block 0.
+ */
 static int erofs_load_compr_cfgs(struct super_block *sb,
 				 struct erofs_super_block *dsb)
 {
-	struct erofs_sb_info *sbi;
-	struct page *page;
-	unsigned int algs, alg;
-	erofs_off_t offset;
-	int size, ret;
+	struct erofs_sb_info *sbi = EROFS_SB(sb);
+	const u8 *record = (const u8 *)dsb + sizeof(*dsb);
+	struct z_erofs_lz4_cfgs cfg;
+	__le16 len;
 
-	sbi = EROFS_SB(sb);
-	sbi->available_compr_algs = le16_to_cpu(dsb->u1.available_compr_algs);
-
-	if (sbi->available_compr_algs & ~Z_EROFS_ALL_COMPR_ALGS) {
-		erofs_err(sb, "try to load compressed fs with unsupported algorithms %x",
-			  sbi->available_compr_algs & ~Z_EROFS_ALL_COMPR_ALGS);
-		return -EINVAL;
-	}
-
-	offset = EROFS_SUPER_OFFSET + sbi->sb_size;
-	page = NULL;
-	alg = 0;
-	ret = 0;
-
-	for (algs = sbi->available_compr_algs; algs; algs >>= 1, ++alg) {
-		void *data;
-
-		if (!(algs & 1))
-			continue;
-
-		data = erofs_read_metadata(sb, &page, &offset, &size);
-		if (IS_ERR(data)) {
-			ret = PTR_ERR(data);
-			goto err;
-		}
-
-		switch (alg) {
-		case Z_EROFS_COMPRESSION_LZ4:
-			ret = z_erofs_load_lz4_config(sb, dsb, data, size);
-			break;
-		default:
-			DBG_BUGON(1);
-			ret = -EFAULT;
-		}
-		kfree(data);
-		if (ret)
-			goto err;
-	}
-err:
-	if (page) {
-		unlock_page(page);
-		put_page(page);
-	}
-	return ret;
+	BUILD_BUG_ON(EROFS_SUPER_OFFSET + sizeof(*dsb) + sizeof(len) +
+		     sizeof(cfg) > EROFS_BLKSIZ);
+	if (!IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER) ||
+	    sbi->sb_size != sizeof(*dsb) ||
+	    le16_to_cpu(dsb->u1.available_compr_algs) !=
+					(1 << Z_EROFS_COMPRESSION_LZ4))
+		return -EOPNOTSUPP;
+	memcpy(&len, record, sizeof(len));
+	if (le16_to_cpu(len) != sizeof(cfg))
+		return -EOPNOTSUPP;
+	memcpy(&cfg, record + sizeof(len), sizeof(cfg));
+	if (memchr_inv(cfg.reserved, 0, sizeof(cfg.reserved)))
+		return -EOPNOTSUPP;
+	sbi->available_compr_algs = 1 << Z_EROFS_COMPRESSION_LZ4;
+	return z_erofs_load_lz4_config(sb, dsb, &cfg, sizeof(cfg));
 }
+
 #else
 static int erofs_load_compr_cfgs(struct super_block *sb,
 				 struct erofs_super_block *dsb)

@@ -47,6 +47,13 @@ typedef u64 erofs_off_t;
 /* data type for filesystem-wide blocks number */
 typedef u32 erofs_blk_t;
 
+/* Bound input reservations and admitted LZ4 physical clusters together. */
+#ifdef CONFIG_EROFS_FS_LZ4_8K_PCLUSTER
+#define EROFS_LZ4_MAX_PCLUSTER_BLOCKS	2U
+#else
+#define EROFS_LZ4_MAX_PCLUSTER_BLOCKS	1U
+#endif
+
 /* all filesystem-wide lz4 configurations */
 struct erofs_sb_lz4_info {
 	/* # of pages needed for EROFS lz4 rolling decompression */

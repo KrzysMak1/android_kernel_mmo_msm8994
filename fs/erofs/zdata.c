@@ -70,6 +70,8 @@ static struct z_erofs_pcluster *z_erofs_alloc_pcluster(unsigned int nrpages)
 {
 	int i;
 
+	if (!nrpages || nrpages > EROFS_LZ4_MAX_PCLUSTER_BLOCKS)
+		return ERR_PTR(-EINVAL);
 	for (i = 0; i < ARRAY_SIZE(pcluster_pool); ++i) {
 		struct z_erofs_pcluster_slab *pcs = pcluster_pool + i;
 		struct z_erofs_pcluster *pcl;
@@ -86,12 +88,49 @@ static struct z_erofs_pcluster *z_erofs_alloc_pcluster(unsigned int nrpages)
 	return ERR_PTR(-EINVAL);
 }
 
+#ifdef CONFIG_EROFS_FS_LEGACY_DONTALLOC
+static void z_erofs_release_reserves(struct page **pages, unsigned int nr)
+{
+	unsigned int i;
+
+	for (i = 0; i < nr; ++i) {
+		if (pages[i]) {
+			put_page(pages[i]);
+			pages[i] = NULL;
+		}
+	}
+}
+
+static int z_erofs_reserve_pages(struct page **pages, unsigned int nr)
+{
+	unsigned int i;
+
+	for (i = 0; i < nr; ++i) {
+		pages[i] = alloc_page(GFP_NOFS | __GFP_NORETRY |
+				    __GFP_NOWARN | __GFP_NOMEMALLOC);
+		if (!pages[i]) {
+			z_erofs_release_reserves(pages, i);
+			return -ENOMEM;
+		}
+	}
+	return 0;
+}
+
+static void z_erofs_assert_reserves_empty(struct z_erofs_pcluster *pcl)
+{
+	unsigned int i;
+
+	for (i = 0; i < pcl->pclusterpages; ++i)
+		DBG_BUGON(READ_ONCE(pcl->legacy_reserve[i]));
+}
+#endif
+
 static void z_erofs_free_pcluster(struct z_erofs_pcluster *pcl)
 {
 	int i;
 
 #ifdef CONFIG_EROFS_FS_LEGACY_DONTALLOC
-	DBG_BUGON(READ_ONCE(pcl->legacy_reserve));
+	z_erofs_assert_reserves_empty(pcl);
 #endif
 	for (i = 0; i < ARRAY_SIZE(pcluster_pool); ++i) {
 		struct z_erofs_pcluster_slab *pcs = pcluster_pool + i;
@@ -391,7 +430,8 @@ static int z_erofs_attach_page(struct z_erofs_collector *clt,
 	int ret;
 
 	/* give priority for inplaceio */
-	if (clt->mode >= COLLECT_PRIMARY_FOLLOWED &&
+	if (clt->pcl->pclusterpages == 1 &&
+	    clt->mode >= COLLECT_PRIMARY_FOLLOWED &&
 	    type == Z_EROFS_PAGE_TYPE_EXCLUSIVE &&
 	    z_erofs_try_inplace_io(clt, page))
 		return 0;
@@ -443,7 +483,10 @@ static int z_erofs_lookup_collection(struct z_erofs_collector *clt,
 	}
 
 	cl = z_erofs_primarycollection(pcl);
-	if (cl->pageofs != (map->m_la & ~PAGE_MASK)) {
+	if (cl->pageofs != (map->m_la & ~PAGE_MASK) ||
+	    pcl->pclusterpages != map->m_plen >> PAGE_SHIFT ||
+	    pcl->algorithmformat != ((map->m_flags & EROFS_MAP_ZIPPED) ?
+		Z_EROFS_COMPRESSION_LZ4 : Z_EROFS_COMPRESSION_SHIFTED)) {
 		DBG_BUGON(1);
 		erofs_workgroup_put(grp);
 		return -EFSCORRUPTED;
@@ -472,25 +515,27 @@ static int z_erofs_lookup_collection(struct z_erofs_collector *clt,
 #ifdef CONFIG_EROFS_FS_LEGACY_DONTALLOC
 	/* NIL can only become owned under cl->lock. Allocate outside it. */
 	if (READ_ONCE(pcl->next) == Z_EROFS_PCLUSTER_NIL) {
-		struct page *reserve;
+		struct page *reserve[EROFS_LZ4_MAX_PCLUSTER_BLOCKS] = { NULL };
+		unsigned int i;
+		int err;
 
 		mutex_unlock(&cl->lock);
-		reserve = alloc_page(GFP_NOFS | __GFP_NORETRY |
-				     __GFP_NOWARN | __GFP_NOMEMALLOC);
+		err = z_erofs_reserve_pages(reserve, pcl->pclusterpages);
 		mutex_lock(&cl->lock);
 		if (READ_ONCE(pcl->next) == Z_EROFS_PCLUSTER_NIL) {
-			if (!reserve) {
+			if (err) {
 				mutex_unlock(&cl->lock);
 				erofs_workgroup_put(grp);
-				return -ENOMEM;
+				return err;
 			}
-			DBG_BUGON(READ_ONCE(pcl->legacy_reserve));
-			WRITE_ONCE(pcl->legacy_reserve, reserve);
-			reserve = NULL;
+			z_erofs_assert_reserves_empty(pcl);
+			for (i = 0; i < pcl->pclusterpages; ++i) {
+				WRITE_ONCE(pcl->legacy_reserve[i], reserve[i]);
+				reserve[i] = NULL;
+			}
 		}
-		/* An already active collection keeps its original reserve. */
-		if (reserve)
-			put_page(reserve);
+		/* An already active collection keeps its original reserves. */
+		z_erofs_release_reserves(reserve, pcl->pclusterpages);
 	}
 #endif
 	clt->pcl = pcl;
@@ -514,9 +559,7 @@ static int z_erofs_register_collection(struct z_erofs_collector *clt,
 		return PTR_ERR(pcl);
 #ifdef CONFIG_EROFS_FS_LEGACY_DONTALLOC
 	/* Reserve before making this workgroup visible or extending a chain. */
-	pcl->legacy_reserve = alloc_page(GFP_NOFS | __GFP_NORETRY |
-					__GFP_NOWARN | __GFP_NOMEMALLOC);
-	if (!pcl->legacy_reserve) {
+	if (z_erofs_reserve_pages(pcl->legacy_reserve, pcl->pclusterpages)) {
 		z_erofs_free_pcluster(pcl);
 		return -ENOMEM;
 	}
@@ -552,8 +595,7 @@ static int z_erofs_register_collection(struct z_erofs_collector *clt,
 	if (err) {
 		mutex_unlock(&cl->lock);
 #ifdef CONFIG_EROFS_FS_LEGACY_DONTALLOC
-		put_page(pcl->legacy_reserve);
-		pcl->legacy_reserve = NULL;
+		z_erofs_release_reserves(pcl->legacy_reserve, pcl->pclusterpages);
 		z_erofs_free_pcluster(pcl);
 		/* Retry only a competing registration, not a preload allocation error. */
 		return err == -EEXIST ? -EAGAIN : err;
@@ -679,8 +721,8 @@ static bool should_alloc_managed_pages(struct z_erofs_decompress_frontend *fe,
 #endif
 
 /*
- * The Android 12L writer uses one physical block and produces logical
- * pclusters well within the existing global pagemap size.  Validate the
+ * Bound the physical cluster by the selected input reservation policy,
+ * and the logical extent by the existing global pagemap. Validate the
  * actual map and requested index before collecting any page.
  */
 static int z_erofs_legacy_map_index(struct inode *inode,
@@ -697,10 +739,21 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 	BUILD_BUG_ON((u64)Z_EROFS_VMAP_GLOBAL_PAGES * PAGE_SIZE >
 		     (UINT_MAX >> Z_EROFS_PCLUSTER_LENGTH_BIT));
 
-	if (map->m_plen != PAGE_SIZE || !map->m_llen ||
-	    map->m_llen > maxbytes - pageofs) {
-		erofs_err(inode->i_sb, "compressed mapping outside legacy profile");
+	if ((map->m_plen != PAGE_SIZE &&
+	     (map->m_plen != 2 * PAGE_SIZE ||
+	      !IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER) ||
+	      !(map->m_flags & EROFS_MAP_ZIPPED) ||
+	      EROFS_I_SB(inode)->lz4.max_pclusterblks < 2)) ||
+	    !map->m_llen || map->m_llen > maxbytes - pageofs) {
+		erofs_err(inode->i_sb, "compressed mapping outside bounded profile");
 		return -EOPNOTSUPP;
+	}
+	if (erofs_sb_has_big_pcluster(EROFS_I_SB(inode))) {
+		const u64 devicebytes = blknr_to_addr((u64)EROFS_I_SB(inode)->blocks);
+
+		if (!PAGE_ALIGNED(map->m_pa) || map->m_pa >= devicebytes ||
+		    map->m_plen > devicebytes - map->m_pa)
+			return -EFSCORRUPTED;
 	}
 	if (map->m_la > U64_MAX - map->m_llen ||
 	    pos < map->m_la || pos - map->m_la >= map->m_llen)
@@ -1119,7 +1172,7 @@ out:
 
 	/* all cl locks MUST be taken before the following line */
 #ifdef CONFIG_EROFS_FS_LEGACY_DONTALLOC
-	DBG_BUGON(READ_ONCE(pcl->legacy_reserve));
+	z_erofs_assert_reserves_empty(pcl);
 #endif
 	WRITE_ONCE(pcl->next, Z_EROFS_PCLUSTER_NIL);
 
@@ -1267,8 +1320,8 @@ repeat:
 	put_page(page);
 out_allocpage:
 #ifdef CONFIG_EROFS_FS_LEGACY_DONTALLOC
-	/* One-block profile: the queue owner already holds a real input page. */
-	page = READ_ONCE(pcl->legacy_reserve);
+	/* The queue owner already holds a real page for this input slot. */
+	page = READ_ONCE(pcl->legacy_reserve[nr]);
 	BUG_ON(!page); /* internal ownership invariant, not a format check */
 #else
 	page = erofs_allocpage(pagepool, gfp | __GFP_NOFAIL);
@@ -1282,7 +1335,7 @@ out_allocpage:
 	}
 #ifdef CONFIG_EROFS_FS_LEGACY_DONTALLOC
 	/* The slot now owns the reserved page. No pagepool transfer on retry. */
-	WRITE_ONCE(pcl->legacy_reserve, NULL);
+	WRITE_ONCE(pcl->legacy_reserve[nr], NULL);
 #endif
 out_tocache:
 	if (!tocache || add_to_page_cache_lru(page, mc, index + nr, gfp)) {
@@ -1297,10 +1350,10 @@ out:	/* the only exit (for tracing and debugging) */
 #ifdef CONFIG_EROFS_FS_LEGACY_DONTALLOC
 	/* A valid existing input or cache hit made the reserve unnecessary. */
 	{
-		struct page *unused = READ_ONCE(pcl->legacy_reserve);
+		struct page *unused = READ_ONCE(pcl->legacy_reserve[nr]);
 
 		if (unused) {
-			WRITE_ONCE(pcl->legacy_reserve, NULL);
+			WRITE_ONCE(pcl->legacy_reserve[nr], NULL);
 			put_page(unused);
 		}
 	}

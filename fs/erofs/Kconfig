@@ -90,10 +90,20 @@ config EROFS_FS_ZIP
 	  If you don't want to enable compression feature, say N.
 
 
+config EROFS_FS_LZ4_8K_PCLUSTER
+	bool "EROFS bounded 8 KiB LZ4 physical clusters"
+	depends on EROFS_FS_ZIP && EROFS_FS_LEGACY_DONTALLOC
+	default n
+	help
+	  Enable the fixed LZ4 compression configuration and at most two
+	  4 KiB input blocks per physical cluster. The older one-block
+	  profile remains the default. Multi-block reads use separate input
+	  pages and the existing buffered decompression path.
+
 config EROFS_FS_LEGACY_DONTALLOC
 	bool
 	help
 	  Mandatory Linux 3.10 bounded-cluster compressed I/O policy.
-	  Reserve a fallible input page before collection ownership.
+	  Reserve fallible input pages before collection ownership.
 	  Existing cached compressed pages and in-place I/O remain;
 	  speculative managed-cache allocation is unavailable.
