@@ -207,7 +207,39 @@ out:
 	return err;
 }
 
+#ifdef CONFIG_QUOTA
+/*
+ * VFS already owns the destination parent and link source (or rename
+ * parent(s) and victim). In particular, old VFS rename does NOT lock the
+ * source inode. Serialize project changes without acquiring another inode
+ * mutex, and keep the reader through the existing namespace mutation.
+ */
+static bool f2fs_project_namespace_owned(struct f2fs_sb_info *sbi)
+{
+	return is_sbi_flag_set(sbi, SBI_EXTRA_ATTR_PROJECT_8B_SELECTED) ||
+		sbi->sb->dq_op == &f2fs_hidden_project_quota_operations;
+}
+
+static int f2fs_project_namespace_check(struct inode *dir, struct inode *inode)
+{
+	struct f2fs_inode_info *di = F2FS_I(dir), *fi = F2FS_I(inode);
+
+	if (!f2fs_project_ops_selected(F2FS_I_SB(dir)) ||
+	    di->i_extra_isize != F2FS_EXTRA_ATTR_PROJECT_8B_SIZE ||
+	    fi->i_extra_isize != F2FS_EXTRA_ATTR_PROJECT_8B_SIZE ||
+	    !f2fs_valid_project_id(di->i_projid) ||
+	    !f2fs_valid_project_id(fi->i_projid))
+		return -EIO;
+	if ((di->i_flags & F2FS_PROJINHERIT_FL) &&
+	    !projid_eq(di->i_projid, fi->i_projid))
+		return -EXDEV;
+	return 0;
+}
+
+static int f2fs_link_common(struct dentry *old_dentry, struct inode *dir,
+#else
 static int f2fs_link(struct dentry *old_dentry, struct inode *dir,
+#endif
 		struct dentry *dentry)
 {
 	struct inode *inode = d_inode(old_dentry);
@@ -247,6 +279,25 @@ out:
 }
 
 #ifdef CONFIG_QUOTA
+static int f2fs_link(struct dentry *old_dentry, struct inode *dir,
+		struct dentry *dentry)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(dir);
+	int err;
+
+	if (!f2fs_project_namespace_owned(sbi))
+		return f2fs_link_common(old_dentry, dir, dentry);
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return -EAGAIN;
+	down_read(&sbi->project_namespace_sem);
+	err = f2fs_project_namespace_check(dir, d_inode(old_dentry));
+	if (!err)
+		err = f2fs_link_common(old_dentry, dir, dentry);
+	up_read(&sbi->project_namespace_sem);
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return err;
+}
+
 static struct dentry *f2fs_get_parent_common(struct dentry *child)
 #else
 struct dentry *f2fs_get_parent(struct dentry *child)
@@ -773,7 +824,11 @@ static int f2fs_create_whiteout(struct inode *dir, struct inode **whiteout)
 }
 #endif
 
+#ifdef CONFIG_QUOTA
+static int f2fs_rename_common(struct inode *old_dir, struct dentry *old_dentry,
+#else
 static int f2fs_rename(struct inode *old_dir, struct dentry *old_dentry,
+#endif
 			struct inode *new_dir, struct dentry *new_dentry)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(old_dir);
@@ -945,6 +1000,27 @@ out_old:
 out:
 	return err;
 }
+
+#ifdef CONFIG_QUOTA
+static int f2fs_rename(struct inode *old_dir, struct dentry *old_dentry,
+			struct inode *new_dir, struct dentry *new_dentry)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(old_dir);
+	int err;
+
+	if (!f2fs_project_namespace_owned(sbi))
+		return f2fs_rename_common(old_dir, old_dentry, new_dir, new_dentry);
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return -EAGAIN;
+	down_read(&sbi->project_namespace_sem);
+	err = f2fs_project_namespace_check(new_dir, d_inode(old_dentry));
+	if (!err)
+		err = f2fs_rename_common(old_dir, old_dentry, new_dir, new_dentry);
+	up_read(&sbi->project_namespace_sem);
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return err;
+}
+#endif
 
 #if 0
 static int f2fs_cross_rename(struct inode *old_dir, struct dentry *old_dentry,

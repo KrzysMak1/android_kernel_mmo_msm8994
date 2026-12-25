@@ -1715,6 +1715,28 @@ const struct dquot_operations f2fs_hidden_quota_operations = {
 	.destroy_dquot	= dquot_destroy,
 };
 
+/* No legacy or user/group-only quota operation advertises project IDs. */
+static int f2fs_hidden_get_projid(struct inode *inode, kprojid_t *projid)
+{
+	if (F2FS_I(inode)->i_extra_isize != F2FS_EXTRA_ATTR_PROJECT_8B_SIZE ||
+	    !f2fs_valid_project_id(F2FS_I(inode)->i_projid))
+		return -EINVAL;
+	*projid = F2FS_I(inode)->i_projid;
+	return 0;
+}
+
+const struct dquot_operations f2fs_hidden_project_quota_operations = {
+	.get_projid	= f2fs_hidden_get_projid,
+	.get_reserved_space = f2fs_get_reserved_space,
+	.write_dquot	= f2fs_hidden_dquot_commit,
+	.acquire_dquot	= f2fs_hidden_dquot_acquire,
+	.release_dquot	= f2fs_hidden_dquot_release,
+	.mark_dirty	= f2fs_hidden_dquot_mark_dirty,
+	.write_info	= f2fs_hidden_dquot_commit_info,
+	.alloc_dquot	= dquot_alloc,
+	.destroy_dquot	= dquot_destroy,
+};
+
 static const struct dquot_operations f2fs_quota_operations = {
 	.get_reserved_space = f2fs_get_reserved_space,
 	.write_dquot	= dquot_commit,
@@ -2896,6 +2918,7 @@ static void init_sb_info(struct f2fs_sb_info *sbi)
 	atomic_set(&sbi->hidden_quota_dirty_pages, 0);
 	init_rwsem(&sbi->hidden_quota_sem);
 	init_rwsem(&sbi->hidden_quota_lifecycle_sem);
+	init_rwsem(&sbi->project_namespace_sem);
 #endif
 
 	atomic_set(&sbi->wb_sync_req, 0);

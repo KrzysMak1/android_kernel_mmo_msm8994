@@ -1213,6 +1213,8 @@ struct f2fs_sb_info {
 	struct rw_semaphore hidden_quota_sem;
 	/* Serialize ordinary nominally read-only paths which can dirty metadata. */
 	struct rw_semaphore hidden_quota_lifecycle_sem;
+	/* Project mutation writer; namespace readers follow VFS inode locks. */
+	struct rw_semaphore project_namespace_sem;
 #endif
 };
 
@@ -1459,6 +1461,7 @@ static inline void clear_ckpt_flags(struct f2fs_sb_info *sbi, unsigned int f)
 
 #ifdef CONFIG_QUOTA
 extern const struct dquot_operations f2fs_hidden_quota_operations;
+extern const struct dquot_operations f2fs_hidden_project_quota_operations;
 
 /* Selected owner types, independent of generic quota slot capacity. */
 #define F2FS_HIDDEN_QUOTA_TYPES	(GRPQUOTA + 1)
@@ -2427,6 +2430,21 @@ static inline int f2fs_extra_attr_profile_size(struct f2fs_sb_info *sbi,
 		return -EOPNOTSUPP;
 	return F2FS_EXTRA_ATTR_4B_SIZE;
 }
+
+#ifdef CONFIG_QUOTA
+/* Selection remains independent of the raw project geometry and feature bit. */
+static inline bool f2fs_project_ops_selected(struct f2fs_sb_info *sbi)
+{
+	return sbi->sb->dq_op == &f2fs_hidden_project_quota_operations &&
+		f2fs_extra_attr_profile_size(sbi,
+			le32_to_cpu(sbi->raw_super->feature)) ==
+		F2FS_EXTRA_ATTR_PROJECT_8B_SIZE &&
+		sbi->hidden_quota_nid[USRQUOTA] &&
+		sbi->hidden_quota_nid[GRPQUOTA] &&
+		sbi->hidden_quota_nid[PRJQUOTA];
+}
+
+#endif
 
 static inline bool f2fs_valid_project_id(kprojid_t projid)
 {
