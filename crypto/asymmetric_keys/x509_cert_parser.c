@@ -20,6 +20,7 @@
 #include "x509_parser.h"
 #include "x509-asn1.h"
 #include "x509_rsakey-asn1.h"
+#include "x509_akid-asn1.h"
 
 struct x509_parse_context {
 	struct x509_certificate	*cert;		/* Certificate being constructed */
@@ -34,6 +35,10 @@ struct x509_parse_context {
 	size_t		raw_issuer_size;
 	const void	*raw_skid;
 	size_t		raw_skid_size;
+	const void *raw_akid;
+	size_t raw_akid_size;
+	const void *akid_raw_issuer;
+	size_t akid_raw_issuer_size;
 	enum OID	last_oid;		/* Last OID encountered */
 	enum OID	algo_oid;		/* Algorithm OID */
 	unsigned char	nr_mpi;			/* Number of MPIs stored */
@@ -58,6 +63,8 @@ void x509_free_certificate(struct x509_certificate *cert)
 		kfree(cert->authority);
 		kfree(cert->raw_id);
 		kfree(cert->raw_skid);
+		kfree(cert->raw_auth_id);
+		kfree(cert->raw_auth_skid);
 		kfree(cert->raw_key);
 		kfree(cert);
 	}
@@ -102,6 +109,12 @@ static struct x509_certificate *x509_cert_parse_common(const void *data,
 		goto error_decode;
 
 	if (retain_raw) {
+		if (ctx->raw_akid) {
+			ret = asn1_ber_decoder(&x509_akid_decoder, ctx,
+					       ctx->raw_akid, ctx->raw_akid_size);
+			if (ret < 0)
+				goto error_decode;
+		}
 		if (ctx->key_size > UINT_MAX) {
 			ret = -EOVERFLOW;
 			goto error_decode;
@@ -497,6 +510,14 @@ int x509_process_extension(void *context, size_t hdrlen,
 	if (ctx->last_oid == OID_authorityKeyIdentifier) {
 		size_t key_len;
 
+		if (ctx->retain_raw) {
+			if (ctx->raw_akid)
+				return -EBADMSG;
+			ctx->raw_akid = value;
+			ctx->raw_akid_size = vlen;
+			return 0;
+		}
+
 		/* Get hold of the CA key fingerprint */
 		if (vlen < 5)
 			return -EBADMSG;
@@ -552,6 +573,64 @@ int x509_process_extension(void *context, size_t hdrlen,
 		return 0;
 	}
 
+	return 0;
+}
+
+/*
+ * The raw parser retains the canonical authority identities separately
+ * from the legacy printable key fingerprint.  No trust decision is made.
+ */
+int x509_akid_note_kid(void *context, size_t hdrlen, unsigned char tag,
+		       const void *value, size_t vlen)
+{
+	struct x509_parse_context *ctx = context;
+	struct asymmetric_key_id *kid;
+	const u8 *v = value;
+	char *f;
+	size_t i;
+
+	if (ctx->cert->raw_auth_skid)
+		return 0;
+	kid = asymmetric_key_generate_id(value, vlen, "", 0);
+	if (IS_ERR(kid))
+		return PTR_ERR(kid);
+	ctx->cert->raw_auth_skid = kid;
+
+	/* Preserve the legacy printable key-ID consumer on the raw path. */
+	f = kmalloc(vlen * 2 + 1, GFP_KERNEL);
+	if (!f)
+		return -ENOMEM;
+	for (i = 0; i < vlen; i++)
+		sprintf(f + i * 2, "%02x", v[i]);
+	f[vlen * 2] = 0;
+	ctx->cert->authority = f;
+	return 0;
+}
+
+int x509_akid_note_name(void *context, size_t hdrlen, unsigned char tag,
+			 const void *value, size_t vlen)
+{
+	struct x509_parse_context *ctx = context;
+
+	ctx->akid_raw_issuer = value;
+	ctx->akid_raw_issuer_size = vlen;
+	return 0;
+}
+
+int x509_akid_note_serial(void *context, size_t hdrlen, unsigned char tag,
+			   const void *value, size_t vlen)
+{
+	struct x509_parse_context *ctx = context;
+	struct asymmetric_key_id *kid;
+
+	if (!ctx->akid_raw_issuer || ctx->cert->raw_auth_id)
+		return 0;
+	kid = asymmetric_key_generate_id(value, vlen,
+					 ctx->akid_raw_issuer,
+					 ctx->akid_raw_issuer_size);
+	if (IS_ERR(kid))
+		return PTR_ERR(kid);
+	ctx->cert->raw_auth_id = kid;
 	return 0;
 }
 
