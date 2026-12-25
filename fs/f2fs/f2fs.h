@@ -1533,6 +1533,16 @@ static inline int f2fs_hidden_dquot_initialize(struct inode *inode)
 	return err;
 }
 
+/* Only a same-mount transient marker can authorize another quota sync. */
+static inline bool f2fs_hidden_quota_retry_marker(struct f2fs_sb_info *sbi)
+{
+	return f2fs_hidden_quota_cp_enabled(sbi) &&
+		!is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) &&
+		sb_has_quota_active(sbi->sb, USRQUOTA) &&
+		sb_has_quota_active(sbi->sb, GRPQUOTA) &&
+		is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG);
+}
+
 static inline bool f2fs_hidden_quota_cp_pending(struct f2fs_sb_info *sbi)
 {
 	if (!f2fs_has_hidden_quota_identity(sbi))
@@ -1544,7 +1554,8 @@ static inline bool f2fs_hidden_quota_cp_pending(struct f2fs_sb_info *sbi)
 	return f2fs_hidden_quota_cp_enabled(sbi) &&
 		(is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) ||
 		 is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) ||
-		 atomic_read(&sbi->hidden_quota_dirty_pages));
+		 atomic_read(&sbi->hidden_quota_dirty_pages) ||
+		 f2fs_hidden_quota_retry_marker(sbi));
 }
 
 /*

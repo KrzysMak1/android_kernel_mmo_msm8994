@@ -983,7 +983,8 @@ static void __prepare_cp_block(struct f2fs_sb_info *sbi)
 #define DEFAULT_RETRY_QUOTA_FLUSH_COUNT	8
 
 /* Only the checkpoint tries this writer; quota I/O callbacks take reads. */
-static bool need_flush_hidden_quota(struct f2fs_sb_info *sbi, bool consume)
+static bool need_flush_hidden_quota(struct f2fs_sb_info *sbi, bool consume,
+					bool retry_marker)
 {
 	bool pending = false;
 
@@ -1002,6 +1003,7 @@ static bool need_flush_hidden_quota(struct f2fs_sb_info *sbi, bool consume)
 		else
 			pending = is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH);
 		pending |= atomic_read(&sbi->hidden_quota_dirty_pages) != 0;
+		pending |= retry_marker && f2fs_hidden_quota_retry_marker(sbi);
 	}
 	up_write(&sbi->hidden_quota_sem);
 	return pending;
@@ -1037,7 +1039,7 @@ static int block_operations(struct f2fs_sb_info *sbi)
 retry_flush_quotas:
 	f2fs_lock_all(sbi);
 #ifdef CONFIG_QUOTA
-	if (need_flush_hidden_quota(sbi, true)) {
+	if (need_flush_hidden_quota(sbi, true, !*quota_synced)) {
 		int ret;
 
 		*quota_cp = true;
@@ -1084,7 +1086,7 @@ retry_flush_dents:
 	down_write(&sbi->node_change);
 
 #ifdef CONFIG_QUOTA
-	if (need_flush_hidden_quota(sbi, false)) {
+	if (need_flush_hidden_quota(sbi, false, !*quota_synced)) {
 		up_write(&sbi->node_change);
 		f2fs_unlock_all(sbi);
 		goto retry_flush_quotas;
@@ -1104,7 +1106,7 @@ retry_flush_nodes:
 	down_write(&sbi->node_write);
 
 #ifdef CONFIG_QUOTA
-	if (need_flush_hidden_quota(sbi, false)) {
+	if (need_flush_hidden_quota(sbi, false, !*quota_synced)) {
 		up_write(&sbi->node_write);
 		up_write(&sbi->node_change);
 		f2fs_unlock_all(sbi);
@@ -1145,7 +1147,9 @@ retry_flush_nodes:
 		if (!is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) &&
 				!is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) &&
 				(is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) ||
-				 atomic_read(&sbi->hidden_quota_dirty_pages))) {
+				 atomic_read(&sbi->hidden_quota_dirty_pages) ||
+				 (!*quota_synced &&
+				  f2fs_hidden_quota_retry_marker(sbi)))) {
 			*quota_cp = true;
 			up_write(&sbi->hidden_quota_sem);
 			up_write(&sbi->node_write);
