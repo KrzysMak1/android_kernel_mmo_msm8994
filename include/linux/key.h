@@ -293,6 +293,12 @@ extern key_ref_t keyring_search_asymmetric_match(key_ref_t keyring,
 					const void *description,
 					int (*match)(const struct key *,
 						     const void *));
+/* Direct, unique eligible member lookup in an explicitly supplied sealed ring. */
+extern key_ref_t keyring_search_sealed_asymmetric_direct(key_ref_t keyring,
+					struct key_type *type,
+					const void *description,
+					int (*match)(const struct key *,
+						     const void *));
 extern int key_ref_validate_search(key_ref_t key_ref);
 
 extern int keyring_add_key(struct key *keyring,

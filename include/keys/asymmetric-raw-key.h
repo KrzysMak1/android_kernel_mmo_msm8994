@@ -37,6 +37,17 @@ extern int x509_raw_key_lookup(key_ref_t keyring,
 			       enum x509_raw_key_id_type type,
 			       const struct asymmetric_key_id *id,
 			       struct x509_raw_key_view *view);
+/* Direct member snapshot only; no recursive search or fallback.  Ring links
+ * must be restricted, but the caller must explicitly own/choose a trusted
+ * keyring and keep its legitimate possession context.  Seal does not prove
+ * provenance or prevent removal/revocation.  Reacquire from the same ring
+ * before relying on membership again.  Do not hold its semaphore; lookup
+ * acquires it for reading.  A lookup is not a trust decision.
+ */
+extern int x509_raw_key_lookup_sealed_direct(key_ref_t keyring,
+					enum x509_raw_key_id_type type,
+					const struct asymmetric_key_id *id,
+					struct x509_raw_key_view *view);
 extern void x509_raw_key_put(struct x509_raw_key_view *view);
 
 #if defined(CONFIG_X509_RAW_KEY_SIG_VERIFY) || \
@@ -50,6 +61,18 @@ struct public_key_raw_signature;
  */
 extern int x509_raw_key_verify_signature(const struct x509_raw_key_view *view,
 					 const struct public_key_raw_signature *sig);
+/* Compare against an exact direct member of the caller's sealed ring.  The
+ * original key is pinned across the comparison and direct lookup repeated
+ * before successful return.  No fallback or recursive lookup.  The caller
+ * retains the legitimate ring reference/context and all signature buffers.
+ * This does not select a trusted ring, check a certificate chain, or grant
+ * permanent membership or trust beyond the observed operation.
+ */
+extern int x509_raw_key_verify_sealed_direct(key_ref_t keyring,
+				     enum x509_raw_key_id_type type,
+				     const struct asymmetric_key_id *id,
+				     const struct public_key_raw_signature *sig);
+
 #endif
 
 #endif /* CONFIG_X509_RAW_KEY_PAYLOAD */

@@ -571,6 +571,100 @@ int key_ref_validate_search(key_ref_t key_ref)
 EXPORT_SYMBOL_GPL(key_ref_validate_search);
 
 
+/**
+ * keyring_search_sealed_asymmetric_direct - direct held identity lookup
+ * @keyring_ref: caller-held, permission-bearing sealed keyring reference
+ * @type: caller-held registered asymmetric key type
+ * @description: immutable typed match criterion
+ * @match: non-sleeping callback used under RCU
+ *
+ * This deliberately does not follow nested keyrings: restricting links on the
+ * root does not restrict its descendants.  The caller must separately select
+ * a trusted keyring and retain the same legitimate possession context.  A
+ * result is a held direct-member snapshot, not permanent membership or trust.
+ * The root semaphore is acquired for reading; caller must not hold it.
+ * Sealing prevents additions, but removal and revocation remain possible.
+ */
+key_ref_t keyring_search_sealed_asymmetric_direct(key_ref_t keyring_ref,
+					struct key_type *type,
+					const void *description,
+					int (*match)(const struct key *,
+						     const void *))
+{
+	const struct cred *cred = current_cred();
+	struct keyring_list *keylist;
+	struct key *keyring, *key, *found = NULL;
+	key_ref_t ref, result = ERR_PTR(-ENOKEY);
+	unsigned long possessed;
+	int ret, nkeys, i;
+	struct timespec now;
+
+	if (IS_ERR_OR_NULL(keyring_ref) || !key_ref_to_ptr(keyring_ref) ||
+	    !type || !type->name || strcmp(type->name, "asymmetric") ||
+	    !description || !match)
+		return ERR_PTR(-EINVAL);
+	keyring = key_ref_to_ptr(keyring_ref);
+	if (keyring->type != &key_type_keyring)
+		return ERR_PTR(-ENOTDIR);
+	ret = key_ref_validate_search(keyring_ref);
+	if (ret)
+		return ERR_PTR(ret);
+	possessed = is_key_possessed(keyring_ref);
+	/* Serialize the direct-member snapshot with seal, unlink and clear. */
+	down_read(&keyring->sem);
+	rcu_read_lock();
+	ret = key_ref_validate_search(keyring_ref);
+	if (ret) {
+		result = ERR_PTR(ret);
+		goto out;
+	}
+	if (!key_is_instantiated(keyring) ||
+	    !test_bit(KEY_FLAG_LINKS_RESTRICTED, &keyring->flags)) {
+		result = ERR_PTR(-EKEYREJECTED);
+		goto out;
+	}
+	keylist = rcu_dereference_locked_keyring(keyring);
+	if (!keylist)
+		goto out;
+	nkeys = keylist->nkeys;
+	smp_rmb();
+	for (i = 0; i < nkeys; i++) {
+		key = rcu_deref_link_locked(keylist, i, keyring);
+		if (key->type != type || !key_is_instantiated(key) ||
+		    key_validate(key) || !match(key, description))
+			continue;
+		ref = make_key_ref(key, possessed);
+		if (key_task_permission(ref, cred, KEY_SEARCH))
+			continue;
+		/* Do not choose arbitrarily among matching eligible anchors. */
+		if (found) {
+			result = ERR_PTR(-EKEYREJECTED);
+			goto out;
+		}
+		found = key;
+	}
+	if (!found)
+		goto out;
+	/* Revalidate the selected key and root before taking the held ref. */
+	ret = key_ref_validate_search(keyring_ref);
+	if (!ret)
+		ret = key_ref_validate_search(make_key_ref(found, possessed));
+	if (ret) {
+		result = ERR_PTR(ret);
+		goto out;
+	}
+	key_get(found);
+	now = current_kernel_time();
+	found->last_used_at = keyring->last_used_at = now.tv_sec;
+	result = make_key_ref(found, possessed);
+out:
+	rcu_read_unlock();
+	up_read(&keyring->sem);
+	return result;
+}
+EXPORT_SYMBOL_GPL(keyring_search_sealed_asymmetric_direct);
+
+
 /*
  * Search the given keyring only (no recursion).
  *
