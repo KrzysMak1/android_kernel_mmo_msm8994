@@ -18,6 +18,9 @@
 #include <linux/asn1_decoder.h>
 #include <keys/asymmetric-subtype.h>
 #include <keys/asymmetric-parser.h>
+#ifdef CONFIG_X509_RAW_KEY_PAYLOAD
+#include <keys/asymmetric-raw-key.h>
+#endif
 #include <crypto/hash.h>
 #include "asymmetric_keys.h"
 #include "public_key.h"
@@ -146,6 +149,96 @@ static struct asymmetric_key_subtype x509_raw_key_subtype = {
 	.destroy = x509_raw_key_destroy,
 	.verify_signature = x509_raw_key_verify,
 };
+
+/* The existing asymmetric key payload is immutable after instantiation. */
+static const struct x509_raw_key_payload *
+x509_raw_key_payload(const struct key *key)
+{
+	if (key->type != &key_type_asymmetric || !key_is_instantiated(key) ||
+	    asymmetric_key_subtype(key) != &x509_raw_key_subtype)
+		return NULL;
+	return key->payload.data;
+}
+
+int x509_raw_key_get(key_ref_t key_ref, struct x509_raw_key_view *view)
+{
+	const struct x509_raw_key_payload *payload;
+	struct key *key;
+	int ret;
+
+	if (!view || view->key_ref)
+		return -EINVAL;
+	ret = key_ref_validate_search(key_ref);
+	if (ret)
+		return ret;
+	key = key_ref_to_ptr(key_ref);
+	payload = x509_raw_key_payload(key);
+	if (!payload || !payload->raw_key || !payload->raw_key_size ||
+	    !payload->raw_id || !payload->raw_skid)
+		return -ENOPKG;
+
+	/* Pin the actual payload; preserve the caller's possession tag. */
+	key_get(key);
+	view->key_ref = key_ref;
+	view->rsa_der = payload->raw_key;
+	view->rsa_der_size = payload->raw_key_size;
+	view->id = payload->raw_id;
+	view->skid = payload->raw_skid;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(x509_raw_key_get);
+
+void x509_raw_key_put(struct x509_raw_key_view *view)
+{
+	key_ref_t ref;
+
+	if (!view || !view->key_ref)
+		return;
+	ref = view->key_ref;
+	memset(view, 0, sizeof(*view));
+	key_ref_put(ref);
+}
+EXPORT_SYMBOL_GPL(x509_raw_key_put);
+
+struct x509_raw_key_match {
+	enum x509_raw_key_id_type type;
+	const struct asymmetric_key_id *id;
+};
+
+static int x509_raw_key_match(const struct key *key, const void *description)
+{
+	const struct x509_raw_key_match *match = description;
+	const struct x509_raw_key_payload *payload;
+
+	/* RCU search may call match before its negative-key check. */
+	payload = x509_raw_key_payload(key);
+	if (!payload)
+		return 0;
+	if (match->type == X509_RAW_KEY_ISSUER_SERIAL)
+		return asymmetric_key_id_same(payload->raw_id, match->id);
+	return asymmetric_key_id_same(payload->raw_skid, match->id);
+}
+
+int x509_raw_key_lookup(key_ref_t keyring, enum x509_raw_key_id_type type,
+			const struct asymmetric_key_id *id,
+			struct x509_raw_key_view *view)
+{
+	struct x509_raw_key_match match = { .type = type, .id = id };
+	key_ref_t ref;
+	int ret;
+
+	if (!view || view->key_ref || !id || !id->len ||
+	    (type != X509_RAW_KEY_ISSUER_SERIAL && type != X509_RAW_KEY_SKID))
+		return -EINVAL;
+	ref = keyring_search_asymmetric_match(keyring, &key_type_asymmetric,
+					      &match, x509_raw_key_match);
+	if (IS_ERR(ref))
+		return PTR_ERR(ref);
+	ret = x509_raw_key_get(ref, view);
+	key_ref_put(ref);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(x509_raw_key_lookup);
 
 static int x509_raw_charge_add(size_t *charge, size_t amount)
 {

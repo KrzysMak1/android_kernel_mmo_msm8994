@@ -521,6 +521,56 @@ key_ref_t keyring_search(key_ref_t keyring,
 }
 EXPORT_SYMBOL(keyring_search);
 
+/**
+ * keyring_search_asymmetric_match - Search by typed asymmetric identity
+ * @keyring: held permission-bearing reference to the root keyring
+ * @type: caller-held registered asymmetric key type
+ * @description: immutable typed match criterion for this call
+ * @match: non-sleeping callback, invoked under the existing RCU search
+ *
+ * The caller pins the registered key type as for keyring_search().  The
+ * original engine matches exact type pointer identity, uses current task
+ * credentials, checks state/permission, and returns a held tagged reference.
+ * This is a lookup only; it confers no certificate or signature trust.
+ */
+key_ref_t keyring_search_asymmetric_match(key_ref_t keyring,
+					struct key_type *type,
+					const void *description,
+					int (*match)(const struct key *,
+						     const void *))
+{
+	if (IS_ERR_OR_NULL(keyring) || !key_ref_to_ptr(keyring) ||
+	    !type || !type->name || strcmp(type->name, "asymmetric") ||
+	    !description || !match)
+		return ERR_PTR(-EINVAL);
+
+	return keyring_search_aux(keyring, current_cred(), type,
+				  description, match, false);
+}
+EXPORT_SYMBOL_GPL(keyring_search_asymmetric_match);
+
+/**
+ * key_ref_validate_search - Recheck search permission and state of a held key
+ * @key_ref: held key reference, including its original possession tag
+ */
+int key_ref_validate_search(key_ref_t key_ref)
+{
+	struct key *key;
+	int ret;
+
+	if (IS_ERR_OR_NULL(key_ref))
+		return -EINVAL;
+	key = key_ref_to_ptr(key_ref);
+	if (!key)
+		return -EINVAL;
+	ret = key_task_permission(key_ref, current_cred(), KEY_SEARCH);
+	if (ret)
+		return ret;
+	return key_validate(key);
+}
+EXPORT_SYMBOL_GPL(key_ref_validate_search);
+
+
 /*
  * Search the given keyring only (no recursion).
  *

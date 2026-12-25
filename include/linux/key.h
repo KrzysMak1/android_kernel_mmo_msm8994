@@ -287,6 +287,14 @@ extern key_ref_t keyring_search(key_ref_t keyring,
 				struct key_type *type,
 				const char *description);
 
+/* Asymmetric typed search: caller holds the registered type and keyring ref. */
+extern key_ref_t keyring_search_asymmetric_match(key_ref_t keyring,
+					struct key_type *type,
+					const void *description,
+					int (*match)(const struct key *,
+						     const void *));
+extern int key_ref_validate_search(key_ref_t key_ref);
+
 extern int keyring_add_key(struct key *keyring,
 			   struct key *key);
 
