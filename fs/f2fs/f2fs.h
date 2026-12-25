@@ -3579,6 +3579,11 @@ void build_gc_manager(struct f2fs_sb_info *sbi);
 int recover_fsync_data(struct f2fs_sb_info *sbi, bool check_only);
 #ifdef CONFIG_QUOTA
 bool f2fs_hidden_por_cache_clean(struct f2fs_sb_info *sbi);
+enum f2fs_hidden_por_result {
+	F2FS_HIDDEN_POR_CLEAN = 0,
+	F2FS_HIDDEN_POR_REPLAY_REQUIRED,
+	F2FS_HIDDEN_POR_CRC_NO_REPLAY,
+};
 int f2fs_check_hidden_clean_por_locked(struct f2fs_sb_info *sbi);
 #endif
 bool space_for_roll_forward(struct f2fs_sb_info *sbi);
