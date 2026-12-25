@@ -5089,9 +5089,12 @@ static int __init init_f2fs_fs(void)
 	err = create_checkpoint_caches();
 	if (err)
 		goto free_segment_manager_caches;
-	err = create_extent_cache();
+	err = create_fsync_entry_cache();
 	if (err)
 		goto free_checkpoint_caches;
+	err = create_extent_cache();
+	if (err)
+		goto free_fsync_entry_cache;
 	err = f2fs_register_sysfs();
 	if (err)
 		goto free_extent_cache;
@@ -5123,6 +5126,8 @@ free_sysfs:
 	f2fs_unregister_sysfs();
 free_extent_cache:
 	destroy_extent_cache();
+free_fsync_entry_cache:
+	destroy_fsync_entry_cache();
 free_checkpoint_caches:
 	destroy_checkpoint_caches();
 free_segment_manager_caches:
@@ -5145,6 +5150,7 @@ static void __exit exit_f2fs_fs(void)
 	unregister_shrinker(&f2fs_shrinker_info);
 	f2fs_unregister_sysfs();
 	destroy_extent_cache();
+	destroy_fsync_entry_cache();
 	destroy_checkpoint_caches();
 	destroy_segment_manager_caches();
 	destroy_node_manager_caches();

@@ -47,6 +47,20 @@
 
 static struct kmem_cache *fsync_entry_slab;
 
+/* One filesystem lifetime cache, as for the other F2FS inode entry
+ * caches. Each recovery still owns its own entries and references. */
+int __init create_fsync_entry_cache(void)
+{
+	fsync_entry_slab = f2fs_kmem_cache_create("f2fs_fsync_inode_entry",
+			sizeof(struct fsync_inode_entry));
+	return fsync_entry_slab ? 0 : -ENOMEM;
+}
+
+void destroy_fsync_entry_cache(void)
+{
+	kmem_cache_destroy(fsync_entry_slab);
+}
+
 bool space_for_roll_forward(struct f2fs_sb_info *sbi)
 {
 	s64 nalloc = percpu_counter_sum_positive(&sbi->alloc_valid_block_count);
@@ -947,11 +961,6 @@ int recover_fsync_data(struct f2fs_sb_info *sbi, bool check_only)
 	int ret = 0;
 	bool need_writecp = false;
 
-	fsync_entry_slab = f2fs_kmem_cache_create("f2fs_fsync_inode_entry",
-			sizeof(struct fsync_inode_entry));
-	if (!fsync_entry_slab)
-		return -ENOMEM;
-
 	INIT_LIST_HEAD(&inode_list);
 	INIT_LIST_HEAD(&dir_list);
 
@@ -1001,6 +1010,5 @@ out:
 		err = write_checkpoint_locked(sbi, &cpc);
 	}
 
-	kmem_cache_destroy(fsync_entry_slab);
 	return ret ? ret: err;
 }

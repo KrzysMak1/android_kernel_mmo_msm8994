@@ -3448,6 +3448,8 @@ static inline int write_checkpoint_locked(struct f2fs_sb_info *sbi,
 void init_ino_entry_info(struct f2fs_sb_info *sbi);
 int __init create_checkpoint_caches(void);
 void destroy_checkpoint_caches(void);
+int __init create_fsync_entry_cache(void);
+void destroy_fsync_entry_cache(void);
 
 /*
  * data.c
