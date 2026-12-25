@@ -110,6 +110,17 @@ config EROFS_FS_LZ4_64K_PCLUSTER
 	  multi-block inputs retain separate buffered I/O and decompression.
 	  Leave this disabled for the four- or eight-KiB profiles.
 
+config EROFS_FS_LZ4_128K_PCLUSTER
+	bool "EROFS bounded LZ4 physical clusters up to 128 KiB"
+	depends on EROFS_FS_LZ4_64K_PCLUSTER
+	default n
+	help
+	  Extend the selected bounded LZ4 profile to at most thirty-two
+	  4 KiB input blocks, only in the single-device LZ4 compression
+	  configuration profile. The logical output limit is unchanged.
+	  Multi-block input has separate reserved pages and cannot use
+	  in-place I/O. Existing smaller profiles remain unchanged.
+
 config EROFS_FS_ZTAILPACKING
 	bool "EROFS single-device compressed-file inline tails"
 	depends on EROFS_FS_ZIP && EROFS_FS_LEGACY_DONTALLOC
