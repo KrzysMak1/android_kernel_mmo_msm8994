@@ -1094,18 +1094,25 @@ static void __prepare_cp_block(struct f2fs_sb_info *sbi)
 #ifdef CONFIG_QUOTA
 #define DEFAULT_RETRY_QUOTA_FLUSH_COUNT	8
 
+enum hidden_quota_flush_state {
+	QUOTA_FLUSH_IDLE,
+	QUOTA_FLUSH_PENDING,
+	QUOTA_FLUSH_OWNER_BUSY,
+};
+
 /* Only the checkpoint tries this writer; quota I/O callbacks take reads. */
-static bool need_flush_hidden_quota(struct f2fs_sb_info *sbi, bool consume,
-					bool retry_marker)
+static enum hidden_quota_flush_state need_flush_hidden_quota(
+				struct f2fs_sb_info *sbi, bool consume,
+				bool retry_marker)
 {
 	bool pending = false;
 
 	if (!f2fs_hidden_quota_cp_enabled(sbi) ||
 			is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) ||
 			is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR))
-		return false;
+		return QUOTA_FLUSH_IDLE;
 	if (!down_write_trylock(&sbi->hidden_quota_sem))
-		return true;
+		return QUOTA_FLUSH_OWNER_BUSY;
 
 	if (!is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) &&
 			!is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR)) {
@@ -1118,7 +1125,7 @@ static bool need_flush_hidden_quota(struct f2fs_sb_info *sbi, bool consume,
 		pending |= retry_marker && f2fs_hidden_quota_retry_marker(sbi);
 	}
 	up_write(&sbi->hidden_quota_sem);
-	return pending;
+	return pending ? QUOTA_FLUSH_PENDING : QUOTA_FLUSH_IDLE;
 }
 #endif
 
@@ -1129,7 +1136,8 @@ static bool need_flush_hidden_quota(struct f2fs_sb_info *sbi, bool consume,
 #ifdef CONFIG_QUOTA
 static int block_operations(struct f2fs_sb_info *sbi, bool *quota_cp,
 						bool *quota_synced,
-						bool *quota_held)
+						bool *quota_held,
+						bool *retry_owner)
 #else
 static int block_operations(struct f2fs_sb_info *sbi)
 #endif
@@ -1142,8 +1150,9 @@ static int block_operations(struct f2fs_sb_info *sbi)
 	struct blk_plug plug;
 	int err = 0;
 #ifdef CONFIG_QUOTA
-	int quota_retries = 0, owner_retries = 0;
+	int quota_retries = 0;
 	bool skip_set_here = false;
+	enum hidden_quota_flush_state quota_state;
 #endif
 
 	blk_start_plug(&plug);
@@ -1151,7 +1160,12 @@ static int block_operations(struct f2fs_sb_info *sbi)
 retry_flush_quotas:
 	f2fs_lock_all(sbi);
 #ifdef CONFIG_QUOTA
-	if (need_flush_hidden_quota(sbi, true, !*quota_synced)) {
+	quota_state = need_flush_hidden_quota(sbi, true, !*quota_synced);
+	if (quota_state == QUOTA_FLUSH_OWNER_BUSY) {
+		f2fs_unlock_all(sbi);
+		goto owner_busy;
+	}
+	if (quota_state == QUOTA_FLUSH_PENDING) {
 		int ret;
 
 		*quota_cp = true;
@@ -1198,9 +1212,12 @@ retry_flush_dents:
 	down_write(&sbi->node_change);
 
 #ifdef CONFIG_QUOTA
-	if (need_flush_hidden_quota(sbi, false, !*quota_synced)) {
+	quota_state = need_flush_hidden_quota(sbi, false, !*quota_synced);
+	if (quota_state != QUOTA_FLUSH_IDLE) {
 		up_write(&sbi->node_change);
 		f2fs_unlock_all(sbi);
+		if (quota_state == QUOTA_FLUSH_OWNER_BUSY)
+			goto owner_busy;
 		goto retry_flush_quotas;
 	}
 #endif
@@ -1218,10 +1235,13 @@ retry_flush_nodes:
 	down_write(&sbi->node_write);
 
 #ifdef CONFIG_QUOTA
-	if (need_flush_hidden_quota(sbi, false, !*quota_synced)) {
+	quota_state = need_flush_hidden_quota(sbi, false, !*quota_synced);
+	if (quota_state != QUOTA_FLUSH_IDLE) {
 		up_write(&sbi->node_write);
 		up_write(&sbi->node_change);
 		f2fs_unlock_all(sbi);
+		if (quota_state == QUOTA_FLUSH_OWNER_BUSY)
+			goto owner_busy;
 		goto retry_flush_quotas;
 	}
 #endif
@@ -1244,17 +1264,10 @@ retry_flush_nodes:
 	 */
 	if (f2fs_hidden_quota_cp_enabled(sbi)) {
 		if (!down_write_trylock(&sbi->hidden_quota_sem)) {
-			*quota_cp = true;
-			f2fs_hidden_quota_mark_pending(sbi);
 			up_write(&sbi->node_write);
 			up_write(&sbi->node_change);
 			f2fs_unlock_all(sbi);
-			if (++owner_retries > DEFAULT_RETRY_QUOTA_FLUSH_COUNT) {
-				err = -EAGAIN;
-				goto out;
-			}
-			cond_resched();
-			goto retry_flush_quotas;
+			goto owner_busy;
 		}
 		if (!is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) &&
 				!is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) &&
@@ -1278,9 +1291,18 @@ retry_flush_nodes:
 	 */
 	__prepare_cp_block(sbi);
 	up_write(&sbi->node_change);
+	goto out;
+#ifdef CONFIG_QUOTA
+owner_busy:
+	/* No FS/node locks remain held. Do not treat lock ownership as
+	 * dirty quota work or consume the real quota flush retry budget.
+	 * The caller sees this internal disposition separately from errors.
+	 */
+	*retry_owner = true;
+#endif
 out:
 #ifdef CONFIG_QUOTA
-	if (err && skip_set_here) {
+	if ((err || *retry_owner) && skip_set_here) {
 		clear_sbi_flag(sbi, SBI_QUOTA_SKIP_FLUSH);
 		f2fs_hidden_quota_mark_pending(sbi);
 	}
@@ -1585,13 +1607,20 @@ int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 	unsigned long long ckpt_ver;
 	int err = 0;
 #ifdef CONFIG_QUOTA
-	bool quota_cp = false, quota_synced = false, quota_held = false;
+	bool quota_cp, quota_synced, quota_held, retry_owner;
 	bool had_quota_marker;
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	bool owner_waited = false;
+
+retry_checkpoint:
+#endif
 	if (is_sbi_flag_set(sbi, SBI_QUOTA_TERMINAL_DETACH))
 		return -EIO;
 	if (f2fs_has_any_hidden_quota_identity(sbi) && !quota_locked)
 		return -EAGAIN;
+	quota_synced = quota_held = retry_owner = false;
+	err = 0;
 #endif
 
 	mutex_lock(&sbi->cp_mutex);
@@ -1599,6 +1628,19 @@ int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 #ifdef CONFIG_QUOTA
 	quota_cp = f2fs_hidden_quota_cp_pending(sbi);
 	had_quota_marker = is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	/* A restarted owner must not mistake a new real error for a
+	 * successful clean fast-path checkpoint.
+	 */
+	if (owner_waited && f2fs_cp_error(sbi)) {
+		err = -EIO;
+		goto out;
+	}
+	if (owner_waited && f2fs_readonly(sbi->sb)) {
+		err = -EROFS;
+		goto out;
+	}
+#endif
 #endif
 
 	if (
@@ -1621,9 +1663,43 @@ int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 	trace_f2fs_write_checkpoint(sbi->sb, cpc->reason, "start block_ops");
 
 #ifdef CONFIG_QUOTA
-	err = block_operations(sbi, &quota_cp, &quota_synced, &quota_held);
+	err = block_operations(sbi, &quota_cp, &quota_synced, &quota_held,
+							 &retry_owner);
 #else
 	err = block_operations(sbi);
+#endif
+#ifdef CONFIG_QUOTA
+	if (retry_owner) {
+		/* Preserve actual consumed quota work, not mere contention. */
+		if (quota_cp && f2fs_hidden_quota_cp_enabled(sbi))
+			f2fs_hidden_quota_mark_pending(sbi);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) &&
+		    f2fs_hidden_quota_cp_enabled(sbi) && !f2fs_cp_error(sbi) &&
+		    !f2fs_readonly(sbi->sb)) {
+			/* The selected quota-file callbacks have no foreground
+			 * GC path. All CP and node locks, including the plug
+			 * and cp_mutex, must be released before rendezvous.
+			 * The actual caller owns s_umount and gc_mutex.
+			 */
+			lockdep_assert_held(&sbi->sb->s_umount);
+			lockdep_assert_held(&sbi->gc_mutex);
+			mutex_unlock(&sbi->cp_mutex);
+			down_write(&sbi->hidden_quota_sem);
+			up_write(&sbi->hidden_quota_sem);
+			owner_waited = true;
+			goto retry_checkpoint;
+		}
+#endif
+		if (f2fs_cp_error(sbi) ||
+		    is_sbi_flag_set(sbi, SBI_QUOTA_TERMINAL_DETACH))
+			err = -EIO;
+		else if (f2fs_readonly(sbi->sb))
+			err = -EROFS;
+		else
+			err = -EAGAIN;
+		goto out;
+	}
 #endif
 	if (err) {
 #ifdef CONFIG_QUOTA
