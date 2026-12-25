@@ -76,6 +76,16 @@ extern int x509_raw_key_verify_sealed_direct(key_ref_t keyring,
 				     const struct asymmetric_key_id *id,
 				     const struct public_key_raw_signature *sig);
 
+/* Conservative certificate-to-direct-member edge: exact encoded issuer
+ * Name, every represented AKID, and the actual certificate signature.
+ * The caller retains the legitimate ring reference/context and original
+ * parsed certificate input through this synchronous call.  No fallback,
+ * recursive lookup, trust-ring selection, or CA/path/validity policy.
+ */
+struct x509_certificate;
+extern int x509_raw_verify_sealed_issuer(key_ref_t keyring,
+				  const struct x509_certificate *cert);
+
 #endif
 
 #endif /* CONFIG_X509_RAW_KEY_PAYLOAD */
