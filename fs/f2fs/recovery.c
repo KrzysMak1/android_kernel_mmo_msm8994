@@ -610,7 +610,7 @@ out:
 		struct cp_control cpc = {
 			.reason = CP_RECOVERY,
 		};
-		err = write_checkpoint(sbi, &cpc);
+		err = write_checkpoint_locked(sbi, &cpc);
 	}
 
 	kmem_cache_destroy(fsync_entry_slab);

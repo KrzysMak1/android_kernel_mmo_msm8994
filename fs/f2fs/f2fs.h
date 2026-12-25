@@ -1003,6 +1003,7 @@ enum {
 #ifdef CONFIG_QUOTA
 	SBI_QUOTA_NEED_FLUSH,			/* hidden quota work pending */
 	SBI_QUOTA_NEED_REPAIR,			/* sticky hidden quota repair state */
+	SBI_QUOTA_SKIP_FLUSH,			/* deferred in this checkpoint */
 #endif
 };
 
@@ -1423,6 +1424,8 @@ static inline void clear_ckpt_flags(struct f2fs_sb_info *sbi, unsigned int f)
 }
 
 #ifdef CONFIG_QUOTA
+extern const struct dquot_operations f2fs_hidden_quota_operations;
+
 static inline bool f2fs_has_hidden_quota_identity(struct f2fs_sb_info *sbi)
 {
 	return sbi->hidden_quota_nid[USRQUOTA] &&
@@ -1449,12 +1452,45 @@ static inline void f2fs_restore_hidden_quota_repair(struct f2fs_sb_info *sbi)
 		set_sbi_flag(sbi, SBI_QUOTA_NEED_REPAIR);
 }
 
-/* Caller holds cp_lock. Do not clear a repair marker in this stage. */
-static inline void f2fs_update_hidden_quota_repair(struct f2fs_sb_info *sbi)
+static inline bool f2fs_hidden_quota_cp_enabled(struct f2fs_sb_info *sbi)
 {
-	if (f2fs_has_hidden_quota_identity(sbi) &&
-			is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR))
+	return sbi->sb->dq_op == &f2fs_hidden_quota_operations &&
+		f2fs_has_hidden_quota_identity(sbi);
+}
+
+static inline bool f2fs_hidden_quota_cp_pending(struct f2fs_sb_info *sbi)
+{
+	if (!f2fs_has_hidden_quota_identity(sbi))
+		return false;
+	/* A recorded sticky repair requires fsck, not repeated quota retries. */
+	if (is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR))
+		return !is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG);
+
+	return f2fs_hidden_quota_cp_enabled(sbi) &&
+		(is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) ||
+		 is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) ||
+		 atomic_read(&sbi->hidden_quota_dirty_pages));
+}
+
+/*
+ * Caller holds cp_lock. Clearing a transient skip marker requires a
+ * successful hidden sync in this checkpoint, with both active types
+ * stable under s_umount. A restored/sticky repair state is never cleared.
+ */
+static inline void f2fs_update_hidden_quota_repair(struct f2fs_sb_info *sbi,
+						bool quota_synced)
+{
+	if (!f2fs_has_hidden_quota_identity(sbi))
+		return;
+	if (is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
+			is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH))
 		__set_ckpt_flags(F2FS_CKPT(sbi), CP_QUOTA_NEED_FSCK_FLAG);
+	else if (quota_synced && f2fs_hidden_quota_cp_enabled(sbi) &&
+			sb_has_quota_active(sbi->sb, USRQUOTA) &&
+			sb_has_quota_active(sbi->sb, GRPQUOTA) &&
+			!is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) &&
+			!atomic_read(&sbi->hidden_quota_dirty_pages))
+		__clear_ckpt_flags(F2FS_CKPT(sbi), CP_QUOTA_NEED_FSCK_FLAG);
 }
 
 /* Do not lose work or a repair notification during the CP dirty clear. */
@@ -1464,10 +1500,7 @@ static inline void f2fs_redirty_hidden_quota(struct f2fs_sb_info *sbi)
 		return;
 
 	smp_mb__after_atomic();
-	if (is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) ||
-			atomic_read(&sbi->hidden_quota_dirty_pages) ||
-			(is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) &&
-			 !is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG)))
+	if (f2fs_hidden_quota_cp_pending(sbi))
 		set_sbi_flag(sbi, SBI_IS_DIRTY);
 }
 #endif
@@ -1653,8 +1686,6 @@ static inline bool f2fs_is_hidden_quota_file(struct inode *inode)
 {
 	return f2fs_is_hidden_quota_inode(F2FS_I_SB(inode), inode->i_ino);
 }
-
-extern const struct dquot_operations f2fs_hidden_quota_operations;
 
 /* The hidden provider must remain selected until its last page is drained. */
 static inline bool f2fs_is_hidden_quota_io(struct inode *inode)
@@ -2672,6 +2703,15 @@ void update_dirty_page(struct inode *inode, struct page *page);
 void remove_dirty_inode(struct inode *inode);
 int sync_dirty_inodes(struct f2fs_sb_info *sbi, enum inode_type type);
 int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc);
+#ifdef CONFIG_QUOTA
+int write_checkpoint_locked(struct f2fs_sb_info *sbi, struct cp_control *cpc);
+#else
+static inline int write_checkpoint_locked(struct f2fs_sb_info *sbi,
+						struct cp_control *cpc)
+{
+	return write_checkpoint(sbi, cpc);
+}
+#endif
 void init_ino_entry_info(struct f2fs_sb_info *sbi);
 int __init create_checkpoint_caches(void);
 void destroy_checkpoint_caches(void);
