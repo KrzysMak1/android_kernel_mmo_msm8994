@@ -112,6 +112,125 @@ int vfs_lstat(const char __user *name, struct kstat *stat)
 EXPORT_SYMBOL(vfs_lstat);
 
 
+/*
+ * The 3.10 getattr ABI returns complete traditional metadata. Keep it intact
+ * for existing callers and adapt only the statx request at the VFS boundary.
+ * Extended filesystem fields and remote sync hints need separate providers.
+ */
+struct legacy_statx_result {
+	struct kstat basic;
+	u32 result_mask;
+	u64 attributes;
+	u64 attributes_mask;
+};
+
+static void statx_fill_attributes(const struct inode *inode,
+				  struct legacy_statx_result *result)
+{
+	result->result_mask = STATX_BASIC_STATS;
+	if (IS_NOATIME(inode))
+		result->result_mask &= ~STATX_ATIME;
+
+	result->attributes_mask = STATX_ATTR_AUTOMOUNT;
+	if (IS_AUTOMOUNT(inode))
+		result->attributes |= STATX_ATTR_AUTOMOUNT;
+#ifdef CONFIG_FS_VERITY
+	/* Only a filesystem with an admitted real verity owner reports this. */
+	if (inode->i_sb->s_vop) {
+		result->attributes_mask |= STATX_ATTR_VERITY;
+		if (IS_VERITY(inode))
+			result->attributes |= STATX_ATTR_VERITY;
+	}
+#endif
+}
+
+static int vfs_statx_legacy(int dfd, const char __user *filename,
+			    unsigned int flags,
+			    struct legacy_statx_result *result)
+{
+	struct path path;
+	unsigned int lookup_flags = LOOKUP_FOLLOW | LOOKUP_AUTOMOUNT;
+	int error;
+
+	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT |
+		      AT_EMPTY_PATH | AT_STATX_SYNC_TYPE))
+		return -EINVAL;
+	/* Legacy getattr has no remote synchronisation-mode parameter. */
+	if (flags & AT_STATX_SYNC_TYPE)
+		return -EOPNOTSUPP;
+	if (flags & AT_SYMLINK_NOFOLLOW)
+		lookup_flags &= ~LOOKUP_FOLLOW;
+	if (flags & AT_NO_AUTOMOUNT)
+		lookup_flags &= ~LOOKUP_AUTOMOUNT;
+	if (flags & AT_EMPTY_PATH)
+		lookup_flags |= LOOKUP_EMPTY;
+retry:
+	memset(result, 0, sizeof(*result));
+	error = user_path_at(dfd, filename, lookup_flags, &path);
+	if (error)
+		return error;
+	/* The existing VFS entry retains its inode getattr security check. */
+	error = vfs_getattr(&path, &result->basic);
+	if (!error)
+		statx_fill_attributes(path.dentry->d_inode, result);
+	path_put(&path);
+	if (retry_estale(error, lookup_flags)) {
+		lookup_flags |= LOOKUP_REVAL;
+		goto retry;
+	}
+	return error;
+}
+
+static noinline_for_stack int
+cp_statx(const struct legacy_statx_result *result, struct statx __user *buffer)
+{
+	const struct kstat *stat = &result->basic;
+	struct statx tmp;
+
+	memset(&tmp, 0, sizeof(tmp));
+	tmp.stx_mask = result->result_mask;
+	tmp.stx_blksize = stat->blksize;
+	tmp.stx_attributes = result->attributes;
+	tmp.stx_nlink = stat->nlink;
+	tmp.stx_uid = from_kuid_munged(current_user_ns(), stat->uid);
+	tmp.stx_gid = from_kgid_munged(current_user_ns(), stat->gid);
+	tmp.stx_mode = stat->mode;
+	tmp.stx_ino = stat->ino;
+	tmp.stx_size = stat->size;
+	tmp.stx_blocks = stat->blocks;
+	tmp.stx_attributes_mask = result->attributes_mask;
+	tmp.stx_atime.tv_sec = stat->atime.tv_sec;
+	tmp.stx_atime.tv_nsec = stat->atime.tv_nsec;
+	tmp.stx_ctime.tv_sec = stat->ctime.tv_sec;
+	tmp.stx_ctime.tv_nsec = stat->ctime.tv_nsec;
+	tmp.stx_mtime.tv_sec = stat->mtime.tv_sec;
+	tmp.stx_mtime.tv_nsec = stat->mtime.tv_nsec;
+	tmp.stx_rdev_major = MAJOR(stat->rdev);
+	tmp.stx_rdev_minor = MINOR(stat->rdev);
+	tmp.stx_dev_major = MAJOR(stat->dev);
+	tmp.stx_dev_minor = MINOR(stat->dev);
+
+	return copy_to_user(buffer, &tmp, sizeof(tmp)) ? -EFAULT : 0;
+}
+
+SYSCALL_DEFINE5(statx, int, dfd, const char __user *, filename,
+		unsigned int, flags, unsigned int, mask,
+		struct statx __user *, buffer)
+{
+	struct legacy_statx_result result;
+	int error;
+
+	if (mask & STATX__RESERVED)
+		return -EINVAL;
+	if ((flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE)
+		return -EINVAL;
+
+	error = vfs_statx_legacy(dfd, filename, flags, &result);
+	if (error)
+		return error;
+	return cp_statx(&result, buffer);
+}
+
 #ifdef __ARCH_WANT_OLD_STAT
 
 /*
