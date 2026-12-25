@@ -441,6 +441,111 @@ cache:
 	up_write(&nm_i->nat_tree_lock);
 }
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+/* Read the checkpoint's actual NAT owner without populating or modifying
+ * the live NAT cache. Only the unpublished, quiescent POR caller may
+ * compare that evidence with a logged ordinary inode.
+ */
+int f2fs_get_por_checkpoint_node_info(struct f2fs_sb_info *sbi, nid_t nid,
+					struct node_info *ni)
+{
+	struct f2fs_nm_info *nm_i = NM_I(sbi);
+	struct curseg_info *curseg;
+	struct f2fs_journal *journal;
+	struct f2fs_nat_entry raw;
+	struct nat_entry *cached;
+	struct node_info result = { .nid = nid };
+	struct page *page;
+	pgoff_t index;
+	u64 nat_end;
+	unsigned int block_off;
+	bool found = false;
+	int i, ret = 0;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	lockdep_assert_held(&sbi->cp_mutex);
+	if (!ni || !nm_i || !sbi->raw_super ||
+	    !SM_I(sbi) || !SM_I(sbi)->curseg_array ||
+	    !is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) ||
+	    !is_sbi_flag_set(sbi, SBI_POR_DOING) || sbi->sb->s_root ||
+	    (sbi->sb->s_flags & (MS_BORN | MS_ACTIVE)) || sbi->gc_thread ||
+	    f2fs_cp_error(sbi) || nm_i->dirty_nat_cnt ||
+	    check_nid_range(sbi, nid) || !nm_i->nat_bitmap)
+		return -EINVAL;
+	curseg = CURSEG_I(sbi, CURSEG_HOT_DATA);
+	journal = curseg->journal;
+	if (!journal)
+		return -EINVAL;
+
+	block_off = NAT_BLOCK_OFFSET(nid);
+	nat_end = (u64)nm_i->nat_blkaddr + (u64)nm_i->nat_blocks * 2;
+	if (block_off >= nm_i->nat_blocks ||
+	    block_off / BITS_PER_BYTE >= nm_i->bitmap_size ||
+	    nm_i->nat_blkaddr != le32_to_cpu(sbi->raw_super->nat_blkaddr) ||
+	    nat_end != le32_to_cpu(sbi->raw_super->ssa_blkaddr))
+		return -EINVAL;
+
+	/* Match the actual NAT lookup order, checking journal bounds and
+	 * comparing any existing cached owner with its checkpoint source.
+	 */
+	down_read(&nm_i->nat_tree_lock);
+	down_read(&curseg->journal_rwsem);
+	if (nats_in_cursum(journal) > NAT_JOURNAL_ENTRIES) {
+		ret = -EINVAL;
+		goto unlock_journal;
+	}
+	for (i = 0; i < nats_in_cursum(journal); i++) {
+		if (le32_to_cpu(nid_in_journal(journal, i)) != nid)
+			continue;
+		if (found) {
+			ret = -EINVAL;
+			goto unlock_journal;
+		}
+		raw = nat_in_journal(journal, i);
+		found = true;
+	}
+unlock_journal:
+	up_read(&curseg->journal_rwsem);
+	if (ret) {
+		up_read(&nm_i->nat_tree_lock);
+		return ret;
+	}
+	if (!found) {
+		index = current_nat_addr(sbi, nid);
+		up_read(&nm_i->nat_tree_lock);
+		if (index < nm_i->nat_blkaddr || index >= nat_end)
+			return -EINVAL;
+		page = f2fs_get_summary_page(sbi, index, true);
+		if (IS_ERR(page))
+			return PTR_ERR(page);
+		if (PageDirty(page) || PageWriteback(page)) {
+			f2fs_put_page(page, 1);
+			return -EBUSY;
+		}
+		raw = ((struct f2fs_nat_block *)page_address(page))->
+							entries[nid - START_NID(nid)];
+		f2fs_put_page(page, 1);
+		down_read(&nm_i->nat_tree_lock);
+	}
+	node_info_from_raw_nat(&result, &raw);
+	cached = __lookup_nat_cache(nm_i, nid);
+	if (cached && (!get_nat_flag(cached, IS_CHECKPOINTED) ||
+	    get_nat_flag(cached, IS_DIRTY) ||
+	    nat_get_ino(cached) != result.ino ||
+	    nat_get_blkaddr(cached) != result.blk_addr ||
+	    nat_get_version(cached) != result.version))
+		ret = -EIO;
+	up_read(&nm_i->nat_tree_lock);
+	if (ret)
+		return ret;
+	if (f2fs_cp_error(sbi))
+		return -EIO;
+	*ni = result;
+	return 0;
+}
+#endif
+
 /*
  * readahead MAX_RA_NODE number of node pages.
  */
