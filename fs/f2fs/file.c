@@ -26,6 +26,9 @@
 #include <linux/file.h>
 
 #include "f2fs.h"
+#ifdef CONFIG_FS_VERITY
+#include <linux/fsverity.h>
+#endif
 #include "node.h"
 #include "segment.h"
 #include "xattr.h"
@@ -56,6 +59,8 @@ static int f2fs_vm_page_mkwrite(struct vm_area_struct *vma,
 	struct dnode_of_data dn;
 	int err;
 
+	if (f2fs_verity_raw_owner(inode))
+		return VM_FAULT_SIGBUS;
 	sb_start_pagefault(inode->i_sb);
 
 	f2fs_bug_on(sbi, f2fs_has_inline_data(inode));
@@ -143,7 +148,8 @@ static inline bool need_do_checkpoint(struct inode *inode)
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
 	bool need_cp = false;
 
-	if (!S_ISREG(inode->i_mode) || inode->i_nlink != 1)
+	if (!S_ISREG(inode->i_mode) || inode->i_nlink != 1 ||
+			f2fs_verity_raw_owner(inode))
 		need_cp = true;
 	else if (is_sbi_flag_set(sbi, SBI_NEED_CP))
 		need_cp = true;
@@ -299,15 +305,35 @@ out:
 
 int f2fs_sync_file(struct file *file, loff_t start, loff_t end, int datasync)
 {
+#ifdef CONFIG_FS_VERITY
+	struct inode *inode = file_inode(file);
+#endif
+#if defined(CONFIG_QUOTA) || defined(CONFIG_FS_VERITY)
+	int ret;
+#endif
 #ifdef CONFIG_QUOTA
 	struct f2fs_sb_info *sbi = F2FS_I_SB(file->f_mapping->host);
-	int ret;
 
 	/* fsync on a read-only fd holds no mount writer reference. */
 	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
 		return -EAGAIN;
+#endif
+#ifdef CONFIG_FS_VERITY
+	/* Do not roll forward an incomplete metadata transaction. */
+	if (!down_read_trylock(&F2FS_I(inode)->verity_sync_sem)) {
+		ret = -EAGAIN;
+		goto unlock_quota;
+	}
+#endif
+#if defined(CONFIG_QUOTA) || defined(CONFIG_FS_VERITY)
 	ret = f2fs_do_sync_file(file, start, end, datasync, false);
+#ifdef CONFIG_FS_VERITY
+	up_read(&F2FS_I(inode)->verity_sync_sem);
+unlock_quota:
+#endif
+#ifdef CONFIG_QUOTA
 	f2fs_hidden_quota_lifecycle_put(sbi);
+#endif
 	return ret;
 #else
 	return f2fs_do_sync_file(file, start, end, datasync, false);
@@ -531,6 +557,17 @@ static int f2fs_file_open(struct inode *inode, struct file *filp)
 		return -EPERM;
 	}
 	dput(dir);
+#ifdef CONFIG_FS_VERITY
+	if (IS_VERITY(inode)) {
+		int err;
+
+		if (inode->i_sb->s_vop != &f2fs_verityops)
+			return -EOPNOTSUPP;
+		err = fsverity_file_open(inode, filp);
+		if (err)
+			return err;
+	}
+#endif
 	if (f2fs_use_hidden_quota_accounting(inode)) {
 		int err = generic_file_open(inode, filp);
 
@@ -555,8 +592,7 @@ int truncate_data_blocks_range(struct dnode_of_data *dn, int count)
 		block_t blkaddr = le32_to_cpu(*addr);
 		if (blkaddr == NULL_ADDR)
 			continue;
-		/* Do not free an encrypted block with an outstanding raw GC write. */
-		if (f2fs_encrypted_inode(dn->inode) && S_ISREG(dn->inode->i_mode))
+		if (f2fs_post_read_required(dn->inode))
 			f2fs_wait_on_encrypted_page_writeback(sbi, blkaddr);
 
 		dn->data_blkaddr = NULL_ADDR;
@@ -777,6 +813,13 @@ int f2fs_setattr(struct dentry *dentry, struct iattr *attr)
 	err = inode_change_ok(inode, attr);
 	if (err)
 		return err;
+#ifdef CONFIG_FS_VERITY
+	err = fsverity_prepare_setattr(dentry, attr);
+	if (err)
+		return err;
+	if ((attr->ia_valid & ATTR_SIZE) && f2fs_verity_in_progress(inode))
+		return -EBUSY;
+#endif
 
 	/* Modern F2FS resolves the encryption prerequisite before the
 	 * checked owner transfer, so a failed preflight cannot persist
@@ -1287,7 +1330,7 @@ static int f2fs_do_zero_range(struct dnode_of_data *dn, pgoff_t start,
 			break;
 		}
 		if (dn->data_blkaddr != NEW_ADDR) {
-			if (f2fs_encrypted_inode(dn->inode) && S_ISREG(dn->inode->i_mode))
+			if (f2fs_post_read_required(dn->inode))
 				f2fs_wait_on_encrypted_page_writeback(sbi, dn->data_blkaddr);
 			invalidate_blocks(sbi, dn->data_blkaddr);
 			dn->data_blkaddr = NEW_ADDR;
@@ -1545,6 +1588,10 @@ static long f2fs_fallocate(struct file *file, int mode,
 		return -EOPNOTSUPP;
 
 	inode_lock(inode);
+	if (f2fs_verity_raw_owner(inode)) {
+		ret = -EPERM;
+		goto out;
+	}
 
 	if (mode & FALLOC_FL_PUNCH_HOLE) {
 		if (offset >= inode->i_size)
@@ -1617,6 +1664,10 @@ static int f2fs_ioc_getflags(struct file *filp, unsigned long arg)
 	struct inode *inode = file_inode(filp);
 	struct f2fs_inode_info *fi = F2FS_I(inode);
 	unsigned int flags = fi->i_flags & FS_FL_USER_VISIBLE;
+#ifdef CONFIG_FS_VERITY
+	if (IS_VERITY(inode))
+		flags |= FS_VERITY_FL;
+#endif
 	return put_user(flags, (int __user *)arg);
 }
 
@@ -1646,6 +1697,12 @@ static int f2fs_ioc_setflags(struct file *filp, unsigned long arg)
 		goto unlock_out;
 	}
 
+#ifdef CONFIG_FS_VERITY
+	if ((flags ^ (IS_VERITY(inode) ? FS_VERITY_FL : 0)) & FS_VERITY_FL) {
+		ret = -EOPNOTSUPP;
+		goto unlock_out;
+	}
+#endif
 	flags = f2fs_mask_flags(inode->i_mode, flags);
 
 	oldflags = fi->i_flags;
@@ -1693,6 +1750,10 @@ static int f2fs_ioc_start_atomic_write(struct file *filp)
 		return ret;
 
 	inode_lock(inode);
+	if (f2fs_verity_raw_owner(inode)) {
+		ret = -EPERM;
+		goto out;
+	}
 
 	if (f2fs_is_atomic_file(inode))
 		goto out;
@@ -1745,6 +1806,10 @@ static int f2fs_ioc_commit_atomic_write(struct file *filp)
 		return ret;
 
 	inode_lock(inode);
+	if (f2fs_verity_raw_owner(inode)) {
+		ret = -EPERM;
+		goto err_out;
+	}
 
 	if (f2fs_is_volatile_file(inode))
 		goto err_out;
@@ -1790,6 +1855,10 @@ static int f2fs_ioc_start_volatile_write(struct file *filp)
 		return ret;
 
 	inode_lock(inode);
+	if (f2fs_verity_raw_owner(inode)) {
+		ret = -EPERM;
+		goto out;
+	}
 
 	if (f2fs_is_volatile_file(inode))
 		goto out;
@@ -1828,6 +1897,10 @@ static int f2fs_ioc_release_volatile_write(struct file *filp)
 		return ret;
 
 	inode_lock(inode);
+	if (f2fs_verity_raw_owner(inode)) {
+		ret = -EPERM;
+		goto out;
+	}
 
 	if (!f2fs_is_volatile_file(inode))
 		goto out;
@@ -1863,6 +1936,10 @@ static int f2fs_ioc_abort_volatile_write(struct file *filp)
 		return ret;
 
 	inode_lock(inode);
+	if (f2fs_verity_raw_owner(inode)) {
+		ret = -EPERM;
+		goto out;
+	}
 
 	if (f2fs_use_hidden_quota_accounting(inode) &&
 		(f2fs_is_atomic_file(inode) || f2fs_is_volatile_file(inode))) {
@@ -2154,6 +2231,10 @@ static int f2fs_defragment_range(struct f2fs_sb_info *sbi,
 	f2fs_balance_fs(sbi, true);
 
 	inode_lock(inode);
+	if (f2fs_verity_raw_owner(inode)) {
+		err = -EPERM;
+		goto out;
+	}
 
 	if (f2fs_use_hidden_quota_accounting(inode)) {
 		err = f2fs_initialize_dquot(inode);
@@ -2361,6 +2442,10 @@ static int f2fs_move_file_range(struct file *file_in, loff_t pos_in,
 		}
 	}
 
+	if (f2fs_verity_raw_owner(src) || f2fs_verity_raw_owner(dst)) {
+		ret = -EPERM;
+		goto out_unlock;
+	}
 	ret = -EINVAL;
 	if (pos_in + len > src->i_size || pos_in + len < pos_in)
 		goto out_unlock;
@@ -2539,9 +2624,41 @@ out:
 }
 
 
+#ifdef CONFIG_FS_VERITY
+static int f2fs_ioc_enable_verity(struct file *filp, unsigned long arg)
+{
+	struct inode *inode = file_inode(filp);
+#ifdef CONFIG_QUOTA
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	int ret;
+#endif
+
+	if (inode->i_sb->s_vop != &f2fs_verityops ||
+			!F2FS_HAS_FEATURE(inode->i_sb, F2FS_FEATURE_VERITY))
+		return -EOPNOTSUPP;
+#ifdef CONFIG_QUOTA
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return -EAGAIN;
+	ret = fsverity_ioctl_enable(filp, (const void __user *)arg);
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return ret;
+#else
+	return fsverity_ioctl_enable(filp, (const void __user *)arg);
+#endif
+}
+#endif
+
 long f2fs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	switch (cmd) {
+#ifdef CONFIG_FS_VERITY
+	case FS_IOC_ENABLE_VERITY:
+		return f2fs_ioc_enable_verity(filp, arg);
+	case FS_IOC_MEASURE_VERITY:
+		return fsverity_ioctl_measure(filp, (void __user *)arg);
+	case FS_IOC_READ_VERITY_METADATA:
+		return fsverity_ioctl_read_metadata(filp, (const void __user *)arg);
+#endif
 	case F2FS_IOC_GETFLAGS:
 		return f2fs_ioc_getflags(filp, arg);
 	case F2FS_IOC_SETFLAGS:
@@ -2598,6 +2715,10 @@ static ssize_t f2fs_file_aio_write(struct kiocb *iocb, const struct iovec *iov,
 		return ret;
 
 	inode_lock(inode);
+	if (f2fs_verity_raw_owner(inode)) {
+		inode_unlock(inode);
+		return -EPERM;
+	}
 	ret = generic_write_checks(file, &pos, &count, S_ISBLK(inode->i_mode));
 	if (!ret) {
 		int err = f2fs_preallocate_blocks(inode, pos, count,
@@ -2634,6 +2755,11 @@ long f2fs_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case F2FS_IOC32_GETVERSION:
 		cmd = F2FS_IOC_GETVERSION;
 		break;
+#ifdef CONFIG_FS_VERITY
+	case FS_IOC_ENABLE_VERITY:
+	case FS_IOC_MEASURE_VERITY:
+	case FS_IOC_READ_VERITY_METADATA:
+#endif
 	case F2FS_IOC_START_ATOMIC_WRITE:
 	case F2FS_IOC_COMMIT_ATOMIC_WRITE:
 	case F2FS_IOC_START_VOLATILE_WRITE:
@@ -2665,6 +2791,8 @@ static ssize_t f2fs_file_splice_write(struct pipe_inode_info *pipe,
 	struct inode *inode = mapping->host;
 	int ret;
 
+	if (f2fs_verity_raw_owner(inode))
+		return -EPERM;
 	ret = generic_write_checks(out, ppos, &len, S_ISBLK(inode->i_mode));
 	if (ret)
 		return ret;

@@ -23,11 +23,15 @@
 #include <linux/mm.h>
 #include <linux/memcontrol.h>
 #include <linux/cleancache.h>
-#ifdef CONFIG_F2FS_FS_ENCRYPTION
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
 #include <linux/cpumask.h>
 #endif
 
 #include "f2fs.h"
+#ifdef CONFIG_FS_VERITY
+#include <linux/fsverity.h>
+#include "verity_prefetch.h"
+#endif
 #include "node.h"
 #include "segment.h"
 #include "trace.h"
@@ -57,7 +61,7 @@ static bool __is_cp_guaranteed(struct page *page)
 	return false;
 }
 
-#ifdef CONFIG_F2FS_FS_ENCRYPTION
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
 #define NUM_PREALLOC_POST_READ_CTXS 128
 static struct kmem_cache *bio_post_read_ctx_cache;
 static mempool_t *bio_post_read_ctx_pool;
@@ -65,12 +69,16 @@ static mempool_t *bio_post_read_ctx_pool;
 enum bio_post_read_step {
 	STEP_INITIAL = 0,
 	STEP_DECRYPT,
+	STEP_VERITY,
 };
 
 struct bio_post_read_ctx {
 	struct bio *bio;
 	struct work_struct work;
 	struct workqueue_struct *wq;
+#ifdef CONFIG_FS_VERITY
+	struct workqueue_struct *verify_wq;
+#endif
 	unsigned int cur_step;
 	unsigned int enabled_steps;
 };
@@ -115,36 +123,74 @@ static void f2fs_finish_post_read_bio(struct bio *bio, int err)
 
 static void bio_post_read_processing(struct bio_post_read_ctx *ctx);
 
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
 static void decrypt_work(struct work_struct *work)
 {
 	struct bio_post_read_ctx *ctx =
 		container_of(work, struct bio_post_read_ctx, work);
 	struct bio *bio = ctx->bio;
+	bool needs_verify = false;
+#ifndef CONFIG_FS_VERITY
 	struct bio_vec *bv;
 	int i;
-
-	/* Decryption is the final post-read step in this driver. The BIO
-	 * still owns all locked pages, but no later step needs its context.
-	 * Return it before the cipher allocates requests; the worker's tail
-	 * is still covered by the per-mount queue lifetime.
+#endif
+#ifdef CONFIG_FS_VERITY
+	needs_verify = ctx->enabled_steps & (1 << STEP_VERITY);
+#endif
+	/* The decrypted-only final step no longer needs its context. A
+	 * verified read retains it only until the separate verify worker.
 	 */
-	f2fs_release_read_ctx(bio);
+	if (!needs_verify)
+		f2fs_release_read_ctx(bio);
+#ifndef CONFIG_FS_VERITY
 	bio_for_each_segment_all(bv, bio, i)
 		ClearPageError(bv->bv_page);
+#endif
 	fscrypt_decrypt_bio(bio);
+	if (needs_verify)
+		bio_post_read_processing(ctx);
+	else
+		f2fs_finish_post_read_bio(bio, 0);
+}
+#endif
+
+#ifdef CONFIG_FS_VERITY
+static void verity_verify_work(struct work_struct *work)
+{
+	struct bio_post_read_ctx *ctx =
+		container_of(work, struct bio_post_read_ctx, work);
+	struct bio *bio = ctx->bio;
+
+	/* Verification can recursively need the decrypt queue and another
+	 * mempool context. Release ours before the first metadata read.
+	 */
+	f2fs_release_read_ctx(bio);
+	fsverity_verify_bio(bio);
 	f2fs_finish_post_read_bio(bio, 0);
 }
+#endif
 
 static void bio_post_read_processing(struct bio_post_read_ctx *ctx)
 {
 	switch (++ctx->cur_step) {
 	case STEP_DECRYPT:
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
 		if (ctx->enabled_steps & (1 << STEP_DECRYPT)) {
 			INIT_WORK(&ctx->work, decrypt_work);
 			queue_work(ctx->wq, &ctx->work);
 			return;
 		}
+#endif
 		ctx->cur_step++;
+		/* fall through */
+	case STEP_VERITY:
+#ifdef CONFIG_FS_VERITY
+		if (ctx->enabled_steps & (1 << STEP_VERITY)) {
+			INIT_WORK(&ctx->work, verity_verify_work);
+			queue_work(ctx->verify_wq, &ctx->work);
+			return;
+		}
+#endif
 		/* fall through */
 	default:
 		f2fs_finish_post_read_bio(ctx->bio, 0);
@@ -154,7 +200,14 @@ static void bio_post_read_processing(struct bio_post_read_ctx *ctx)
 static void f2fs_post_read_end_io(struct bio *bio)
 {
 	struct bio_post_read_ctx *ctx = bio->bi_private;
+#ifdef CONFIG_FS_VERITY
+	struct bio_vec *bv;
+	int i;
 
+	/* Actual disk read succeeded; do not erase later decrypt errors. */
+	bio_for_each_segment_all(bv, bio, i)
+		ClearPageError(bv->bv_page);
+#endif
 	ctx->cur_step = STEP_INITIAL;
 	bio_post_read_processing(ctx);
 }
@@ -184,18 +237,35 @@ void f2fs_destroy_post_read_processing(void)
 int f2fs_init_post_read_wq(struct f2fs_sb_info *sbi)
 {
 	/* The legacy encryption policy setter does not require the super bit.
-	 * Read completion releases page locks and mempool contexts that can
-	 * be needed for reclaim. Reserve a rescuer and distribute software
-	 * decryption as in the modern F2FS post-read queue.
+	 * Both queues are distinct reclaim progress domains.
 	 */
 	sbi->post_read_wq = alloc_workqueue("f2fs_post_read_wq",
 			WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM,
 			num_online_cpus());
-	return sbi->post_read_wq ? 0 : -ENOMEM;
+	if (!sbi->post_read_wq)
+		return -ENOMEM;
+#ifdef CONFIG_FS_VERITY
+	sbi->verity_verify_wq = alloc_workqueue("f2fs_verity_verify_wq",
+			WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM,
+			num_online_cpus());
+	if (!sbi->verity_verify_wq) {
+		destroy_workqueue(sbi->post_read_wq);
+		sbi->post_read_wq = NULL;
+		return -ENOMEM;
+	}
+#endif
+	return 0;
 }
 
 void f2fs_destroy_post_read_wq(struct f2fs_sb_info *sbi)
 {
+#ifdef CONFIG_FS_VERITY
+	/* VFS file pages have been evicted; verify can still depend on decrypt. */
+	if (sbi->verity_verify_wq) {
+		destroy_workqueue(sbi->verity_verify_wq);
+		sbi->verity_verify_wq = NULL;
+	}
+#endif
 	if (sbi->post_read_wq) {
 		destroy_workqueue(sbi->post_read_wq);
 		sbi->post_read_wq = NULL;
@@ -215,7 +285,7 @@ static void f2fs_read_end_io(struct bio *bio, int err)
 	}
 #endif
 
-#ifdef CONFIG_F2FS_FS_ENCRYPTION
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
 	if (bio->bi_private) {
 		if (!err) {
 			f2fs_post_read_end_io(bio);
@@ -732,7 +802,7 @@ struct page *get_read_data_page(struct inode *inode, pgoff_t index,
 		.encrypted_page = NULL,
 	};
 
-	if (f2fs_encrypted_inode(inode) && S_ISREG(inode->i_mode))
+	if (f2fs_post_read_required(inode))
 		return read_mapping_page(mapping, index, NULL);
 
 	page = f2fs_grab_cache_page(mapping, index, for_write);
@@ -936,7 +1006,7 @@ alloc:
 
 static inline bool __force_buffered_io(struct inode *inode, int rw)
 {
-	return ((f2fs_encrypted_inode(inode) && S_ISREG(inode->i_mode)) ||
+	return (f2fs_post_read_required(inode) ||
 			(rw == WRITE && test_opt(F2FS_I_SB(inode), LFS)) ||
 			F2FS_I_SB(inode)->s_ndevs);
 }
@@ -1236,6 +1306,15 @@ int f2fs_fiemap(struct inode *inode, struct fiemap_extent_info *fieinfo,
 
 	inode_lock(inode);
 
+#ifdef CONFIG_FS_VERITY
+	if (f2fs_verity_raw_owner(inode)) {
+		u64 visible = i_size_read(inode);
+
+		if (!len || start >= visible)
+			goto out;
+		len = min(len, visible - start);
+	} else
+#endif
 	if (logical_to_blk(inode, len) == 0)
 		len = blk_to_logical(inode, 1);
 
@@ -1245,6 +1324,13 @@ int f2fs_fiemap(struct inode *inode, struct fiemap_extent_info *fieinfo,
 next:
 	memset(&map_bh, 0, sizeof(struct buffer_head));
 	map_bh.b_size = len;
+#ifdef CONFIG_FS_VERITY
+	if (f2fs_verity_raw_owner(inode)) {
+		if (start_blk > last_blk)
+			goto out;
+		map_bh.b_size = blk_to_logical(inode, last_blk - start_blk + 1);
+	}
+#endif
 
 	ret = get_data_block(inode, start_blk, &map_bh, 0,
 					F2FS_GET_BLOCK_FIEMAP, &next_pgofs);
@@ -1297,7 +1383,7 @@ out:
 }
 
 static struct bio *f2fs_grab_bio(struct inode *inode, block_t blkaddr,
-				 unsigned nr_pages)
+				 unsigned nr_pages, bool verify)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
 	struct bio *bio;
@@ -1314,6 +1400,10 @@ static struct bio *f2fs_grab_bio(struct inode *inode, block_t blkaddr,
 		return ERR_PTR(-EOPNOTSUPP);
 #endif
 	}
+#ifdef CONFIG_FS_VERITY
+	if (verify && !sbi->verity_verify_wq)
+		return ERR_PTR(-EOPNOTSUPP);
+#endif
 
 	bio = bio_alloc(GFP_KERNEL, min_t(int, nr_pages, BIO_MAX_PAGES));
 	if (!bio)
@@ -1321,8 +1411,8 @@ static struct bio *f2fs_grab_bio(struct inode *inode, block_t blkaddr,
 	f2fs_target_device(sbi, blkaddr, bio);
 	bio->bi_end_io = f2fs_read_end_io;
 	bio->bi_private = NULL;
-#ifdef CONFIG_F2FS_FS_ENCRYPTION
-	if (encrypted) {
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
+	if (encrypted || verify) {
 		struct bio_post_read_ctx *ctx;
 
 		ctx = mempool_alloc(bio_post_read_ctx_pool, GFP_NOFS);
@@ -1332,7 +1422,12 @@ static struct bio *f2fs_grab_bio(struct inode *inode, block_t blkaddr,
 		}
 		ctx->bio = bio;
 		ctx->wq = sbi->post_read_wq;
-		ctx->enabled_steps = 1 << STEP_DECRYPT;
+		ctx->enabled_steps = encrypted ? 1 << STEP_DECRYPT : 0;
+#ifdef CONFIG_FS_VERITY
+		ctx->verify_wq = sbi->verity_verify_wq;
+		if (verify)
+			ctx->enabled_steps |= 1 << STEP_VERITY;
+#endif
 		bio->bi_private = ctx;
 	}
 #endif
@@ -1344,15 +1439,70 @@ static struct bio *f2fs_grab_bio(struct inode *inode, block_t blkaddr,
  * This function was originally taken from fs/mpage.c, and customized for f2fs.
  * Major change was from block_size == page_size in f2fs by default.
  */
+enum f2fs_read_domain {
+	F2FS_READ_DATA,
+	F2FS_READ_VERIFIED,
+	F2FS_READ_TREE,
+	F2FS_READ_DESCRIPTOR,
+};
+
+struct f2fs_verity_layout;
+#ifdef CONFIG_FS_VERITY
+/* Only an exact current owner snapshot can select a private metadata role. */
+static bool f2fs_verity_same_owner(const struct f2fs_verity_layout *a,
+				  const struct f2fs_verity_layout *b)
+{
+	return a->data_size == b->data_size && a->tree_start == b->tree_start &&
+		a->tree_size == b->tree_size && a->descriptor_pos == b->descriptor_pos &&
+		a->descriptor_size == b->descriptor_size;
+}
+
+static int f2fs_read_domain(struct inode *inode, pgoff_t index,
+		const struct f2fs_verity_layout *owner,
+		enum f2fs_read_domain *domain, sector_t *limit)
+{
+	struct f2fs_verity_layout layout = { };
+	u64 visible = (i_size_read(inode) + PAGE_SIZE - 1) >> PAGE_SHIFT;
+	u64 first, tree_end, end;
+
+	*domain = F2FS_READ_DATA;
+	*limit = visible;
+	if (!owner && index < visible) {
+		if (fsverity_active(inode))
+			*domain = F2FS_READ_VERIFIED;
+		else if (IS_VERITY(inode) && !f2fs_verity_in_progress(inode))
+			return -EIO; /* A persisted inode needs its real info first. */
+		return 0;
+	}
+	if (!f2fs_verity_get_io_layout(inode, &layout))
+		return owner ? -EINVAL : 0;
+	if (owner && !f2fs_verity_same_owner(owner, &layout))
+		return -EINVAL;
+	first = layout.tree_start >> PAGE_SHIFT;
+	tree_end = layout.descriptor_pos >> PAGE_SHIFT;
+	end = ((layout.descriptor_pos + layout.descriptor_size - 1) >> PAGE_SHIFT) + 1;
+	if (index >= first && index < tree_end) {
+		*domain = F2FS_READ_TREE;
+		*limit = tree_end;
+	} else if (index >= tree_end && index < end) {
+		*domain = F2FS_READ_DESCRIPTOR;
+		*limit = end;
+	} else if (owner)
+		return -EINVAL;
+	return 0;
+}
+#endif
+
 static int f2fs_mpage_readpages(struct address_space *mapping,
 			struct list_head *pages, struct page *page,
-			unsigned nr_pages)
+			unsigned nr_pages,
+			const struct f2fs_verity_layout *metadata_owner)
 {
 	struct bio *bio = NULL;
 	unsigned page_idx;
 	sector_t last_block_in_bio = 0;
 	struct inode *inode = mapping->host;
-	bool raw_owner = f2fs_encrypted_inode(inode) && S_ISREG(inode->i_mode);
+	bool raw_owner = f2fs_post_read_required(inode);
 	const unsigned blkbits = inode->i_blkbits;
 	const unsigned blocksize = 1 << blkbits;
 	sector_t block_in_file;
@@ -1360,6 +1510,10 @@ static int f2fs_mpage_readpages(struct address_space *mapping,
 	sector_t last_block_in_file;
 	sector_t block_nr;
 	struct f2fs_map_blocks map;
+	enum f2fs_read_domain domain = F2FS_READ_DATA;
+	enum f2fs_read_domain mapped_domain = F2FS_READ_DATA;
+	enum f2fs_read_domain bio_domain = F2FS_READ_DATA;
+	int ret = 0;
 
 	map.m_pblk = 0;
 	map.m_lblk = 0;
@@ -1384,13 +1538,22 @@ static int f2fs_mpage_readpages(struct address_space *mapping,
 		last_block = block_in_file + nr_pages;
 		last_block_in_file = (i_size_read(inode) + blocksize - 1) >>
 								blkbits;
+#ifdef CONFIG_FS_VERITY
+		ret = f2fs_read_domain(inode, page->index, metadata_owner,
+				       &domain, &last_block_in_file);
+		if (ret)
+			goto set_error_page;
+#endif
+		if (mapped_domain != domain) {
+			map.m_flags = 0;
+			mapped_domain = domain;
+		}
 		if (last_block > last_block_in_file)
 			last_block = last_block_in_file;
 
-		/* Legacy readpages inserts and locks each page separately. The
-		 * previous extent can therefore predate raw GC of this page.
-		 * Resolve its current mapping only after its own page is locked;
-		 * contiguous physical pages can still share the read BIO.
+		/* Legacy readpages locks each page separately. Resolve every
+		 * actual raw-owner mapping after this page's own lock; physical
+		 * adjacency and the domain still determine BIO coalescing.
 		 */
 		if (raw_owner) {
 			map.m_flags = 0;
@@ -1423,14 +1586,40 @@ static int f2fs_mpage_readpages(struct address_space *mapping,
 got_it:
 		if ((map.m_flags & F2FS_MAP_MAPPED)) {
 			block_nr = map.m_pblk + block_in_file - map.m_lblk;
+#ifdef CONFIG_FS_VERITY
+			if (domain != F2FS_READ_DATA &&
+					(block_nr > (block_t)-1 ||
+					 !is_valid_blkaddr(F2FS_I_SB(inode), block_nr, META_POR))) {
+				ret = -EIO;
+				goto set_error_page;
+			}
+#endif
 			SetPageMappedToDisk(page);
 
-			if (!PageUptodate(page) && !cleancache_get_page(page)) {
+			if (domain == F2FS_READ_DATA && !PageUptodate(page) &&
+					!cleancache_get_page(page)) {
 				SetPageUptodate(page);
 				goto confused;
 			}
 		} else {
+			if (domain == F2FS_READ_TREE || domain == F2FS_READ_DESCRIPTOR) {
+				ret = -EIO;
+				goto set_error_page;
+			}
 			zero_user_segment(page, 0, PAGE_SIZE);
+#ifdef CONFIG_FS_VERITY
+			if (domain == F2FS_READ_VERIFIED) {
+				/* Release a pending BIO context before recursive tree reads. */
+				if (bio) {
+					__submit_bio(F2FS_I_SB(inode), bio, DATA);
+					bio = NULL;
+				}
+				if (!fsverity_verify_page(page)) {
+					ret = -EIO;
+					goto set_error_page;
+				}
+			}
+#endif
 			if (!PageUptodate(page))
 				SetPageUptodate(page);
 			unlock_page(page);
@@ -1441,23 +1630,31 @@ got_it:
 		 * This page will go to BIO.  Do we need to send this
 		 * BIO off first?
 		 */
-		if (bio && (last_block_in_bio != block_nr - 1 ||
+		if (bio && (bio_domain != domain || last_block_in_bio != block_nr - 1 ||
 			!__same_bdev(F2FS_I_SB(inode), block_nr, bio))) {
 submit_and_realloc:
 			__submit_bio(F2FS_I_SB(inode), bio, DATA);
 			bio = NULL;
 		}
 		if (bio == NULL) {
-			bio = f2fs_grab_bio(inode, block_nr, nr_pages);
+			bio = f2fs_grab_bio(inode, block_nr, nr_pages,
+					    domain == F2FS_READ_VERIFIED);
 			if (IS_ERR(bio)) {
 				bio = NULL;
 				goto set_error_page;
 			}
-			bio_set_op_attrs(bio, REQ_OP_READ, 0);
+			bio_set_op_attrs(bio, REQ_OP_READ,
+#ifdef CONFIG_FS_VERITY
+					 pages ? REQ_RAHEAD : 0
+#else
+					 0
+#endif
+					 );
+			bio_domain = domain;
 		}
 
-		/* Raw GC can own a pending write for any physical page in this
-		 * BIO, not just the first one. Wait before submitting its read.
+		/* Raw GC may have an outstanding destination write for any page
+		 * in a merged BIO, not just for its first physical block.
 		 */
 		if (raw_owner)
 			f2fs_wait_on_encrypted_page_writeback(F2FS_I_SB(inode), block_nr);
@@ -1467,6 +1664,11 @@ submit_and_realloc:
 		last_block_in_bio = block_nr;
 		goto next_page;
 set_error_page:
+		if (!ret)
+			ret = -EIO;
+#ifdef CONFIG_FS_VERITY
+		ClearPageUptodate(page);
+#endif
 		SetPageError(page);
 		zero_user_segment(page, 0, PAGE_SIZE);
 		unlock_page(page);
@@ -1484,8 +1686,65 @@ next_page:
 	BUG_ON(pages && !list_empty(pages));
 	if (bio)
 		__submit_bio(F2FS_I_SB(inode), bio, DATA);
+#ifdef CONFIG_FS_VERITY
+	return pages ? 0 : ret;
+#else
 	return 0;
+#endif
 }
+
+#ifdef CONFIG_FS_VERITY
+struct f2fs_verity_read_request {
+	struct inode *inode;
+	struct f2fs_verity_layout layout;
+};
+
+static int f2fs_verity_read_filler(void *data, struct page *page)
+{
+	struct f2fs_verity_read_request *request = data;
+
+	if (page->mapping != request->inode->i_mapping) {
+		unlock_page(page);
+		return -EINVAL;
+	}
+	return f2fs_mpage_readpages(page->mapping, NULL, page, 1, &request->layout);
+}
+
+struct page *f2fs_read_verity_page(struct inode *inode,
+		const struct f2fs_verity_layout *layout, pgoff_t index)
+{
+	struct f2fs_verity_read_request request = { .inode = inode, .layout = *layout };
+	enum f2fs_read_domain domain;
+	sector_t limit;
+	int err;
+
+	err = f2fs_read_domain(inode, index, layout, &domain, &limit);
+	if (err || (domain != F2FS_READ_TREE && domain != F2FS_READ_DESCRIPTOR))
+		return ERR_PTR(err ?: -EINVAL);
+	/* read_cache_page invokes this typed filler synchronously, then waits
+	 * actual locked-page completion. The request owner remains alive.
+	 */
+	return read_cache_page(inode->i_mapping, index, f2fs_verity_read_filler,
+			       &request);
+}
+
+void f2fs_read_verity_prefetch(struct inode *inode,
+		const struct f2fs_verity_layout *layout, pgoff_t tree_index,
+		unsigned long requested)
+{
+	struct f2fs_verity_prefetch_batch batch = { };
+	struct blk_plug plug;
+
+	if (f2fs_verity_prefetch_prepare(inode, layout, tree_index, requested, &batch) ||
+			!batch.nr_pages)
+		return;
+	blk_start_plug(&plug);
+	f2fs_mpage_readpages(inode->i_mapping, &batch.pages, NULL,
+			    batch.nr_pages, &batch.layout);
+	blk_finish_plug(&plug);
+	f2fs_verity_prefetch_release(&batch);
+}
+#endif
 
 static int f2fs_read_data_page(struct file *file, struct page *page)
 {
@@ -1493,12 +1752,18 @@ static int f2fs_read_data_page(struct file *file, struct page *page)
 	int ret = -EAGAIN;
 
 	trace_f2fs_readpage(page, DATA);
+#ifdef CONFIG_FS_VERITY
+	if (f2fs_verity_raw_owner(inode) && f2fs_has_inline_data(inode)) {
+		unlock_page(page);
+		return -EIO;
+	}
+#endif
 
 	/* If the file has inline data, try to read it directly */
 	if (f2fs_has_inline_data(inode))
 		ret = f2fs_read_inline_data(inode, page);
 	if (ret == -EAGAIN)
-		ret = f2fs_mpage_readpages(page->mapping, NULL, page, 1);
+		ret = f2fs_mpage_readpages(page->mapping, NULL, page, 1, NULL);
 	return ret;
 }
 
@@ -1515,7 +1780,7 @@ static int f2fs_read_data_pages(struct file *file,
 	if (f2fs_has_inline_data(inode))
 		return 0;
 
-	return f2fs_mpage_readpages(mapping, pages, NULL, nr_pages);
+	return f2fs_mpage_readpages(mapping, pages, NULL, nr_pages, NULL);
 }
 
 static int encrypt_one_page(struct f2fs_io_info *fio)
@@ -1711,6 +1976,10 @@ static int __write_data_page(struct page *page, bool *submitted,
 
 	if (page->index < end_index)
 		goto write;
+#ifdef CONFIG_FS_VERITY
+	if (f2fs_verity_metadata_page(inode, page->index))
+		goto write;
+#endif
 
 	/*
 	 * If the offset is out-of-range of file size,
@@ -2065,6 +2334,10 @@ static void f2fs_write_failed(struct address_space *mapping, loff_t to)
 	}
 #endif
 	if (to > i_size) {
+#ifdef CONFIG_FS_VERITY
+		if (f2fs_verity_in_progress(inode))
+			return; /* The actual terminal transaction owns rollback. */
+#endif
 		down_write(&F2FS_I(inode)->i_mmap_sem);
 		truncate_pagecache(inode, 0, i_size);
 		truncate_blocks(inode, i_size, true);
@@ -2074,7 +2347,8 @@ static void f2fs_write_failed(struct address_space *mapping, loff_t to)
 
 static int prepare_write_begin(struct f2fs_sb_info *sbi,
 			struct page *page, loff_t pos, unsigned len,
-			block_t *blk_addr, bool *node_changed)
+			block_t *blk_addr, bool *node_changed,
+			bool verity_metadata)
 {
 	struct inode *inode = page->mapping->host;
 	pgoff_t index = page->index;
@@ -2088,7 +2362,7 @@ static int prepare_write_begin(struct f2fs_sb_info *sbi,
 	 * we already allocated all the blocks, so we don't need to get
 	 * the block addresses when there is no need to fill the page.
 	 */
-	if (!f2fs_has_inline_data(inode) && len == PAGE_SIZE)
+	if (!f2fs_has_inline_data(inode) && len == PAGE_SIZE && !verity_metadata)
 		return 0;
 
 	if (f2fs_has_inline_data(inode) ||
@@ -2157,10 +2431,16 @@ static int f2fs_write_begin(struct file *file, struct address_space *mapping,
 	struct page *page = NULL;
 	pgoff_t index = ((unsigned long long) pos) >> PAGE_SHIFT;
 	bool need_balance = false;
+	bool verity_metadata = false;
 	block_t blkaddr = NULL_ADDR;
 	int err = 0;
 
 	trace_f2fs_write_begin(inode, pos, len, flags);
+#ifdef CONFIG_FS_VERITY
+	verity_metadata = !file && f2fs_verity_metadata_write(inode, pos, len);
+	if (IS_VERITY(inode) || (f2fs_verity_in_progress(inode) && !verity_metadata))
+		return -EPERM;
+#endif
 
 	/*
 	 * We should check this at this moment to avoid deadlock on inode page
@@ -2186,7 +2466,7 @@ repeat:
 	*pagep = page;
 
 	err = prepare_write_begin(sbi, page, pos, len,
-					&blkaddr, &need_balance);
+					&blkaddr, &need_balance, verity_metadata);
 	if (err)
 		goto fail;
 
@@ -2208,13 +2488,14 @@ repeat:
 	f2fs_wait_on_page_writeback(page, DATA, false);
 
 	/* wait for GCed encrypted page writeback */
-	if (f2fs_encrypted_inode(inode) && S_ISREG(inode->i_mode))
+	if (f2fs_post_read_required(inode))
 		f2fs_wait_on_encrypted_page_writeback(sbi, blkaddr);
 
 	if (len == PAGE_SIZE || PageUptodate(page))
 		return 0;
 
-	if (!(pos & (PAGE_SIZE - 1)) && (pos + len) >= i_size_read(inode)) {
+	if (!verity_metadata && !(pos & (PAGE_SIZE - 1)) &&
+			(pos + len) >= i_size_read(inode)) {
 		zero_user_segment(page, len, PAGE_SIZE);
 		return 0;
 	}
@@ -2225,14 +2506,14 @@ repeat:
 	} else {
 		struct bio *bio;
 
-		bio = f2fs_grab_bio(inode, blkaddr, 1);
+		bio = f2fs_grab_bio(inode, blkaddr, 1, false);
 		if (IS_ERR(bio)) {
 			err = PTR_ERR(bio);
 			goto fail;
 		}
 		bio->bi_rw = READ_SYNC;
 		if (bio_add_page(bio, page, PAGE_SIZE, 0) < PAGE_SIZE) {
-#ifdef CONFIG_F2FS_FS_ENCRYPTION
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
 			f2fs_free_read_bio(bio);
 #else
 			bio_put(bio);
@@ -2286,7 +2567,11 @@ static int f2fs_write_end(struct file *file,
 
 	set_page_dirty(page);
 
-	if (pos + copied > i_size_read(inode))
+	if (pos + copied > i_size_read(inode)
+#ifdef CONFIG_FS_VERITY
+			&& !(!file && f2fs_verity_metadata_write(inode, pos, copied))
+#endif
+			)
 		f2fs_i_size_write(inode, pos + copied);
 unlock_out:
 	f2fs_put_page(page, 1);
@@ -2473,6 +2758,11 @@ static sector_t f2fs_bmap(struct address_space *mapping, sector_t block)
 
 	if (f2fs_has_inline_data(inode))
 		return 0;
+#ifdef CONFIG_FS_VERITY
+	if (f2fs_verity_raw_owner(inode) &&
+			block >= (i_size_read(inode) + PAGE_SIZE - 1) >> PAGE_SHIFT)
+		return 0;
+#endif
 
 	/* make sure allocating whole blocks */
 	if (mapping_tagged(mapping, PAGECACHE_TAG_DIRTY))

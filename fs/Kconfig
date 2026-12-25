@@ -62,6 +62,7 @@ config FILE_LOCKING
           call. Disabling this option saves about 11k.
 
 source "fs/crypto/Kconfig"
+source "fs/verity/Kconfig"
 
 source "fs/notify/Kconfig"
 
