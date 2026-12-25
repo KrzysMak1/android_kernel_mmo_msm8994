@@ -240,6 +240,30 @@ int x509_raw_key_lookup(key_ref_t keyring, enum x509_raw_key_id_type type,
 }
 EXPORT_SYMBOL_GPL(x509_raw_key_lookup);
 
+/* The supplied ring must be chosen by the trusted caller, not by a message. */
+int x509_raw_key_lookup_sealed_direct(key_ref_t keyring,
+				     enum x509_raw_key_id_type type,
+				     const struct asymmetric_key_id *id,
+				     struct x509_raw_key_view *view)
+{
+	struct x509_raw_key_match match = { .type = type, .id = id };
+	key_ref_t ref;
+	int ret;
+
+	if (!view || view->key_ref || !id || !id->len ||
+	    (type != X509_RAW_KEY_ISSUER_SERIAL && type != X509_RAW_KEY_SKID))
+		return -EINVAL;
+	ref = keyring_search_sealed_asymmetric_direct(keyring, &key_type_asymmetric,
+						      &match, x509_raw_key_match);
+	if (IS_ERR(ref))
+		return PTR_ERR(ref);
+	ret = x509_raw_key_get(ref, view);
+	key_ref_put(ref);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(x509_raw_key_lookup_sealed_direct);
+
+
 static int x509_raw_charge_add(size_t *charge, size_t amount)
 {
 	if (amount > USHRT_MAX - *charge)
