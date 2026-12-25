@@ -18,6 +18,9 @@ struct z_erofs_decompress_req {
 	struct page **in, **out;
 
 	unsigned short pageofs_out;
+	/* Private metadata input is a byte span within a single page. */
+	unsigned short pageofs_in;
+	bool metadata_input;
 	unsigned int inputsize, outputsize;
 
 	/* indicate the algorithm will be used for decompression */

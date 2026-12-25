@@ -199,6 +199,25 @@ static int z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq, u8 *out)
 	inputmargin = 0;
 	support_0padding = false;
 
+	if (rq->metadata_input) {
+		unsigned int end = rq->pageofs_in + rq->inputsize;
+
+		inputmargin = rq->pageofs_in;
+		support_0padding = erofs_sb_has_lz4_0padding(EROFS_SB(rq->sb));
+		if (support_0padding)
+			while (inputmargin < end && !headpage[inputmargin])
+				++inputmargin;
+		if (inputmargin == end) {
+			kunmap_atomic(headpage);
+			return -EIO;
+		}
+		rq->inputsize = end - inputmargin;
+		/* Metadata never aliases output or needs the physical I/O mapper. */
+		src = headpage;
+		maptype = 0;
+		goto decode;
+	}
+
 	/* decompression inplace is only safe when 0padding is enabled */
 	if (erofs_sb_has_lz4_0padding(EROFS_SB(rq->sb))) {
 		support_0padding = true;
@@ -220,6 +239,7 @@ static int z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq, u8 *out)
 	if (IS_ERR(src))
 		return PTR_ERR(src);
 
+decode:
 	/* legacy format could compress extra data in a pcluster. */
 	if (rq->partial_decoding || !support_0padding)
 		ret = erofs_LZ4_decompress_safe_partial(src + inputmargin, out,
@@ -398,6 +418,24 @@ static int z_erofs_shifted_transform(const struct z_erofs_decompress_req *rq,
 int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 		       struct list_head *pagepool)
 {
+	if (rq->metadata_input) {
+		unsigned int i, nr;
+
+		/* The caller owns a single metadata page, not a physical pcluster. */
+		if (rq->inplace_io || rq->pageofs_in >= PAGE_SIZE ||
+		    !rq->inputsize || rq->inputsize > PAGE_SIZE - rq->pageofs_in ||
+		    rq->pageofs_out >= PAGE_SIZE ||
+		    rq->outputsize > UINT_MAX - rq->pageofs_out - (PAGE_SIZE - 1) ||
+		    !rq->outputsize || !*rq->in ||
+		    rq->alg != Z_EROFS_COMPRESSION_LZ4)
+			return -EOPNOTSUPP;
+		nr = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+		for (i = 0; i < nr; ++i)
+			if (rq->out[i] == *rq->in)
+				return -EOPNOTSUPP;
+	} else if (rq->pageofs_in) {
+		return -EOPNOTSUPP;
+	}
 	/* Multi-block compressed input has separate reserved pages. */
 	if (rq->inputsize > PAGE_SIZE &&
 	    (rq->alg != Z_EROFS_COMPRESSION_LZ4 || rq->inplace_io ||
