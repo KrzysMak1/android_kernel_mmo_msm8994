@@ -23,6 +23,7 @@
 #include <linux/bio.h>
 #include <linux/blkdev.h>
 #include <linux/quotaops.h>
+#include <linux/projid.h>
 #ifdef CONFIG_F2FS_FS_ENCRYPTION
 #include <linux/fscrypt_supp.h>
 #else
@@ -115,6 +116,9 @@ struct f2fs_mount_info {
 #define F2FS_FEATURE_ENCRYPT	0x0001
 #define F2FS_FEATURE_BLKZONED	0x0002
 #define F2FS_FEATURE_EXTRA_ATTR	0x0008
+#define F2FS_FEATURE_PRJQUOTA	0x0010
+#define F2FS_PROJINHERIT_FL	0x20000000
+#define F2FS_DEF_PROJID		0
 #define F2FS_FEATURE_QUOTA_INO	0x0080
 #define F2FS_FEATURE_VERITY	0x0400
 
@@ -671,6 +675,7 @@ struct f2fs_inode_info {
 #endif
 
 	int i_extra_isize;		/* size of extra space located in i_addr */
+	kprojid_t i_projid;		/* validated initial-namespace project ID */
 };
 
 static inline void get_extent_info(struct extent_info *ext,
@@ -1028,6 +1033,7 @@ enum {
 #endif
 	/* Reserved until complete immutable geometry mount owner exists. */
 	SBI_EXTRA_ATTR_4B_SELECTED,
+	SBI_EXTRA_ATTR_PROJECT_8B_SELECTED,
 };
 
 enum {
@@ -2394,19 +2400,80 @@ static inline void f2fs_i_pino_write(struct inode *inode, nid_t pino)
 #define F2FS_EXTRA_ATTR_4B_SIZE \
 	(offsetof(struct f2fs_inode, i_projid) - \
 	 offsetof(struct f2fs_inode, i_extra_isize))
+#define F2FS_EXTRA_ATTR_PROJECT_8B_SIZE \
+	(offsetof(struct f2fs_inode, i_inode_checksum) - \
+	 offsetof(struct f2fs_inode, i_extra_isize))
 
 /* Geometry selection is separate from filesystem feature admission. */
 static inline int f2fs_extra_attr_profile_size(struct f2fs_sb_info *sbi,
 					       u32 feature)
 {
-	BUILD_BUG_ON(SBI_EXTRA_ATTR_4B_SELECTED >= BITS_PER_LONG);
+	bool selected4 = is_sbi_flag_set(sbi, SBI_EXTRA_ATTR_4B_SELECTED);
+	bool selected8 = is_sbi_flag_set(sbi, SBI_EXTRA_ATTR_PROJECT_8B_SELECTED);
+	u32 allowed = F2FS_FEATURE_EXTRA_ATTR | F2FS_FEATURE_ENCRYPT |
+		      F2FS_FEATURE_QUOTA_INO;
+
+	BUILD_BUG_ON(SBI_EXTRA_ATTR_PROJECT_8B_SELECTED >= BITS_PER_LONG);
 	if (!(feature & F2FS_FEATURE_EXTRA_ATTR))
-		return is_sbi_flag_set(sbi, SBI_EXTRA_ATTR_4B_SELECTED) ? -EINVAL : 0;
-	if (!is_sbi_flag_set(sbi, SBI_EXTRA_ATTR_4B_SELECTED) ||
-	    (feature & ~(F2FS_FEATURE_EXTRA_ATTR | F2FS_FEATURE_ENCRYPT |
-			 F2FS_FEATURE_QUOTA_INO)))
+		return selected4 || selected8 || (feature & F2FS_FEATURE_PRJQUOTA) ?
+			-EINVAL : 0;
+	if (feature & F2FS_FEATURE_PRJQUOTA) {
+		if (selected4 || !selected8 || !(feature & F2FS_FEATURE_QUOTA_INO) ||
+		    (feature & ~(allowed | F2FS_FEATURE_PRJQUOTA)))
+			return -EOPNOTSUPP;
+		return F2FS_EXTRA_ATTR_PROJECT_8B_SIZE;
+	}
+	if (!selected4 || selected8 || (feature & ~allowed))
 		return -EOPNOTSUPP;
 	return F2FS_EXTRA_ATTR_4B_SIZE;
+}
+
+static inline bool f2fs_valid_project_id(kprojid_t projid)
+{
+	return projid_valid(projid) &&
+	       kprojid_has_mapping(&init_user_ns, projid);
+}
+
+/* Legacy and 4-byte raw i_projid is a data-address word, never an ID. */
+static inline int f2fs_project_id_from_raw(const struct f2fs_inode *ri,
+					   int extra, kprojid_t *projid)
+{
+	projid_t id = F2FS_DEF_PROJID;
+
+	if (extra == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE)
+		id = le32_to_cpu(ri->i_projid);
+	*projid = make_kprojid(&init_user_ns, id);
+	return f2fs_valid_project_id(*projid) ? 0 : -EINVAL;
+}
+
+static inline void f2fs_project_id_to_raw(struct inode *inode,
+					  struct f2fs_inode *ri)
+{
+	if (F2FS_I(inode)->i_extra_isize == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE)
+		ri->i_projid = cpu_to_le32(from_kprojid(&init_user_ns,
+						 F2FS_I(inode)->i_projid));
+}
+
+/* Establish the new inode identity before generic quota acquisition. */
+static inline int f2fs_init_project_id(struct inode *inode, struct inode *dir)
+{
+	kprojid_t projid = make_kprojid(&init_user_ns, F2FS_DEF_PROJID);
+	bool inherit = false;
+
+	if (F2FS_I(inode)->i_extra_isize == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE) {
+		if (F2FS_I(dir)->i_extra_isize != F2FS_EXTRA_ATTR_PROJECT_8B_SIZE)
+			return -EINVAL;
+		if (F2FS_I(dir)->i_flags & F2FS_PROJINHERIT_FL) {
+			projid = F2FS_I(dir)->i_projid;
+			inherit = S_ISDIR(inode->i_mode);
+		}
+	}
+	if (!f2fs_valid_project_id(projid))
+		return -EINVAL;
+	F2FS_I(inode)->i_projid = projid;
+	if (inherit)
+		F2FS_I(inode)->i_flags |= F2FS_PROJINHERIT_FL;
+	return 0;
 }
 
 /*
@@ -2421,7 +2488,8 @@ static inline size_t f2fs_inline_data_bytes(int extra, umode_t mode,
 {
 	unsigned int tail = F2FS_INLINE_XATTR_ADDRS;
 
-	if (extra == F2FS_EXTRA_ATTR_4B_SIZE && !inline_xattr &&
+	if ((extra == F2FS_EXTRA_ATTR_4B_SIZE ||
+	     extra == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE) && !inline_xattr &&
 	    (S_ISREG(mode) || S_ISLNK(mode)))
 		tail = 0;
 	return sizeof(__le32) * (DEF_ADDRS_PER_INODE - extra / sizeof(__le32) -
@@ -2432,11 +2500,14 @@ static inline size_t f2fs_inline_data_bytes(int extra, umode_t mode,
 static inline int f2fs_raw_extra_isize(const struct f2fs_inode *ri,
 				      int expected)
 {
+	kprojid_t projid;
+
 	if (expected < 0)
 		return expected;
 	if (!expected)
 		return (ri->i_inline & F2FS_EXTRA_ATTR) ? -EINVAL : 0;
-	if (expected != F2FS_EXTRA_ATTR_4B_SIZE ||
+	if ((expected != F2FS_EXTRA_ATTR_4B_SIZE &&
+	     expected != F2FS_EXTRA_ATTR_PROJECT_8B_SIZE) ||
 	    !(ri->i_inline & F2FS_EXTRA_ATTR) ||
 	    le16_to_cpu(ri->i_extra_isize) != expected ||
 	    le16_to_cpu(ri->i_inline_xattr_size) ||
@@ -2447,6 +2518,8 @@ static inline int f2fs_raw_extra_isize(const struct f2fs_inode *ri,
 	if ((ri->i_inline & (F2FS_INLINE_DATA | F2FS_INLINE_DENTRY)) &&
 	    le64_to_cpu(ri->i_size) > f2fs_inline_data_bytes(expected,
 			le16_to_cpu(ri->i_mode), ri->i_inline & F2FS_INLINE_XATTR))
+		return -EINVAL;
+	if (f2fs_project_id_from_raw(ri, expected, &projid))
 		return -EINVAL;
 	return expected;
 }
@@ -2467,6 +2540,17 @@ static inline int f2fs_recover_extra_geometry(struct inode *inode,
 		       !!(ri->i_inline & F2FS_INLINE_XATTR) !=
 		       !!is_inode_flag_set(inode, FI_INLINE_XATTR))))
 		return -EINVAL;
+	/* Project transfer and inheritance-flag mutation are separate stages. */
+	if (extra == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE) {
+		kprojid_t projid;
+
+		if (f2fs_project_id_from_raw(ri, extra, &projid) ||
+		    !projid_eq(projid, F2FS_I(inode)->i_projid) ||
+		    (S_ISDIR(inode->i_mode) &&
+		     ((le32_to_cpu(ri->i_flags) ^ F2FS_I(inode)->i_flags) &
+		      F2FS_PROJINHERIT_FL)))
+			return -EINVAL;
+	}
 	return 0;
 }
 
@@ -2476,11 +2560,14 @@ static inline void f2fs_recover_new_extra_geometry(struct f2fs_inode *dst,
 						 int extra)
 {
 	dst->i_inline = src->i_inline & F2FS_INLINE_XATTR;
-	if (extra == F2FS_EXTRA_ATTR_4B_SIZE) {
+	if (extra == F2FS_EXTRA_ATTR_4B_SIZE ||
+	    extra == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE) {
 		dst->i_inline |= F2FS_EXTRA_ATTR;
 		dst->i_extra_isize = cpu_to_le16(extra);
 		dst->i_inline_xattr_size = 0;
 	}
+	if (extra == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE)
+		dst->i_projid = src->i_projid;
 }
 
 static inline void get_inline_info(struct inode *inode, struct f2fs_inode *ri)
@@ -2502,9 +2589,10 @@ static inline void get_inline_info(struct inode *inode, struct f2fs_inode *ri)
 static inline void set_raw_inline(struct inode *inode, struct f2fs_inode *ri)
 {
 	ri->i_inline = 0;
-	if (F2FS_I(inode)->i_extra_isize == F2FS_EXTRA_ATTR_4B_SIZE) {
+	if (F2FS_I(inode)->i_extra_isize == F2FS_EXTRA_ATTR_4B_SIZE ||
+	    F2FS_I(inode)->i_extra_isize == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE) {
 		ri->i_inline |= F2FS_EXTRA_ATTR;
-		ri->i_extra_isize = cpu_to_le16(F2FS_EXTRA_ATTR_4B_SIZE);
+		ri->i_extra_isize = cpu_to_le16(F2FS_I(inode)->i_extra_isize);
 		ri->i_inline_xattr_size = 0;
 	}
 
