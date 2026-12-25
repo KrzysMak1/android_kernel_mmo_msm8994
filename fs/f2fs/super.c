@@ -1073,7 +1073,7 @@ static bool f2fs_hidden_quota_load_inode(struct f2fs_sb_info *sbi, int type,
  * dqonoff_mutex. NULL means the selected type is inactive; the caller
  * owns an ordinary iput() reference on success.
  */
-static bool f2fs_project_quota_load_inode(struct f2fs_sb_info *sbi, int type,
+static bool f2fs_project_quota_active_inode(struct f2fs_sb_info *sbi, int type,
 						struct inode *inode);
 
 struct inode *f2fs_grab_active_hidden_quota_inode(struct f2fs_sb_info *sbi,
@@ -1082,11 +1082,12 @@ struct inode *f2fs_grab_active_hidden_quota_inode(struct f2fs_sb_info *sbi,
 	struct super_block *sb = sbi->sb;
 	struct quota_info *dqopt = sb_dqopt(sb);
 	struct inode *inode, *ret = NULL;
-
-	if (!f2fs_hidden_quota_provider_type(sbi, type))
-		return ERR_PTR(-EINVAL);
+	unsigned int required;
 
 	lockdep_assert_held(&sb->s_umount);
+	required = f2fs_hidden_quota_provider_mask(sbi);
+	if (type < 0 || type >= MAXQUOTAS || !(required & (1U << type)))
+		return ERR_PTR(-EINVAL);
 	mutex_lock(&dqopt->dqonoff_mutex);
 	if (!sb_has_quota_active(sb, type))
 		goto out;
@@ -1095,17 +1096,9 @@ struct inode *f2fs_grab_active_hidden_quota_inode(struct f2fs_sb_info *sbi,
 	if (!(dqopt->flags & DQUOT_QUOTA_SYS_FILE) ||
 			!test_bit(DQF_SYS_FILE_B, &dqopt->info[type].dqi_flags) ||
 			dqopt->info[type].dqi_fmt_id != QFMT_VFS_V1 ||
-			!f2fs_hidden_quota_load_inode(sbi, type, inode)) {
-		ret = ERR_PTR(-EIO);
-		goto out;
-	}
-
-	if (f2fs_has_project_hidden_quota_identity(sbi) &&
-	    (!f2fs_project_quota_load_inode(sbi, type, inode) ||
-	     !dqopt->ops[type] || !dqopt->info[type].dqi_format ||
-	     dqopt->info[type].dqi_format->qf_ops != dqopt->ops[type] ||
-	     dqopt->info[type].dqi_format->qf_fmt_id != QFMT_VFS_V1 ||
-	     !dqopt->info[type].dqi_priv)) {
+			(required == F2FS_HIDDEN_PROJECT_QUOTA_MASK ?
+			 !f2fs_project_quota_active_inode(sbi, type, inode) :
+			 !f2fs_hidden_quota_load_inode(sbi, type, inode))) {
 		ret = ERR_PTR(-EIO);
 		goto out;
 	}
@@ -1896,18 +1889,6 @@ static bool f2fs_project_quota_load_inode(struct f2fs_sb_info *sbi, int type,
 }
 
 /* A transaction owns one exact, independently validated identity profile. */
-static unsigned int f2fs_hidden_quota_required(struct f2fs_sb_info *sbi)
-{
-	if (f2fs_has_hidden_quota_identity(sbi))
-		return F2FS_HIDDEN_QUOTA_MASK;
-	if (f2fs_has_project_hidden_quota_identity(sbi) && sbi->raw_super &&
-	    f2fs_extra_attr_profile_size(sbi,
-		le32_to_cpu(sbi->raw_super->feature)) ==
-		F2FS_EXTRA_ATTR_PROJECT_8B_SIZE)
-		return F2FS_HIDDEN_PROJECT_QUOTA_MASK;
-	return 0;
-}
-
 static bool f2fs_hidden_quota_transaction_inode(struct f2fs_sb_info *sbi,
 					unsigned int required, int type,
 					struct inode *inode)
@@ -2384,19 +2365,22 @@ static int f2fs_check_hidden_initial_load_locked(struct f2fs_sb_info *sbi,
 {
 	struct super_block *sb = sbi->sb;
 	struct quota_info *dqopt = sb_dqopt(sb);
+	unsigned int required;
 	int cnt, ret = 0;
 
 	lockdep_assert_held(&sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
-	if (!state || !state->started || !state->por || !state->selected_here ||
-	    state->required != F2FS_HIDDEN_QUOTA_MASK ||
-	    state->loaded != F2FS_HIDDEN_QUOTA_MASK ||
-	    f2fs_hidden_quota_refs_mask(state->held) != F2FS_HIDDEN_QUOTA_MASK ||
+	required = f2fs_hidden_quota_provider_mask(sbi);
+	if (!required || required != f2fs_hidden_quota_required(sbi) ||
+	    (limits & ~required) || !state || !state->started ||
+	    !state->por || !state->selected_here ||
+	    state->required != required ||
+	    state->loaded != required ||
+	    f2fs_hidden_quota_refs_mask(state->held) != required ||
 	    f2fs_hidden_quota_refs_mask(sbi->hidden_mount_quota_inode) ||
 	    sb->s_root || (sb->s_flags & (MS_BORN | MS_ACTIVE | MS_RDONLY)) ||
 	    !is_sbi_flag_set(sbi, SBI_POR_DOING) ||
 	    state->cp_version != cur_cp_version(F2FS_CKPT(sbi)) ||
-	    sb->dq_op != &f2fs_hidden_quota_operations ||
 	    sb->s_qcop != &f2fs_hidden_quotactl_ops ||
 	    f2fs_cp_error(sbi) || is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
 	    is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) ||
@@ -2409,8 +2393,14 @@ static int f2fs_check_hidden_initial_load_locked(struct f2fs_sb_info *sbi,
 	mutex_lock(&dqopt->dqonoff_mutex);
 	if (!(dqopt->flags & DQUOT_QUOTA_SYS_FILE))
 		ret = -EINVAL;
-	for (cnt = 0; !ret && cnt < F2FS_HIDDEN_QUOTA_TYPES; cnt++)
-		if (!f2fs_hidden_quota_load_inode(sbi, cnt, state->held[cnt]) ||
+	for (cnt = 0; !ret && cnt < MAXQUOTAS; cnt++) {
+		if (!(required & (1U << cnt))) {
+			if (!f2fs_hidden_quota_type_unloaded(sb, cnt))
+				ret = -EBUSY;
+			continue;
+		}
+		if (!f2fs_hidden_quota_transaction_inode(sbi, required, cnt,
+							state->held[cnt]) ||
 		    !sb_has_quota_active(sb, cnt) ||
 		    dqopt->files[cnt] != state->held[cnt] ||
 		    !dqopt->ops[cnt] || !dqopt->info[cnt].dqi_format ||
@@ -2422,9 +2412,9 @@ static int f2fs_check_hidden_initial_load_locked(struct f2fs_sb_info *sbi,
 		    mapping_tagged(state->held[cnt]->i_mapping, PAGECACHE_TAG_WRITEBACK) ||
 		    !!sb_has_quota_limits_enabled(sb, cnt) != !!(limits & (1U << cnt)))
 			ret = -EIO;
-	for (cnt = F2FS_HIDDEN_QUOTA_TYPES; !ret && cnt < MAXQUOTAS; cnt++)
-		if (!f2fs_hidden_quota_type_unloaded(sb, cnt))
-			ret = -EBUSY;
+	}
+	if (!ret && required == F2FS_HIDDEN_PROJECT_QUOTA_MASK)
+		ret = f2fs_validate_project_quota_active_locked(sbi, state->held);
 	mutex_unlock(&dqopt->dqonoff_mutex);
 	return ret;
 }
@@ -2447,7 +2437,7 @@ static bool f2fs_clean_mount_checkpoint_valid(struct f2fs_sb_info *sbi,
 	struct super_block *sb = sbi->sb;
 
 	return !sb->s_root && !(sb->s_flags & (MS_BORN | MS_ACTIVE)) &&
-		f2fs_has_hidden_quota_identity(sbi) &&
+		f2fs_hidden_quota_required(sbi) &&
 		is_sbi_flag_set(sbi, SBI_POR_DOING) && sbi->ckpt &&
 		version == cur_cp_version(F2FS_CKPT(sbi)) &&
 		is_set_ckpt_flags(sbi, CP_UMOUNT_FLAG) &&
@@ -2488,7 +2478,7 @@ static int f2fs_prepare_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 	struct super_block *sb = sbi->sb;
 	struct quota_info *dqopt = sb_dqopt(sb);
 	struct inode *root;
-	unsigned int limits = 0;
+	unsigned int required, limits = 0;
 	int ret;
 
 	lockdep_assert_held(&sb->s_umount);
@@ -2515,13 +2505,24 @@ static int f2fs_prepare_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 		limits |= 1U << USRQUOTA;
 	if (requested_opts & F2FS_MOUNT_GRPQUOTA)
 		limits |= 1U << GRPQUOTA;
+	if (requested_opts & F2FS_MOUNT_PRJQUOTA)
+		limits |= 1U << PRJQUOTA;
 	state->limits = limits;
 
 	/* Establish immutable typed identities, then an actual read-only
 	 * POR scan while both generic quota tables and producers are idle. */
-	ret = f2fs_prepare_hidden_quota_identity(sbi);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_PROJECT_CLEAN
+	if (is_sbi_flag_set(sbi, SBI_EXTRA_ATTR_PROJECT_8B_SELECTED))
+		ret = f2fs_prepare_hidden_project_quota_identity(sbi);
+	else
+#endif
+		ret = f2fs_prepare_hidden_quota_identity(sbi);
 	if (ret)
 		return ret;
+	/* Both installers establish the complete immutable typed identity. */
+	required = f2fs_hidden_quota_required(sbi);
+	if (!required || (limits & ~required))
+		return -EINVAL;
 	ret = f2fs_check_hidden_clean_por_locked(sbi);
 	if (ret)
 		return ret > 0 ? -EOPNOTSUPP : ret;
@@ -2560,10 +2561,12 @@ static int f2fs_prepare_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 		    !f2fs_clean_mount_producers_ready(sbi, requested_opts, false))
 			return -EBUSY;
 		mutex_lock(&dqopt->dqonoff_mutex);
-		ret = f2fs_hidden_quota_fresh_state(sb, true, F2FS_HIDDEN_QUOTA_MASK);
+		ret = f2fs_hidden_quota_fresh_state(sb, true, required);
 		if (!ret) {
 			dqopt->flags |= DQUOT_QUOTA_SYS_FILE;
-			sb->dq_op = &f2fs_hidden_quota_operations;
+			sb->dq_op = required == F2FS_HIDDEN_PROJECT_QUOTA_MASK ?
+				&f2fs_hidden_project_quota_operations :
+				&f2fs_hidden_quota_operations;
 			sb->s_qcop = &f2fs_hidden_quotactl_ops;
 		}
 		mutex_unlock(&dqopt->dqonoff_mutex);
@@ -2626,7 +2629,9 @@ static void f2fs_publish_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 	clear_sbi_flag(sbi, SBI_POR_DOING);
 
 	if (state->writable) {
-		for (cnt = 0; cnt < F2FS_HIDDEN_QUOTA_TYPES; cnt++) {
+		for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+			if (!(state->load.required & (1U << cnt)))
+				continue;
 			sbi->hidden_mount_quota_inode[cnt] = state->load.held[cnt];
 			state->load.held[cnt] = NULL;
 		}
@@ -2688,7 +2693,7 @@ static int f2fs_cancel_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 	 * the dying page-cache charge through real invalidation. */
 	f2fs_consume_terminal_metadata_cache_locked(sbi);
 	mutex_lock(&dqopt->dqonoff_mutex);
-	if (sb->dq_op == &f2fs_hidden_quota_operations) {
+	if (f2fs_hidden_quota_provider_mask(sbi)) {
 		dqopt->flags &= ~DQUOT_QUOTA_SYS_FILE;
 		sb->dq_op = &f2fs_quota_operations;
 		sb->s_qcop = &f2fs_quotactl_ops;
@@ -2881,15 +2886,16 @@ static int __f2fs_terminal_hidden_quota_detach_locked(
 {
 	struct super_block *sb = sbi->sb;
 	struct quota_info *dqopt = sb_dqopt(sb);
-	unsigned int active = 0;
+	unsigned int required, active = 0;
 	int cnt, ret = 0;
 	DEFINE_WAIT(wait);
 
 	lockdep_assert_held(&sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
-	if (!held || (f2fs_hidden_quota_refs_mask(held) &
-				~F2FS_HIDDEN_QUOTA_MASK) || sbi->gc_thread ||
-		    !f2fs_hidden_quota_cp_enabled(sbi) ||
+	required = f2fs_hidden_quota_provider_mask(sbi);
+	if (!required || required != f2fs_hidden_quota_required(sbi) ||
+	    !held || (f2fs_hidden_quota_refs_mask(held) & ~required) ||
+	    (loaded && (*loaded & ~required)) || sbi->gc_thread ||
 		    sb->s_qcop != &f2fs_hidden_quotactl_ops || !sbi->ckpt ||
 		    !NM_I(sbi) || !SM_I(sbi) ||
 		    IS_ERR_OR_NULL(sbi->node_inode) ||
@@ -2907,18 +2913,20 @@ static int __f2fs_terminal_hidden_quota_detach_locked(
 		struct inode *inode = dqopt->files[cnt];
 
 		if (held[cnt] && (IS_ERR(held[cnt]) ||
-		    !f2fs_hidden_quota_load_inode(sbi, cnt, held[cnt]))) {
+		    !f2fs_hidden_quota_transaction_inode(sbi, required, cnt, held[cnt]))) {
 			ret = -EINVAL;
 			goto out_mutex;
 		}
 		if (f2fs_hidden_quota_type_unloaded(sb, cnt))
 			continue;
-		if (!f2fs_hidden_quota_type_supported(cnt) ||
+		if (!(required & (1U << cnt)) ||
 		    !sb_has_quota_active(sb, cnt) ||
-		    !f2fs_hidden_quota_load_inode(sbi, cnt, inode) ||
+		    !f2fs_hidden_quota_transaction_inode(sbi, required, cnt, inode) ||
 		    !dqopt->ops[cnt] ||
 		    !test_bit(DQF_SYS_FILE_B, &dqopt->info[cnt].dqi_flags) ||
 		    dqopt->info[cnt].dqi_fmt_id != QFMT_VFS_V1 ||
+		    (required == F2FS_HIDDEN_PROJECT_QUOTA_MASK &&
+		     !f2fs_project_quota_active_inode(sbi, cnt, inode)) ||
 		    (held[cnt] && held[cnt] != inode)) {
 			ret = -EIO;
 			goto out_mutex;
@@ -2941,7 +2949,7 @@ out_mutex:
 
 	f2fs_begin_hidden_terminal_locked(sbi);
 
-	for (cnt = 0; cnt < F2FS_HIDDEN_QUOTA_TYPES; cnt++) {
+	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
 		int err;
 		bool unloaded;
 
@@ -2984,12 +2992,12 @@ out_mutex:
 
 	/* This is discarded dying cache, not a durable clean transition.
 	 * The terminal flag forbids a later checkpoint or new quota write. */
-	for (cnt = 0; cnt < F2FS_HIDDEN_QUOTA_TYPES; cnt++) {
+	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
 		struct inode *inode = held[cnt];
 
 		if (!inode)
 			continue;
-		if (!f2fs_hidden_quota_load_inode(sbi, cnt, inode))
+		if (!f2fs_hidden_quota_transaction_inode(sbi, required, cnt, inode))
 			return ret ? ret : -EIO;
 		truncate_inode_pages(inode->i_mapping, 0);
 		if (get_dirty_pages(inode) ||
@@ -3000,7 +3008,7 @@ out_mutex:
 	if (atomic_read(&sbi->hidden_quota_dirty_pages) ||
 	    get_pages(sbi, F2FS_WB_CP_DATA) || get_pages(sbi, F2FS_WB_DATA))
 		return ret ? ret : -EBUSY;
-	for (cnt = 0; cnt < F2FS_HIDDEN_QUOTA_TYPES; cnt++)
+	for (cnt = 0; cnt < MAXQUOTAS; cnt++)
 		if (held[cnt]) {
 			iput(held[cnt]);
 			held[cnt] = NULL;
@@ -3040,7 +3048,9 @@ int f2fs_terminal_hidden_quota_por_locked(struct f2fs_sb_info *sbi,
 		return -EINVAL;
 	*detached = false;
 	if (!state || !state->started || !state->por || !state->selected_here ||
-	    state->required != F2FS_HIDDEN_QUOTA_MASK ||
+	    !state->required ||
+	    state->required != f2fs_hidden_quota_provider_mask(sbi) ||
+	    state->required != f2fs_hidden_quota_required(sbi) ||
 	    (refs != 0 && refs != 1) || sb->s_root ||
 	    (sb->s_flags & (MS_BORN | MS_ACTIVE)) ||
 	    !is_sbi_flag_set(sbi, SBI_POR_DOING) || !sbi->ckpt ||
@@ -3057,9 +3067,10 @@ int f2fs_terminal_hidden_quota_por_locked(struct f2fs_sb_info *sbi,
 static bool f2fs_hidden_final_pair(struct f2fs_sb_info *sbi)
 {
 	struct super_block *sb = sbi->sb;
+	unsigned int required = f2fs_hidden_quota_provider_mask(sbi);
 
 	return is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) &&
-		f2fs_hidden_quota_cp_enabled(sbi) &&
+		required && required == f2fs_hidden_quota_required(sbi) &&
 		sb->s_qcop == &f2fs_hidden_quotactl_ops &&
 		(sb_dqopt(sb)->flags & DQUOT_QUOTA_SYS_FILE);
 }
@@ -3136,7 +3147,8 @@ static void f2fs_hidden_final_wait_writeback(struct f2fs_sb_info *sbi)
 
 /* The selected mount transaction has validated and retained these actual
  * raw references. No new quota user or write can appear after the shared
- * terminal gate. Full generic off uses USAGE|LIMITS, never SUSPENDED:
+ * terminal gate. The selected pair owns U/G or U/G/P. Full generic off uses
+ * USAGE|LIMITS, never SUSPENDED:
  * its fixed flags cannot take the generic invalid/suspend-busy exits.
  * Initial ordinary-provider unwind owns no loaded generic slots at all.
  * Return the actual generic status, not a second ownership assertion. */
@@ -3268,7 +3280,7 @@ int f2fs_discard_hidden_terminal_por_metadata_locked(struct f2fs_sb_info *sbi,
 	return __f2fs_discard_hidden_terminal_metadata_locked(sbi, true);
 }
 
-/* Actual checked published U/G owner. All ordinary VFS inodes have been
+/* Actual checked published typed owner. All ordinary VFS inodes have been
  * evicted before the put_super callback, and selected quota-on/off cannot
  * change usage ownership. The mount owns actual pins for original RW and
  * no slots/pins for original RO. A health status is not incomplete cleanup. */
@@ -3277,16 +3289,19 @@ int f2fs_finish_hidden_final_locked(struct f2fs_sb_info *sbi)
 	struct super_block *sb = sbi->sb;
 	struct inode **pins = sbi->hidden_mount_quota_inode;
 	struct inode *held[MAXQUOTAS] = { NULL };
-	unsigned int limits, pins_mask;
+	unsigned int required, limits, pins_mask;
 	int type, ret = 0, err;
 
 	lockdep_assert_held(&sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	required = f2fs_hidden_quota_provider_mask(sbi);
 	pins_mask = f2fs_hidden_quota_refs_mask(pins);
 	if (sbi->hidden_mount_phase == F2FS_HIDDEN_MOUNT_RO_INACTIVE && !pins_mask) {
 		/* A real inactive RO epoch has no generic slots or raw pins. */
 		f2fs_wait_bio_lifetime(sbi);
-		if (!f2fs_readonly(sb) || f2fs_cp_error(sbi) ||
+		if (!required || !f2fs_hidden_final_pair(sbi) ||
+		    !f2fs_hidden_final_unloaded(sbi) ||
+		    !f2fs_readonly(sb) || f2fs_cp_error(sbi) ||
 		    is_sbi_flag_set(sbi, SBI_IS_DIRTY) ||
 		    is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
 		    f2fs_hidden_quota_cp_pending(sbi) ||
@@ -3297,9 +3312,10 @@ int f2fs_finish_hidden_final_locked(struct f2fs_sb_info *sbi)
 	}
 
 	/* A retained/failing owner is never treated as an inactive RO epoch.
-	 * Clean off requires the actual complete active U/G pin set. */
+	 * Clean off requires the actual complete active typed pin set. */
 	if (sbi->hidden_mount_phase != F2FS_HIDDEN_MOUNT_RW_ACTIVE ||
-	    pins_mask != F2FS_HIDDEN_QUOTA_MASK || f2fs_cp_error(sbi))
+	    !required || !f2fs_hidden_final_pair(sbi) ||
+	    pins_mask != required || f2fs_cp_error(sbi))
 		ret = -EIO;
 	else if (f2fs_readonly(sb))
 		ret = -EROFS;
@@ -3313,7 +3329,7 @@ int f2fs_finish_hidden_final_locked(struct f2fs_sb_info *sbi)
 		    is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG) ||
 		    !is_set_ckpt_flags(sbi, CP_UMOUNT_FLAG) ||
 		    atomic_read(&sbi->hidden_quota_dirty_pages) ||
-		    f2fs_hidden_quota_refs_mask(held) != F2FS_HIDDEN_QUOTA_MASK)
+		    f2fs_hidden_quota_refs_mask(held) != required)
 			ret = -EIO;
 	}
 	for (type = 0; type < MAXQUOTAS; type++) {
@@ -3321,6 +3337,7 @@ int f2fs_finish_hidden_final_locked(struct f2fs_sb_info *sbi)
 		if (!held[type])
 			continue;
 		if (!ret && (held[type] != pins[type] ||
+		    !f2fs_hidden_quota_transaction_inode(sbi, required, type, held[type]) ||
 		    get_dirty_pages(held[type]) ||
 		    mapping_tagged(held[type]->i_mapping, PAGECACHE_TAG_DIRTY) ||
 		    mapping_tagged(held[type]->i_mapping, PAGECACHE_TAG_WRITEBACK)))
@@ -4240,6 +4257,17 @@ static bool f2fs_raw_features_supported(const struct f2fs_super_block *raw)
 		    features != (F2FS_FEATURE_ENCRYPT | F2FS_FEATURE_QUOTA_INO |
 				 F2FS_FEATURE_VERITY))
 			return false;
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_PROJECT_CLEAN
+		/* Project selection is restricted to the exact Android producer,
+		 * with actual encryption and initialized verity support. */
+		if (features & F2FS_FEATURE_PRJQUOTA) {
+			if (features != F2FS_ANDROID12L_PROJECT_FEATURES ||
+			    !(supported & F2FS_FEATURE_ENCRYPT) ||
+			    !(supported & F2FS_FEATURE_VERITY))
+				return false;
+			supported |= F2FS_FEATURE_PRJQUOTA;
+		}
+#endif
 		for (i = 0; i < MAX_DEVICES; i++)
 			if (raw->devs[i].path[0] ||
 			    le32_to_cpu(raw->devs[i].total_segments))
@@ -4332,6 +4360,11 @@ static int read_raw_super_block(struct f2fs_sb_info *sbi,
 			goto out_reject;
 		}
 		set_sbi_flag(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_PROJECT_CLEAN
+		if (feature_word == F2FS_ANDROID12L_PROJECT_FEATURES)
+			set_sbi_flag(sbi, SBI_EXTRA_ATTR_PROJECT_8B_SELECTED);
+		else
+#endif
 		if (feature_word & F2FS_FEATURE_EXTRA_ATTR)
 			set_sbi_flag(sbi, SBI_EXTRA_ATTR_4B_SELECTED);
 	}

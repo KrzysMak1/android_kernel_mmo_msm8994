@@ -98,6 +98,19 @@ config F2FS_HIDDEN_QUOTA_CLEAN
 	  Leave disabled for the normal device configuration until
 	  real signed-image and device qualification is complete.
 
+config F2FS_HIDDEN_QUOTA_PROJECT_CLEAN
+	bool "Experimental clean Android hidden project quota mount"
+	depends on F2FS_HIDDEN_QUOTA_CLEAN && F2FS_FS_ENCRYPTION && FS_VERITY
+	default n
+	help
+	  Qualify the exact Android 12L project-quota layout with eight
+	  bytes of inode extra attributes, including user and group quota.
+	  This requires actual fs-verity readiness and the same clean,
+	  single-device initial owner and terminal lifecycle as U/G.
+	  It does not enable dirty recovery or remount transitions.
+	  Leave disabled until the project-specific device qualification
+	  is complete.
+
 config F2FS_IO_TRACE
 	bool "F2FS IO tracer"
 	depends on F2FS_FS

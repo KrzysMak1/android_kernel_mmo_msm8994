@@ -718,7 +718,7 @@ int f2fs_prepare_flush_thread_locked(struct f2fs_sb_info *sbi)
 
 	lockdep_assert_held(&sbi->sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
-	if (!f2fs_has_hidden_quota_identity(sbi) || !fcc ||
+	if (!f2fs_hidden_quota_required(sbi) || !fcc ||
 	    fcc->f2fs_issue_flush || fcc->dispatch_list ||
 	    !llist_empty(&fcc->issue_list) || atomic_read(&fcc->issing_flush))
 		return -EINVAL;
@@ -1888,7 +1888,7 @@ int f2fs_prepare_discard_thread_locked(struct f2fs_sb_info *sbi)
 
 	lockdep_assert_held(&sbi->sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
-	if (!f2fs_has_any_hidden_quota_identity(sbi) || !dcc ||
+	if (!f2fs_hidden_quota_required(sbi) || !dcc ||
 			dcc->f2fs_issue_discard ||
 			!ACCESS_ONCE(dcc->transition_paused))
 		return -EINVAL;
