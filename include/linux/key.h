@@ -288,6 +288,12 @@ extern int keyring_clear(struct key *keyring);
 extern key_ref_t keyring_search(key_ref_t keyring,
 				struct key_type *type,
 				const char *description);
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+extern key_ref_t keyring_search_fscrypt_master(key_ref_t keyring,
+				struct key_type *type, const char *description,
+				bool adding);
+#endif
+
 
 #ifdef CONFIG_X509_RAW_KEY_PAYLOAD
 /* Asymmetric typed search: caller holds the registered type and keyring ref. */

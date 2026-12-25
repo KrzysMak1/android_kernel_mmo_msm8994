@@ -48,6 +48,17 @@ struct fscrypt_context {
 
 #define FS_ENCRYPTION_CONTEXT_FORMAT_V1		1
 
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+#include <linux/refcount.h>
+struct fscrypt_master_key {
+	struct fscrypt_key mk_secret;
+	struct rw_semaphore mk_secret_sem;
+	refcount_t mk_refcount; /* one for the present secret, one per inode */
+	struct list_head mk_decrypted_inodes;
+	spinlock_t mk_decrypted_inodes_lock;
+};
+#endif
+
 /*
  * A pointer to this structure is stored in the file system's in-core
  * representation of an inode.
@@ -59,7 +70,22 @@ struct fscrypt_info {
 	struct crypto_ablkcipher *ci_ctfm;
 	struct crypto_cipher *ci_essiv_tfm;
 	u8 ci_master_key[FS_KEY_DESCRIPTOR_SIZE];
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+	struct key *ci_master_key_owner;
+	struct list_head ci_master_key_link;
+	struct inode *ci_inode;
+#endif
 };
+
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+int __init fscrypt_init_keyring(void);
+struct key *fscrypt_find_master_key(struct super_block *, const u8 *);
+int fscrypt_add_master_key_v1(struct super_block *, const u8 *,
+			     const struct fscrypt_key *);
+bool fscrypt_publish_master_key(struct inode *, struct fscrypt_info *,
+				struct key *);
+void fscrypt_put_master_key(struct fscrypt_info *);
+#endif
 
 typedef enum {
 	FS_DECRYPT = 0,
