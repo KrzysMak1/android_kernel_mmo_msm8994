@@ -1660,6 +1660,258 @@ static const struct dquot_operations f2fs_quota_operations = {
 	.destroy_dquot	= dquot_destroy,
 };
 
+/* Caller holds dqonoff_mutex and exclusive s_umount. */
+static bool f2fs_hidden_quota_type_unloaded(struct super_block *sb, int type)
+{
+	return !sb_has_quota_loaded(sb, type) &&
+		!sb_has_quota_suspended(sb, type) && !sb_dqopt(sb)->files[type];
+}
+
+static int f2fs_hidden_quota_fresh_state(struct super_block *sb, bool por)
+{
+	struct quota_info *dqopt = sb_dqopt(sb);
+	int cnt;
+
+	for (cnt = 0; cnt < MAXQUOTAS; cnt++)
+		if (!f2fs_hidden_quota_type_unloaded(sb, cnt))
+			return -EBUSY;
+
+	if (sb->dq_op == &f2fs_quota_operations) {
+		if (dqopt->flags & DQUOT_QUOTA_SYS_FILE)
+			return -EINVAL;
+	} else if (por || sb->dq_op != &f2fs_hidden_quota_operations ||
+			!(dqopt->flags & DQUOT_QUOTA_SYS_FILE)) {
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static bool f2fs_hidden_quota_load_inode(struct f2fs_sb_info *sbi, int type,
+						struct inode *inode)
+{
+	return inode && inode->i_sb == sbi->sb &&
+		inode->i_ino == sbi->hidden_quota_nid[type] &&
+		S_ISREG(inode->i_mode) && IS_NOQUOTA(inode) &&
+		IS_IMMUTABLE(inode);
+}
+
+/*
+ * Fresh hidden quota load under exclusive s_umount, after identity
+ * preparation and before ordinary quota users can run. Both typed raw
+ * references are acquired before selecting the provider or loading quota.
+ * The caller owns every held reference and each successful loaded bit,
+ * including on failure. Initial POR abort is separate from live reopen.
+ */
+int f2fs_load_hidden_quotas_locked(struct f2fs_sb_info *sbi,
+			unsigned int limits, struct f2fs_hidden_quota_load_state *state)
+{
+	struct super_block *sb = sbi->sb;
+	struct quota_info *dqopt = sb_dqopt(sb);
+	bool por;
+	int cnt, ret;
+
+	if (!state || state->loaded || state->selected_here || state->por ||
+			state->cp_version || state->held[USRQUOTA] ||
+			state->held[GRPQUOTA] ||
+			(limits & ~((1U << USRQUOTA) | (1U << GRPQUOTA))))
+		return -EINVAL;
+
+	lockdep_assert_held(&sb->s_umount);
+	if (!f2fs_has_hidden_quota_identity(sbi) || !sbi->ckpt ||
+			!NM_I(sbi) || !SM_I(sbi) ||
+			IS_ERR_OR_NULL(sbi->node_inode) ||
+			IS_ERR_OR_NULL(sbi->meta_inode))
+		return -EINVAL;
+	if (sbi->gc_thread)
+		return -EBUSY;
+	if (f2fs_readonly(sb))
+		return -EROFS;
+	if (f2fs_cp_error(sbi) ||
+			is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
+			is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG))
+		return -EIO;
+	if (is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) ||
+			is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) ||
+			atomic_read(&sbi->hidden_quota_dirty_pages))
+		return -EBUSY;
+
+	por = is_sbi_flag_set(sbi, SBI_POR_DOING);
+	if (por ? (sb->s_root || (sb->s_flags & MS_BORN)) :
+				(!sb->s_root || !(sb->s_flags & MS_BORN)))
+		return -EINVAL;
+
+	mutex_lock(&dqopt->dqonoff_mutex);
+	ret = f2fs_hidden_quota_fresh_state(sb, por);
+	mutex_unlock(&dqopt->dqonoff_mutex);
+	if (ret)
+		return ret;
+
+	state->por = por;
+	state->cp_version = cur_cp_version(F2FS_CKPT(sbi));
+	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+		struct inode *inode = f2fs_get_hidden_quota_inode(sbi, cnt);
+
+		if (IS_ERR(inode))
+			return PTR_ERR(inode);
+		state->held[cnt] = inode;
+		if (!f2fs_hidden_quota_load_inode(sbi, cnt, inode)) {
+			f2fs_hidden_quota_mark_repair(sbi);
+			return -EIO;
+		}
+		if (get_dirty_pages(inode) ||
+				mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
+				mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK))
+			return -EBUSY;
+	}
+
+	mutex_lock(&dqopt->dqonoff_mutex);
+	ret = f2fs_hidden_quota_fresh_state(sb, por);
+	if (!ret && sb->dq_op == &f2fs_quota_operations) {
+		dqopt->flags |= DQUOT_QUOTA_SYS_FILE;
+		sb->dq_op = &f2fs_hidden_quota_operations;
+		state->selected_here = true;
+	}
+	mutex_unlock(&dqopt->dqonoff_mutex);
+	if (ret)
+		return ret;
+
+	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+		unsigned int flags = DQUOT_USAGE_ENABLED;
+
+		if (limits & (1U << cnt))
+			flags |= DQUOT_LIMITS_ENABLED;
+		ret = dquot_enable_sysfile_checked(state->held[cnt], cnt,
+							QFMT_VFS_V1, flags);
+		if (ret) {
+			f2fs_hidden_quota_mark_repair(sbi);
+			return ret;
+		}
+		state->loaded |= 1U << cnt;
+	}
+	return 0;
+}
+
+/*
+ * Abort an unpublished initial mount before any recovery checkpoint.
+ * POR deliberately does not run quota sync or checkpoint. Only previously
+ * successful owned types are disabled; the caller retains any unresolved
+ * references and must unwind the mount with node/meta managers still live.
+ * This is not a live remount rollback or a repair of on-disk quota data.
+ */
+int f2fs_abort_hidden_quota_por_locked(struct f2fs_sb_info *sbi,
+				struct f2fs_hidden_quota_load_state *state)
+{
+	struct super_block *sb = sbi->sb;
+	struct quota_info *dqopt = sb_dqopt(sb);
+	int cnt, ret = 0;
+
+	if (!state || !state->por ||
+			(state->loaded & ~((1U << USRQUOTA) | (1U << GRPQUOTA))))
+		return -EINVAL;
+
+	lockdep_assert_held(&sb->s_umount);
+	if (!is_sbi_flag_set(sbi, SBI_POR_DOING) || sb->s_root ||
+			(sb->s_flags & MS_BORN) || !sbi->ckpt ||
+			state->cp_version != cur_cp_version(F2FS_CKPT(sbi)) ||
+			!NM_I(sbi) || !SM_I(sbi) || sbi->gc_thread ||
+			IS_ERR_OR_NULL(sbi->node_inode) ||
+			IS_ERR_OR_NULL(sbi->meta_inode))
+		return -EINVAL;
+	if (get_pages(sbi, F2FS_WB_CP_DATA) || get_pages(sbi, F2FS_WB_DATA))
+		return -EBUSY;
+
+	mutex_lock(&dqopt->dqonoff_mutex);
+	if (state->selected_here) {
+		if (sb->dq_op != &f2fs_hidden_quota_operations ||
+				!(dqopt->flags & DQUOT_QUOTA_SYS_FILE))
+			ret = -EINVAL;
+	} else if (state->loaded || sb->dq_op != &f2fs_quota_operations ||
+				(dqopt->flags & DQUOT_QUOTA_SYS_FILE)) {
+		ret = -EINVAL;
+	}
+	for (cnt = 0; !ret && cnt < MAXQUOTAS; cnt++) {
+		if (state->loaded & (1U << cnt)) {
+			if (!f2fs_hidden_quota_load_inode(sbi, cnt, state->held[cnt]) ||
+					!sb_has_quota_active(sb, cnt) ||
+					dqopt->files[cnt] != state->held[cnt])
+				ret = -EIO;
+		} else if (!f2fs_hidden_quota_type_unloaded(sb, cnt)) {
+			ret = -EBUSY;
+		}
+	}
+	mutex_unlock(&dqopt->dqonoff_mutex);
+	if (ret)
+		return ret;
+
+	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+		int err;
+		bool unloaded;
+
+		if (!(state->loaded & (1U << cnt)))
+			continue;
+		err = dquot_quota_off(sb, cnt);
+		mutex_lock(&dqopt->dqonoff_mutex);
+		unloaded = f2fs_hidden_quota_type_unloaded(sb, cnt);
+		mutex_unlock(&dqopt->dqonoff_mutex);
+		if (unloaded)
+			state->loaded &= ~(1U << cnt);
+		else if (!err)
+			err = -EBUSY;
+		if (err) {
+			f2fs_hidden_quota_mark_repair(sbi);
+			if (!ret)
+				ret = err;
+		}
+	}
+
+	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+		struct inode *inode = state->held[cnt];
+
+		if (!inode || (state->loaded & (1U << cnt)))
+			continue;
+		if (!f2fs_hidden_quota_load_inode(sbi, cnt, inode) ||
+				mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK) ||
+				get_pages(sbi, F2FS_WB_CP_DATA) ||
+				get_pages(sbi, F2FS_WB_DATA)) {
+			if (!ret)
+				ret = -EBUSY;
+			continue;
+		}
+
+		/* Only uncommitted cache from the failed, unpublished mount. */
+		truncate_inode_pages(inode->i_mapping, 0);
+		if (get_dirty_pages(inode) ||
+				mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
+				mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK)) {
+			if (!ret)
+				ret = -EBUSY;
+			continue;
+		}
+		iput(inode);
+		state->held[cnt] = NULL;
+	}
+
+	if (state->loaded || state->held[USRQUOTA] || state->held[GRPQUOTA] ||
+			atomic_read(&sbi->hidden_quota_dirty_pages))
+		return ret ? ret : -EBUSY;
+
+	mutex_lock(&dqopt->dqonoff_mutex);
+	for (cnt = 0; cnt < MAXQUOTAS; cnt++)
+		if (!f2fs_hidden_quota_type_unloaded(sb, cnt)) {
+			mutex_unlock(&dqopt->dqonoff_mutex);
+			return ret ? ret : -EBUSY;
+		}
+	if (state->selected_here) {
+		dqopt->flags &= ~DQUOT_QUOTA_SYS_FILE;
+		sb->dq_op = &f2fs_quota_operations;
+		state->selected_here = false;
+	}
+	mutex_unlock(&dqopt->dqonoff_mutex);
+	state->por = false;
+	state->cp_version = 0;
+	return ret;
+}
+
 static const struct quotactl_ops f2fs_quotactl_ops = {
 	.quota_on	= f2fs_quota_on,
 	.quota_off	= f2fs_quota_off,
