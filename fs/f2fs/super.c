@@ -1588,6 +1588,9 @@ static void init_sb_info(struct f2fs_sb_info *sbi)
 
 	for (i = 0; i < NR_COUNT_TYPE; i++)
 		atomic_set(&sbi->nr_pages[i], 0);
+#ifdef CONFIG_QUOTA
+	atomic_set(&sbi->hidden_quota_dirty_pages, 0);
+#endif
 
 	atomic_set(&sbi->wb_sync_req, 0);
 

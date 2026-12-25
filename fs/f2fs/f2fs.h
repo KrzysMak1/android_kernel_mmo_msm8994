@@ -1170,6 +1170,8 @@ struct f2fs_sb_info {
 #ifdef CONFIG_QUOTA
 	/* Validated once before recovery; zero for legacy mounts. */
 	nid_t hidden_quota_nid[MAXQUOTAS];
+	/* Additive dirty-page count for the validated hidden system files. */
+	atomic_t hidden_quota_dirty_pages;
 #endif
 };
 
@@ -1587,11 +1589,27 @@ static inline void inc_page_count(struct f2fs_sb_info *sbi, int count_type)
 	set_sbi_flag(sbi, SBI_IS_DIRTY);
 }
 
+#ifdef CONFIG_QUOTA
+bool f2fs_is_hidden_quota_inode(struct f2fs_sb_info *sbi, unsigned long ino);
+
+/* Hidden identity is established before publication and never changes. */
+static inline bool f2fs_is_hidden_quota_file(struct inode *inode)
+{
+	return f2fs_is_hidden_quota_inode(F2FS_I_SB(inode), inode->i_ino);
+}
+#endif
+
 static inline void inode_inc_dirty_pages(struct inode *inode)
 {
 	atomic_inc(&F2FS_I(inode)->dirty_pages);
 	inc_page_count(F2FS_I_SB(inode), S_ISDIR(inode->i_mode) ?
 				F2FS_DIRTY_DENTS : F2FS_DIRTY_DATA);
+#ifdef CONFIG_QUOTA
+	if (f2fs_is_hidden_quota_file(inode)) {
+		atomic_inc(&F2FS_I_SB(inode)->hidden_quota_dirty_pages);
+		set_sbi_flag(F2FS_I_SB(inode), SBI_IS_DIRTY);
+	}
+#endif
 }
 
 static inline void dec_page_count(struct f2fs_sb_info *sbi, int count_type)
@@ -1608,6 +1626,10 @@ static inline void inode_dec_dirty_pages(struct inode *inode)
 	atomic_dec(&F2FS_I(inode)->dirty_pages);
 	dec_page_count(F2FS_I_SB(inode), S_ISDIR(inode->i_mode) ?
 				F2FS_DIRTY_DENTS : F2FS_DIRTY_DATA);
+#ifdef CONFIG_QUOTA
+	if (f2fs_is_hidden_quota_file(inode))
+		atomic_dec(&F2FS_I_SB(inode)->hidden_quota_dirty_pages);
+#endif
 }
 
 static inline s64 get_pages(struct f2fs_sb_info *sbi, int count_type)
@@ -2349,7 +2371,6 @@ void f2fs_set_inode_flags(struct inode *inode);
 struct inode *f2fs_iget(struct super_block *sb, unsigned long ino);
 #ifdef CONFIG_QUOTA
 int f2fs_prepare_hidden_quota_identity(struct f2fs_sb_info *sbi);
-bool f2fs_is_hidden_quota_inode(struct f2fs_sb_info *sbi, unsigned long ino);
 struct inode *f2fs_get_hidden_quota_inode(struct f2fs_sb_info *sbi, int type);
 #endif
 struct inode *f2fs_iget_retry(struct super_block *sb, unsigned long ino);
