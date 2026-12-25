@@ -48,7 +48,9 @@ typedef u64 erofs_off_t;
 typedef u32 erofs_blk_t;
 
 /* Bound input reservations and admitted LZ4 physical clusters together. */
-#ifdef CONFIG_EROFS_FS_LZ4_8K_PCLUSTER
+#ifdef CONFIG_EROFS_FS_LZ4_64K_PCLUSTER
+#define EROFS_LZ4_MAX_PCLUSTER_BLOCKS	16U
+#elif defined(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER)
 #define EROFS_LZ4_MAX_PCLUSTER_BLOCKS	2U
 #else
 #define EROFS_LZ4_MAX_PCLUSTER_BLOCKS	1U
@@ -263,6 +265,18 @@ EROFS_FEATURE_FUNCS(lz4_0padding, incompat, INCOMPAT_LZ4_0PADDING)
 EROFS_FEATURE_FUNCS(compr_cfgs, incompat, INCOMPAT_COMPR_CFGS)
 EROFS_FEATURE_FUNCS(big_pcluster, incompat, INCOMPAT_BIG_PCLUSTER)
 EROFS_FEATURE_FUNCS(sb_chksum, compat, COMPAT_SB_CHKSUM)
+
+#ifdef CONFIG_EROFS_FS_ZIP
+/* One immutable physical-size policy for collection and codec entry. */
+static inline bool erofs_lz4_multiblock_supported(struct erofs_sb_info *sbi,
+						u64 inputsize)
+{
+	return inputsize > PAGE_SIZE && PAGE_ALIGNED(inputsize) &&
+	       (inputsize >> PAGE_SHIFT) <= EROFS_LZ4_MAX_PCLUSTER_BLOCKS &&
+	       (inputsize >> PAGE_SHIFT) <= sbi->lz4.max_pclusterblks &&
+	       erofs_sb_has_big_pcluster(sbi) && erofs_sb_has_lz4_0padding(sbi);
+}
+#endif
 
 /* atomic flag definitions */
 #define EROFS_I_EA_INITED_BIT	0

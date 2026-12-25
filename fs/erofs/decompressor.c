@@ -400,10 +400,8 @@ int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 {
 	/* Multi-block compressed input has separate reserved pages. */
 	if (rq->inputsize > PAGE_SIZE &&
-	    (!IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER) ||
-	     rq->alg != Z_EROFS_COMPRESSION_LZ4 || rq->inplace_io ||
-	     rq->inputsize != 2 * PAGE_SIZE ||
-	     EROFS_SB(rq->sb)->lz4.max_pclusterblks < 2))
+	    (rq->alg != Z_EROFS_COMPRESSION_LZ4 || rq->inplace_io ||
+	     !erofs_lz4_multiblock_supported(EROFS_SB(rq->sb), rq->inputsize)))
 		return -EOPNOTSUPP;
 	if (rq->alg == Z_EROFS_COMPRESSION_SHIFTED)
 		return z_erofs_shifted_transform(rq, pagepool);

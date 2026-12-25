@@ -70,6 +70,8 @@ static struct z_erofs_pcluster *z_erofs_alloc_pcluster(unsigned int nrpages)
 {
 	int i;
 
+	BUILD_BUG_ON(EROFS_LZ4_MAX_PCLUSTER_BLOCKS > Z_EROFS_PCLUSTER_MAX_PAGES);
+	BUILD_BUG_ON(EROFS_LZ4_MAX_PCLUSTER_BLOCKS > USHRT_MAX);
 	if (!nrpages || nrpages > EROFS_LZ4_MAX_PCLUSTER_BLOCKS)
 		return ERR_PTR(-EINVAL);
 	for (i = 0; i < ARRAY_SIZE(pcluster_pool); ++i) {
@@ -740,10 +742,8 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 		     (UINT_MAX >> Z_EROFS_PCLUSTER_LENGTH_BIT));
 
 	if ((map->m_plen != PAGE_SIZE &&
-	     (map->m_plen != 2 * PAGE_SIZE ||
-	      !IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER) ||
-	      !(map->m_flags & EROFS_MAP_ZIPPED) ||
-	      EROFS_I_SB(inode)->lz4.max_pclusterblks < 2)) ||
+	     (!(map->m_flags & EROFS_MAP_ZIPPED) ||
+	      !erofs_lz4_multiblock_supported(EROFS_I_SB(inode), map->m_plen))) ||
 	    !map->m_llen || map->m_llen > maxbytes - pageofs) {
 		erofs_err(inode->i_sb, "compressed mapping outside bounded profile");
 		return -EOPNOTSUPP;

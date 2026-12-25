@@ -139,7 +139,7 @@ static bool check_layout_compatibility(struct super_block *sb,
 
 #ifdef CONFIG_EROFS_FS_ZIP
 /*
- * The selected 8 KiB profile has exactly the original LZ4 config record,
+ * The selected bounded profile has exactly the original LZ4 config record,
  * adjacent to the unextended superblock in the already-held block 0.
  */
 static int erofs_load_compr_cfgs(struct super_block *sb,
