@@ -36,7 +36,8 @@ static int erofs_fill_dentries(struct inode *dir, struct dir_context *ctx,
 			       unsigned int nameoff, unsigned int maxsize)
 {
 	struct erofs_dirent *de = dentry_blk + *ofs;
-	const struct erofs_dirent *end = dentry_blk + nameoff;
+	const unsigned int first_nameoff = nameoff;
+	const struct erofs_dirent *end = dentry_blk + first_nameoff;
 
 	while (de < end) {
 		const char *de_name;
@@ -49,22 +50,23 @@ static int erofs_fill_dentries(struct inode *dir, struct dir_context *ctx,
 			d_type = DT_UNKNOWN;
 
 		nameoff = le16_to_cpu(de->nameoff);
+		if (nameoff < first_nameoff || nameoff >= maxsize)
+			goto invalid_dirent;
 		de_name = (char *)dentry_blk + nameoff;
 
 		/* the last dirent in the block? */
-		if (de + 1 >= end)
+		if (de + 1 >= end) {
 			de_namelen = strnlen(de_name, maxsize - nameoff);
-		else
-			de_namelen = le16_to_cpu(de[1].nameoff) - nameoff;
+		} else {
+			const unsigned int next_nameoff = le16_to_cpu(de[1].nameoff);
 
-		/* a corrupted entry is found */
-		if (nameoff + de_namelen > maxsize ||
-		    de_namelen > EROFS_NAME_LEN) {
-			erofs_err(dir->i_sb, "bogus dirent @ nid %llu",
-				  EROFS_I(dir)->nid);
-			DBG_BUGON(1);
-			return -EFSCORRUPTED;
+			if (next_nameoff <= nameoff || next_nameoff > maxsize)
+				goto invalid_dirent;
+			de_namelen = next_nameoff - nameoff;
 		}
+
+		if (!de_namelen || de_namelen > EROFS_NAME_LEN)
+			goto invalid_dirent;
 
 		debug_one_dentry(d_type, de_name, de_namelen);
 		if (!dir_emit(ctx, de_name, de_namelen,
@@ -77,14 +79,19 @@ static int erofs_fill_dentries(struct inode *dir, struct dir_context *ctx,
 	}
 	*ofs = maxsize;
 	return 0;
+
+invalid_dirent:
+	erofs_err(dir->i_sb, "bogus dirent @ nid %llu", EROFS_I(dir)->nid);
+	DBG_BUGON(1);
+	return -EFSCORRUPTED;
 }
 
 static int erofs_readdir(struct file *f, struct dir_context *ctx)
 {
 	struct inode *dir = file_inode(f);
 	struct address_space *mapping = dir->i_mapping;
-	const size_t dirsize = i_size_read(dir);
-	unsigned int i = ctx->pos / EROFS_BLKSIZ;
+	const loff_t dirsize = i_size_read(dir);
+	pgoff_t i = ctx->pos / EROFS_BLKSIZ;
 	unsigned int ofs = ctx->pos % EROFS_BLKSIZ;
 	int err = 0;
 	bool initial = true;
@@ -100,7 +107,7 @@ static int erofs_readdir(struct file *f, struct dir_context *ctx)
 			break;
 		} else if (IS_ERR(dentry_page)) {
 			erofs_err(dir->i_sb,
-				  "fail to readdir of logical block %u of nid %llu",
+				  "fail to readdir of logical block %lu of nid %llu",
 				  i, EROFS_I(dir)->nid);
 			err = -EFSCORRUPTED;
 			break;
@@ -108,19 +115,21 @@ static int erofs_readdir(struct file *f, struct dir_context *ctx)
 
 		de = (struct erofs_dirent *)kmap(dentry_page);
 
+		maxsize = min_t(loff_t, dirsize - ctx->pos + ofs, PAGE_SIZE);
+		if (maxsize < sizeof(struct erofs_dirent)) {
+			err = -EFSCORRUPTED;
+			goto skip_this;
+		}
 		nameoff = le16_to_cpu(de->nameoff);
 
 		if (nameoff < sizeof(struct erofs_dirent) ||
-		    nameoff >= PAGE_SIZE) {
+		    nameoff >= maxsize || nameoff % sizeof(struct erofs_dirent)) {
 			erofs_err(dir->i_sb,
 				  "invalid de[0].nameoff %u @ nid %llu",
 				  nameoff, EROFS_I(dir)->nid);
 			err = -EFSCORRUPTED;
 			goto skip_this;
 		}
-
-		maxsize = min_t(unsigned int,
-				dirsize - ctx->pos + ofs, PAGE_SIZE);
 
 		/* search dirents at the arbitrary position */
 		if (initial) {
