@@ -69,6 +69,10 @@ struct z_erofs_pcluster {
 	/* I: compression algorithm format */
 	unsigned char algorithmformat;
 
+	/* I: private metadata input, never a radix/managed-cache workgroup. */
+	bool metadata_input;
+	unsigned short metadata_offset, metadata_size;
+
 	/* A: compressed pages (can be cached or inplaced pages).
 	 * The legacy profile allocates a second vector after the actual
 	 * physical input slots in the same slab object.
