@@ -34,6 +34,7 @@
 #include <linux/poll.h>
 #include <linux/debugfs.h>
 #include <linux/rbtree.h>
+#include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/seq_file.h>
 #include <linux/uaccess.h>
@@ -405,6 +406,7 @@ struct binder_thread {
 		/* we are also waiting on */
 	wait_queue_head_t wait;
 	struct binder_stats stats;
+	struct rcu_head rcu;
 };
 
 struct binder_transaction {
@@ -3340,19 +3342,19 @@ static int binder_free_thread(struct binder_proc *proc,
 		wake_up_poll(&thread->wait, POLLHUP | POLLFREE);
 	}
 
-	/*
-	 * Avoid races between wake_up_poll() above and ep_remove_wait_queue()
-	 * called for other reasons (e.g. the epoll fd being closed);
-	 * ep_remove_wait_queue() holds an RCU read lock, so it is done after
-	 * synchronize_rcu().
-	 */
-	if (thread->looper & BINDER_LOOPER_STATE_POLL)
-		synchronize_rcu();
-
 	if (send_reply)
 		binder_send_failed_reply(send_reply, BR_DEAD_REPLY);
 	binder_release_work(&thread->todo);
-	kfree(thread);
+
+	/* The waitqueue must outlive the RCU grace period for poll users.
+	 * Both release paths hold the binder lock with preemption disabled;
+	 * defer only memory reclamation, without sleeping or postponing the
+	 * logical thread teardown. The callback need not dereference proc.
+	 */
+	if (thread->looper & BINDER_LOOPER_STATE_POLL)
+		kfree_rcu(thread, rcu);
+	else
+		kfree(thread);
 	binder_stats_deleted(BINDER_STAT_THREAD);
 	return active_transactions;
 }
