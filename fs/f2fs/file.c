@@ -555,6 +555,9 @@ int truncate_data_blocks_range(struct dnode_of_data *dn, int count)
 		block_t blkaddr = le32_to_cpu(*addr);
 		if (blkaddr == NULL_ADDR)
 			continue;
+		/* Do not free an encrypted block with an outstanding raw GC write. */
+		if (f2fs_encrypted_inode(dn->inode) && S_ISREG(dn->inode->i_mode))
+			f2fs_wait_on_encrypted_page_writeback(sbi, blkaddr);
 
 		dn->data_blkaddr = NULL_ADDR;
 		set_data_blkaddr(dn);
@@ -1286,6 +1289,8 @@ static int f2fs_do_zero_range(struct dnode_of_data *dn, pgoff_t start,
 			break;
 		}
 		if (dn->data_blkaddr != NEW_ADDR) {
+			if (f2fs_encrypted_inode(dn->inode) && S_ISREG(dn->inode->i_mode))
+				f2fs_wait_on_encrypted_page_writeback(sbi, dn->data_blkaddr);
 			invalidate_blocks(sbi, dn->data_blkaddr);
 			dn->data_blkaddr = NEW_ADDR;
 			set_data_blkaddr(dn);

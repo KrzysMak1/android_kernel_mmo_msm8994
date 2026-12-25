@@ -1310,8 +1310,6 @@ static struct bio *f2fs_grab_bio(struct inode *inode, block_t blkaddr,
 		if (!sbi->post_read_wq)
 			return ERR_PTR(-EOPNOTSUPP);
 
-		/* wait the page to be moved by cleaning */
-		f2fs_wait_on_encrypted_page_writeback(sbi, blkaddr);
 #else
 		return ERR_PTR(-EOPNOTSUPP);
 #endif
@@ -1446,6 +1444,11 @@ submit_and_realloc:
 			bio_set_op_attrs(bio, REQ_OP_READ, 0);
 		}
 
+		/* Raw GC can own a pending write for any physical page in this
+		 * BIO, not just the first one. Wait before submitting its read.
+		 */
+		if (f2fs_encrypted_inode(inode) && S_ISREG(inode->i_mode))
+			f2fs_wait_on_encrypted_page_writeback(F2FS_I_SB(inode), block_nr);
 		if (bio_add_page(bio, page, blocksize, 0) < blocksize)
 			goto submit_and_realloc;
 
