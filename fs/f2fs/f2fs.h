@@ -1603,10 +1603,23 @@ static inline unsigned int f2fs_hidden_quota_provider_mask(struct f2fs_sb_info *
 	return 0;
 }
 
+static inline bool f2fs_hidden_quota_provider_type(struct f2fs_sb_info *sbi,
+						   int type)
+{
+	return type >= 0 && type < MAXQUOTAS &&
+		(f2fs_hidden_quota_provider_mask(sbi) & (1U << type));
+}
+
+static inline bool f2fs_hidden_quota_owner_all_active(struct f2fs_sb_info *sbi)
+{
+	unsigned int mask = f2fs_hidden_quota_provider_mask(sbi);
+
+	return mask && f2fs_hidden_quota_active_mask(sbi->sb) == mask;
+}
+
 static inline bool f2fs_hidden_quota_cp_enabled(struct f2fs_sb_info *sbi)
 {
-	return sbi->sb->dq_op == &f2fs_hidden_quota_operations &&
-		f2fs_has_hidden_quota_identity(sbi);
+	return f2fs_hidden_quota_provider_mask(sbi) != 0;
 }
 
 /* Ordinary namespace/IO callers own the inode and mount writer (or
@@ -1630,12 +1643,13 @@ static inline bool f2fs_hidden_quota_ro_inactive(struct f2fs_sb_info *sbi)
 static inline int f2fs_hidden_dquot_initialize(struct inode *inode)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
-	unsigned int active;
+	unsigned int active, required;
 	int err;
 
 	if (IS_NOQUOTA(inode))
 		return 0;
 	active = f2fs_hidden_quota_active_mask(inode->i_sb);
+	required = f2fs_hidden_quota_provider_mask(sbi);
 
 	/* Selected hidden mode remains reserved after a clean RO stop.
 	 * No permission to mutate, but inactivity alone is not corruption.
@@ -1643,7 +1657,7 @@ static inline int f2fs_hidden_dquot_initialize(struct inode *inode)
 	 */
 	if (!active && f2fs_hidden_quota_ro_inactive(sbi))
 		return -EROFS;
-	if (active != F2FS_HIDDEN_QUOTA_MASK)
+	if (!required || active != required)
 		err = -EIO;
 	else {
 		err = dquot_initialize_checked(inode);
@@ -1660,13 +1674,13 @@ static inline bool f2fs_hidden_quota_retry_marker(struct f2fs_sb_info *sbi)
 {
 	return f2fs_hidden_quota_cp_enabled(sbi) &&
 		!is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) &&
-		f2fs_hidden_quota_all_active(sbi->sb) &&
+		f2fs_hidden_quota_owner_all_active(sbi) &&
 		is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG);
 }
 
 static inline bool f2fs_hidden_quota_cp_pending(struct f2fs_sb_info *sbi)
 {
-	if (!f2fs_has_hidden_quota_identity(sbi))
+	if (!f2fs_has_any_hidden_quota_identity(sbi))
 		return false;
 	/* A recorded sticky repair requires fsck, not repeated quota retries. */
 	if (is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR))
@@ -1681,19 +1695,19 @@ static inline bool f2fs_hidden_quota_cp_pending(struct f2fs_sb_info *sbi)
 
 /*
  * Caller holds cp_lock. Clearing a transient skip marker requires a
- * successful hidden sync in this checkpoint, with both active types
+ * successful hidden sync in this checkpoint, with all required types
  * stable under s_umount. A restored/sticky repair state is never cleared.
  */
 static inline void f2fs_update_hidden_quota_repair(struct f2fs_sb_info *sbi,
 						bool quota_synced)
 {
-	if (!f2fs_has_hidden_quota_identity(sbi))
+	if (!f2fs_has_any_hidden_quota_identity(sbi))
 		return;
 	if (is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
 			is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH))
 		__set_ckpt_flags(F2FS_CKPT(sbi), CP_QUOTA_NEED_FSCK_FLAG);
 	else if (quota_synced && f2fs_hidden_quota_cp_enabled(sbi) &&
-			f2fs_hidden_quota_all_active(sbi->sb) &&
+			f2fs_hidden_quota_owner_all_active(sbi) &&
 			!is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) &&
 			!atomic_read(&sbi->hidden_quota_dirty_pages))
 		__clear_ckpt_flags(F2FS_CKPT(sbi), CP_QUOTA_NEED_FSCK_FLAG);
@@ -1702,7 +1716,7 @@ static inline void f2fs_update_hidden_quota_repair(struct f2fs_sb_info *sbi,
 /* Do not lose work or a repair notification during the CP dirty clear. */
 static inline void f2fs_redirty_hidden_quota(struct f2fs_sb_info *sbi)
 {
-	if (!f2fs_has_hidden_quota_identity(sbi))
+	if (!f2fs_has_any_hidden_quota_identity(sbi))
 		return;
 
 	smp_mb__after_atomic();

@@ -488,7 +488,7 @@ void f2fs_balance_fs_bg(struct f2fs_sb_info *sbi)
 			excess_dirty_nats(sbi) ||
 			f2fs_time_over(sbi, CP_TIME)) {
 #ifdef CONFIG_QUOTA
-		bool owned = f2fs_has_hidden_quota_identity(sbi);
+		bool owned = f2fs_has_any_hidden_quota_identity(sbi);
 
 		/* DATA_FLUSH is already checkpoint-related work. Serialize it
 		 * before any data writeback, including preselector transitions.
@@ -1286,7 +1286,7 @@ void f2fs_wait_discard_bios(struct f2fs_sb_info *sbi)
 static bool f2fs_discard_worker_can_issue(struct f2fs_sb_info *sbi,
 		struct discard_cmd_control *dcc)
 {
-	return !f2fs_has_hidden_quota_identity(sbi) ||
+	return !f2fs_has_any_hidden_quota_identity(sbi) ||
 		!ACCESS_ONCE(dcc->transition_paused);
 }
 
@@ -1299,7 +1299,7 @@ int f2fs_pause_discard_worker_locked(struct f2fs_sb_info *sbi, bool *prior)
 
 	lockdep_assert_held(&sbi->sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
-	if (!f2fs_has_hidden_quota_identity(sbi) || !dcc ||
+	if (!f2fs_has_any_hidden_quota_identity(sbi) || !dcc ||
 			!dcc->f2fs_issue_discard || !prior)
 		return -EINVAL;
 	mutex_lock(&dcc->transition_lock);
@@ -1316,7 +1316,7 @@ void f2fs_restore_discard_worker_locked(struct f2fs_sb_info *sbi, bool prior)
 
 	lockdep_assert_held(&sbi->sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
-	if (!f2fs_has_hidden_quota_identity(sbi) || !dcc ||
+	if (!f2fs_has_any_hidden_quota_identity(sbi) || !dcc ||
 			!dcc->f2fs_issue_discard)
 		return;
 	mutex_lock(&dcc->transition_lock);
@@ -1338,7 +1338,7 @@ bool f2fs_discard_transition_idle(struct f2fs_sb_info *sbi)
 
 	lockdep_assert_held(&sbi->sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
-	if (!f2fs_has_hidden_quota_identity(sbi) || !dcc ||
+	if (!f2fs_has_any_hidden_quota_identity(sbi) || !dcc ||
 			!dcc->f2fs_issue_discard)
 		return false;
 	mutex_lock(&dcc->transition_lock);
@@ -1387,7 +1387,7 @@ static int issue_discard_thread(void *data)
 			return 0;
 
 #ifdef CONFIG_QUOTA
-		owned = f2fs_has_hidden_quota_identity(sbi);
+		owned = f2fs_has_any_hidden_quota_identity(sbi);
 		if (owned) {
 			mutex_lock(&dcc->transition_lock);
 			if (!f2fs_discard_worker_can_issue(sbi, dcc)) {
@@ -1759,7 +1759,7 @@ int f2fs_prepare_discard_thread_locked(struct f2fs_sb_info *sbi)
 
 	lockdep_assert_held(&sbi->sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
-	if (!f2fs_has_hidden_quota_identity(sbi) || !dcc ||
+	if (!f2fs_has_any_hidden_quota_identity(sbi) || !dcc ||
 			dcc->f2fs_issue_discard ||
 			!ACCESS_ONCE(dcc->transition_paused))
 		return -EINVAL;
@@ -1780,7 +1780,7 @@ void f2fs_wake_discard_thread_locked(struct f2fs_sb_info *sbi)
 
 	lockdep_assert_held(&sbi->sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
-	if (f2fs_has_hidden_quota_identity(sbi) && dcc &&
+	if (f2fs_has_any_hidden_quota_identity(sbi) && dcc &&
 			dcc->f2fs_issue_discard)
 		wake_up_process(dcc->f2fs_issue_discard);
 }
