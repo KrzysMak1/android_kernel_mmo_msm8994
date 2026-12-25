@@ -1718,7 +1718,8 @@ const struct dquot_operations f2fs_hidden_quota_operations = {
 /* No legacy or user/group-only quota operation advertises project IDs. */
 static int f2fs_hidden_get_projid(struct inode *inode, kprojid_t *projid)
 {
-	if (F2FS_I(inode)->i_extra_isize != F2FS_EXTRA_ATTR_PROJECT_8B_SIZE ||
+	if (!f2fs_project_ops_selected(F2FS_I_SB(inode)) ||
+	    F2FS_I(inode)->i_extra_isize != F2FS_EXTRA_ATTR_PROJECT_8B_SIZE ||
 	    !f2fs_valid_project_id(F2FS_I(inode)->i_projid))
 		return -EINVAL;
 	*projid = F2FS_I(inode)->i_projid;
@@ -1780,16 +1781,126 @@ static int f2fs_hidden_quota_fresh_state(struct super_block *sb, bool por)
 	return 0;
 }
 
-static bool f2fs_hidden_quota_load_inode(struct f2fs_sb_info *sbi, int type,
-						struct inode *inode)
+static bool f2fs_hidden_quota_load_inode_common(struct f2fs_sb_info *sbi,
+						int type, struct inode *inode)
 {
-	return f2fs_hidden_quota_type_supported(type) && inode &&
+	return f2fs_hidden_quota_identity_type(sbi, type) && inode &&
 		inode->i_sb == sbi->sb &&
 		inode->i_ino == sbi->hidden_quota_nid[type] &&
 		S_ISREG(inode->i_mode) && IS_NOQUOTA(inode) &&
 		IS_IMMUTABLE(inode) && inode->i_nlink == 1 &&
 		!is_bad_inode(inode) &&
 		!(mapping_gfp_mask(inode->i_mapping) & __GFP_FS);
+}
+
+static bool f2fs_hidden_quota_load_inode(struct f2fs_sb_info *sbi, int type,
+						struct inode *inode)
+{
+	return f2fs_has_hidden_quota_identity(sbi) &&
+		f2fs_hidden_quota_type_supported(type) &&
+		f2fs_hidden_quota_load_inode_common(sbi, type, inode);
+}
+
+static bool f2fs_project_quota_load_inode(struct f2fs_sb_info *sbi, int type,
+						struct inode *inode)
+{
+	return f2fs_has_project_hidden_quota_identity(sbi) &&
+		f2fs_hidden_quota_load_inode_common(sbi, type, inode) &&
+		F2FS_I(inode)->i_extra_isize == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE &&
+		projid_eq(F2FS_I(inode)->i_projid,
+			  make_kprojid(&init_user_ns, F2FS_DEF_PROJID)) &&
+		!(F2FS_I(inode)->i_flags & F2FS_PROJINHERIT_FL) &&
+		!f2fs_encrypted_inode(inode) && !file_is_verity(inode);
+}
+
+/*
+ * Project-only fresh load preflight. The caller must own all raw refs;
+ * this does not select ops, load quota, publish identity or admit a mount.
+ * Initial unpublished owner only; live reopen requires a separate owner.
+ */
+int f2fs_validate_project_quota_fresh_locked(struct f2fs_sb_info *sbi,
+			unsigned int limits, struct inode * const *held)
+{
+	struct super_block *sb = sbi->sb;
+	struct quota_info *dqopt = sb_dqopt(sb);
+	int type;
+
+	lockdep_assert_held(&sb->s_umount);
+	lockdep_assert_held(&dqopt->dqonoff_mutex);
+	if (!held || (limits & ~F2FS_HIDDEN_PROJECT_QUOTA_MASK) ||
+	    f2fs_hidden_quota_refs_mask(held) != F2FS_HIDDEN_PROJECT_QUOTA_MASK ||
+	    !f2fs_has_project_hidden_quota_identity(sbi) || !sbi->raw_super ||
+	    f2fs_extra_attr_profile_size(sbi,
+		le32_to_cpu(sbi->raw_super->feature)) !=
+		F2FS_EXTRA_ATTR_PROJECT_8B_SIZE ||
+	    !sbi->ckpt || !NM_I(sbi) || !SM_I(sbi) ||
+	    IS_ERR_OR_NULL(sbi->node_inode) || IS_ERR_OR_NULL(sbi->meta_inode) ||
+	    !is_sbi_flag_set(sbi, SBI_POR_DOING) || sb->s_root ||
+	    (sb->s_flags & MS_BORN) || sb->dq_op != &f2fs_quota_operations ||
+	    sb->s_qcop != &f2fs_quotactl_ops ||
+	    (dqopt->flags & DQUOT_QUOTA_SYS_FILE))
+		return -EINVAL;
+	if (sbi->gc_thread || is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) ||
+	    is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) ||
+	    atomic_read(&sbi->hidden_quota_dirty_pages))
+		return -EBUSY;
+	if (f2fs_readonly(sb))
+		return -EROFS;
+	if (f2fs_cp_error(sbi) || is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
+	    is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG))
+		return -EIO;
+	for (type = 0; type < MAXQUOTAS; type++) {
+		if (!f2fs_hidden_quota_type_unloaded(sb, type))
+			return -EBUSY;
+		if (!(F2FS_HIDDEN_PROJECT_QUOTA_MASK & (1U << type)))
+			continue;
+		if (!f2fs_project_quota_load_inode(sbi, type, held[type]))
+			return -EIO;
+		if (get_dirty_pages(held[type]) ||
+		    mapping_tagged(held[type]->i_mapping, PAGECACHE_TAG_DIRTY) ||
+		    mapping_tagged(held[type]->i_mapping, PAGECACHE_TAG_WRITEBACK))
+			return -EBUSY;
+	}
+	return 0;
+}
+
+/*
+ * Internal generic provider completion check, not a quotactl/checkpoint
+ * or mount handoff. If the caller supplies held refs, each must match
+ * the actual active slot. No new usage/limit bit or provider selection.
+ */
+int f2fs_validate_project_quota_active_locked(struct f2fs_sb_info *sbi,
+			struct inode * const *held)
+{
+	struct super_block *sb = sbi->sb;
+	struct quota_info *dqopt = sb_dqopt(sb);
+	int type;
+
+	lockdep_assert_held(&sb->s_umount);
+	lockdep_assert_held(&dqopt->dqonoff_mutex);
+	if (f2fs_hidden_quota_provider_mask(sbi) != F2FS_HIDDEN_PROJECT_QUOTA_MASK ||
+	    !(dqopt->flags & DQUOT_QUOTA_SYS_FILE) ||
+	    f2fs_hidden_quota_active_mask(sb) != F2FS_HIDDEN_PROJECT_QUOTA_MASK ||
+	    (held && f2fs_hidden_quota_refs_mask(held) != F2FS_HIDDEN_PROJECT_QUOTA_MASK))
+		return -EINVAL;
+	for (type = 0; type < MAXQUOTAS; type++) {
+		struct inode *inode = dqopt->files[type];
+		struct mem_dqinfo *info = &dqopt->info[type];
+
+		if (!(F2FS_HIDDEN_PROJECT_QUOTA_MASK & (1U << type))) {
+			if (!f2fs_hidden_quota_type_unloaded(sb, type))
+				return -EIO;
+			continue;
+		}
+		if (!f2fs_project_quota_load_inode(sbi, type, inode) ||
+		    (held && held[type] != inode) || !dqopt->ops[type] ||
+		    !info->dqi_format || info->dqi_format->qf_ops != dqopt->ops[type] ||
+		    info->dqi_format->qf_fmt_id != QFMT_VFS_V1 ||
+		    info->dqi_fmt_id != QFMT_VFS_V1 || !info->dqi_priv ||
+		    !(info->dqi_flags & DQF_SYS_FILE))
+			return -EIO;
+	}
+	return 0;
 }
 
 /*
