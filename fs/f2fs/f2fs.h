@@ -24,6 +24,9 @@
 #include <linux/blkdev.h>
 #include <linux/quotaops.h>
 #include <linux/projid.h>
+#ifdef CONFIG_FS_VERITY
+#include <linux/fsverity.h>
+#endif
 #ifdef CONFIG_F2FS_FS_ENCRYPTION
 #include <linux/fscrypt_supp.h>
 #else
@@ -2421,6 +2424,14 @@ static inline int f2fs_extra_attr_profile_size(struct f2fs_sb_info *sbi,
 		return selected4 || selected8 || (feature & F2FS_FEATURE_PRJQUOTA) ?
 			-EINVAL : 0;
 	if (feature & F2FS_FEATURE_PRJQUOTA) {
+#ifdef CONFIG_FS_VERITY
+		/* Verity changes file metadata, not the fixed project inode size.
+		 * Keep the actual owner readiness separate from raw feature admission.
+		 */
+		if (selected8 && (feature & F2FS_FEATURE_VERITY) &&
+		    fsverity_is_ready())
+			allowed |= F2FS_FEATURE_VERITY;
+#endif
 		if (selected4 || !selected8 || !(feature & F2FS_FEATURE_QUOTA_INO) ||
 		    (feature & ~(allowed | F2FS_FEATURE_PRJQUOTA)))
 			return -EOPNOTSUPP;
