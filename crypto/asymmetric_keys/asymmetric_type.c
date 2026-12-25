@@ -219,6 +219,12 @@ static int asymmetric_key_instantiate(struct key *key, struct key_preparsed_payl
 
 	pr_devel("==>%s()\n", __func__);
 
+#ifdef CONFIG_X509_RAW_KEY_PAYLOAD
+	/* This legacy key core stores both data and total quota in u16. */
+	if (strlen(key->description) >= USHRT_MAX ||
+	    prep->quotalen > USHRT_MAX - strlen(key->description) - 1)
+		return -EOVERFLOW;
+#endif
 	ret = key_payload_reserve(key, prep->quotalen);
 	if (ret == 0) {
 		key->type_data.p[0] = prep->type_data[0];

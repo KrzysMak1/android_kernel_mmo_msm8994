@@ -35,6 +35,14 @@ config X509_CERTIFICATE_PARSER
 	  data and provides the ability to instantiate a crypto key from a
 	  public key packet found inside the certificate.
 
+# No selector until the keyring-owned lifetime and later lookup are integrated.
+config X509_RAW_KEY_PAYLOAD
+	bool
+	depends on X509_CERTIFICATE_PARSER && PUBLIC_KEY_ALGO_RSA
+	help
+	  Retain the parsed RSA DER and binary certificate identities in the
+	  key's payload, preserving the existing MPI public-key operations.
+
 config X509_RAW_SIG_VERIFY
 	tristate
 	depends on X509_CERTIFICATE_PARSER && CRYPTO_RSA_SIG && CRYPTO_RSA_SIG_TEST
