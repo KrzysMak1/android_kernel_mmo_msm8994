@@ -106,11 +106,14 @@ int mark_hash_blacklisted(const char *hash)
 	 * digest as well, keeping the type prefix's exact identity. */
 	for (p = strchr(description, ':') + 1; *p; p++)
 		*p = tolower(*p);
-	/* The subsystem holds the actual keyring; no caller-supplied ring. */
+	/* The subsystem holds the actual keyring; no caller-supplied ring.
+	 * Protect the entry at allocation, before it acquires a serial.
+	 */
 	key = key_create_or_update(make_key_ref(blacklist_keyring, 1),
 				   "blacklist", description, NULL, 0,
 				   (KEY_POS_ALL & ~KEY_POS_SETATTR) |
-				   KEY_USR_VIEW, KEY_ALLOC_NOT_IN_QUOTA);
+				   KEY_USR_VIEW, KEY_ALLOC_NOT_IN_QUOTA |
+				   KEY_ALLOC_SET_KEEP);
 	kfree(description);
 	if (IS_ERR(key))
 		return PTR_ERR(key);
@@ -213,13 +216,16 @@ static int __init blacklist_init(void)
 	if (register_key_type(&key_type_blacklist) < 0)
 		panic("Can't allocate system blacklist key type");
 	/* Only the static subsystem owns the ring.  Ordinary root has
-	 * view/read/search, not link/write/setattr or root-can-clear. */
+	 * view/read/search, not link/write/setattr or root-can-clear.
+	 * Explicit lifetime protection applies before serial publication.
+	 */
 	blacklist_keyring =
 		keyring_alloc(".blacklist", KUIDT_INIT(0), KGIDT_INIT(0),
 			      current_cred(),
 			      (KEY_POS_ALL & ~KEY_POS_SETATTR) |
 			      KEY_USR_VIEW | KEY_USR_READ | KEY_USR_SEARCH,
-			      KEY_ALLOC_NOT_IN_QUOTA, NULL);
+			      KEY_ALLOC_NOT_IN_QUOTA | KEY_ALLOC_SET_KEEP,
+			      NULL);
 	if (IS_ERR(blacklist_keyring))
 		panic("Can't allocate system blacklist keyring");
 	for (bl = blacklist_hashes; *bl; bl++)
