@@ -54,7 +54,7 @@ UniqueIdentifier ::= BIT STRING
 Extensions ::= SEQUENCE OF Extension
 
 Extension ::= SEQUENCE {
-	extnid			OBJECT IDENTIFIER ({ x509_note_OID }),
-	critical		BOOLEAN DEFAULT,
+	extnid			OBJECT IDENTIFIER ({ x509_note_extension_oid }),
+	critical		BOOLEAN DEFAULT ({ x509_note_extension_critical }),
 	extnValue		OCTET STRING ({ x509_process_extension })
 	}
