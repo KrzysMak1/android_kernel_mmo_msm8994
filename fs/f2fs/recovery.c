@@ -198,16 +198,120 @@ out:
 	return err;
 }
 
+#ifdef CONFIG_QUOTA
+/* Same represented flags as the project's ordinary FSSETXATTR operation. */
+#define F2FS_PROJECT_REPLAY_IFLAGS (FS_SYNC_FL | FS_IMMUTABLE_FL | \
+		FS_APPEND_FL | FS_NODUMP_FL | FS_NOATIME_FL | \
+		F2FS_PROJINHERIT_FL)
+
+/* Exclusive mount POR and cp_mutex already own all replay transactions.
+ * Prepare every changed owner reference before the checked transfer; no
+ * additional cp_rwsem or namespace lock, and no separate partial moves.
+ */
+static int f2fs_recover_project_owner(struct inode *inode,
+				      const struct f2fs_inode *raw)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	struct f2fs_inode_info *fi = F2FS_I(inode);
+	struct dquot *prepared[MAXQUOTAS] = {};
+	struct iattr attr = {};
+	kprojid_t projid;
+	u32 flags;
+	unsigned int mask = 0;
+	int err, type;
+
+	lockdep_assert_held(&sbi->cp_mutex);
+	if (!f2fs_project_ops_selected(sbi) ||
+	    !f2fs_use_hidden_quota_accounting(inode) ||
+	    !is_sbi_flag_set(sbi, SBI_POR_DOING) || IS_NOQUOTA(inode) ||
+	    f2fs_hidden_quota_active_mask(inode->i_sb) !=
+		((1U << USRQUOTA) | (1U << GRPQUOTA) | (1U << PRJQUOTA)) ||
+	    !(sb_dqopt(inode->i_sb)->flags & DQUOT_QUOTA_SYS_FILE) ||
+	    is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) || f2fs_cp_error(sbi))
+		return -EIO;
+	attr.ia_uid = make_kuid(&init_user_ns, le32_to_cpu(raw->i_uid));
+	attr.ia_gid = make_kgid(&init_user_ns, le32_to_cpu(raw->i_gid));
+	if (!uid_valid(attr.ia_uid) || !gid_valid(attr.ia_gid) ||
+	    !f2fs_valid_project_id(fi->i_projid) ||
+	    f2fs_project_id_from_raw(raw, fi->i_extra_isize, &projid)) {
+		err = -EINVAL;
+		goto out_repair;
+	}
+	if (!uid_eq(attr.ia_uid, inode->i_uid))
+		attr.ia_valid |= ATTR_UID;
+	if (!gid_eq(attr.ia_gid, inode->i_gid))
+		attr.ia_valid |= ATTR_GID;
+	flags = le32_to_cpu(raw->i_flags) & F2FS_PROJECT_REPLAY_IFLAGS;
+	if (!S_ISDIR(inode->i_mode))
+		flags &= ~F2FS_PROJINHERIT_FL;
+	flags |= fi->i_flags & ~F2FS_PROJECT_REPLAY_IFLAGS;
+
+	if (attr.ia_valid || !projid_eq(fi->i_projid, projid)) {
+		err = dquot_initialize_checked(inode);
+		if (err)
+			goto out_repair;
+		err = dquot_prepare_owner_transfer(inode, &attr, prepared, &mask);
+		if (err)
+			goto out_repair;
+		if (!projid_eq(fi->i_projid, projid)) {
+			prepared[PRJQUOTA] = dquot_prepare_project_transfer(inode, projid);
+			if (IS_ERR(prepared[PRJQUOTA])) {
+				err = PTR_ERR(prepared[PRJQUOTA]);
+				prepared[PRJQUOTA] = NULL;
+				goto out_put;
+			}
+			mask |= 1U << PRJQUOTA;
+		}
+		err = dquot_transfer_owner_project_prepared(inode, &attr,
+					fi->i_projid, projid, prepared, mask);
+		if (err)
+			goto out_put;
+	}
+	/* Publish the complete represented owner only after accounting. */
+	if (attr.ia_valid & ATTR_UID)
+		inode->i_uid = attr.ia_uid;
+	if (attr.ia_valid & ATTR_GID)
+		inode->i_gid = attr.ia_gid;
+	if (mask || fi->i_flags != flags) {
+		fi->i_projid = projid;
+		fi->i_flags = flags;
+		f2fs_set_inode_flags(inode);
+		f2fs_mark_inode_dirty_sync(inode, true);
+	}
+	err = 0;
+out_put:
+	for (type = 0; type < MAXQUOTAS; type++)
+		if (prepared[type])
+			dqput(prepared[type]);
+out_repair:
+	if (err && err != -EDQUOT)
+		f2fs_hidden_quota_mark_repair(sbi);
+	return err;
+}
+#endif
+
 static int recover_inode(struct inode *inode, struct page *page)
 {
 	struct f2fs_inode *raw = F2FS_INODE(page);
 	char *name;
-	int extra_err = f2fs_recover_extra_geometry(inode, raw);
+	int extra_err;
 
+#ifdef CONFIG_QUOTA
+	if (F2FS_I(inode)->i_extra_isize == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE) {
+		extra_err = f2fs_recover_extra_layout(inode, raw);
+		if (extra_err)
+			return extra_err;
+		extra_err = f2fs_recover_project_owner(inode, raw);
+		if (extra_err)
+			return extra_err;
+	}
+#endif
+	extra_err = f2fs_recover_extra_geometry(inode, raw);
 	if (extra_err)
 		return extra_err;
 #ifdef CONFIG_QUOTA
-	if (f2fs_use_hidden_quota_accounting(inode)) {
+	if (F2FS_I(inode)->i_extra_isize != F2FS_EXTRA_ATTR_PROJECT_8B_SIZE &&
+	    f2fs_use_hidden_quota_accounting(inode)) {
 		struct iattr attr;
 		int err;
 

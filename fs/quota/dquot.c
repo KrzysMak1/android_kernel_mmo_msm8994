@@ -2297,6 +2297,54 @@ int dquot_transfer_owner_prepared(struct inode *inode, struct iattr *attr,
 }
 EXPORT_SYMBOL_GPL(dquot_transfer_owner_prepared);
 
+/* The filesystem owns a stable inode and all prepared target references.
+ * Account the complete owner change atomically, not UID/GID and project
+ * as successive independent transactions. The normal transfer limits,
+ * exact source/target binding and reference handoff remain in the common
+ * checked implementation.
+ */
+int dquot_transfer_owner_project_prepared(struct inode *inode,
+		struct iattr *attr, kprojid_t old, kprojid_t new,
+		struct dquot **prepared, unsigned int mask)
+{
+	struct super_block *sb = inode->i_sb;
+	struct kqid from[MAXQUOTAS] = {}, to[MAXQUOTAS] = {};
+	unsigned int expected = 0;
+	kprojid_t actual;
+	int err;
+
+	if (!prepared || !attr || IS_NOQUOTA(inode) || !sb->dq_op ||
+	    !sb->dq_op->get_projid || !sb_has_quota_active(sb, PRJQUOTA) ||
+	    !projid_valid(old) || !projid_valid(new) ||
+	    !kprojid_has_mapping(&init_user_ns, old) ||
+	    !kprojid_has_mapping(&init_user_ns, new))
+		return -EINVAL;
+	err = sb->dq_op->get_projid(inode, &actual);
+	if (err)
+		return err;
+	if (!projid_eq(actual, old))
+		return -EINVAL;
+	if ((attr->ia_valid & ATTR_UID) && !uid_eq(attr->ia_uid, inode->i_uid)) {
+		expected |= 1U << USRQUOTA;
+		from[USRQUOTA] = make_kqid_uid(inode->i_uid);
+		to[USRQUOTA] = make_kqid_uid(attr->ia_uid);
+	}
+	if ((attr->ia_valid & ATTR_GID) && !gid_eq(attr->ia_gid, inode->i_gid)) {
+		expected |= 1U << GRPQUOTA;
+		from[GRPQUOTA] = make_kqid_gid(inode->i_gid);
+		to[GRPQUOTA] = make_kqid_gid(attr->ia_gid);
+	}
+	if (!projid_eq(old, new)) {
+		expected |= 1U << PRJQUOTA;
+		from[PRJQUOTA] = make_kqid_projid(old);
+		to[PRJQUOTA] = make_kqid_projid(new);
+	}
+	if (!expected || mask != expected)
+		return -EINVAL;
+	return __dquot_transfer_common(inode, prepared, from, to, mask);
+}
+EXPORT_SYMBOL_GPL(dquot_transfer_owner_project_prepared);
+
 
 
 /*
