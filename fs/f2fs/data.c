@@ -1352,6 +1352,7 @@ static int f2fs_mpage_readpages(struct address_space *mapping,
 	unsigned page_idx;
 	sector_t last_block_in_bio = 0;
 	struct inode *inode = mapping->host;
+	bool raw_owner = f2fs_encrypted_inode(inode) && S_ISREG(inode->i_mode);
 	const unsigned blkbits = inode->i_blkbits;
 	const unsigned blocksize = 1 << blkbits;
 	sector_t block_in_file;
@@ -1385,6 +1386,17 @@ static int f2fs_mpage_readpages(struct address_space *mapping,
 								blkbits;
 		if (last_block > last_block_in_file)
 			last_block = last_block_in_file;
+
+		/* Legacy readpages inserts and locks each page separately. The
+		 * previous extent can therefore predate raw GC of this page.
+		 * Resolve its current mapping only after its own page is locked;
+		 * contiguous physical pages can still share the read BIO.
+		 */
+		if (raw_owner) {
+			map.m_flags = 0;
+			if (last_block > block_in_file + 1)
+				last_block = block_in_file + 1;
+		}
 
 		/*
 		 * Map blocks using the previous result first.
@@ -1447,7 +1459,7 @@ submit_and_realloc:
 		/* Raw GC can own a pending write for any physical page in this
 		 * BIO, not just the first one. Wait before submitting its read.
 		 */
-		if (f2fs_encrypted_inode(inode) && S_ISREG(inode->i_mode))
+		if (raw_owner)
 			f2fs_wait_on_encrypted_page_writeback(F2FS_I_SB(inode), block_nr);
 		if (bio_add_page(bio, page, blocksize, 0) < blocksize)
 			goto submit_and_realloc;
