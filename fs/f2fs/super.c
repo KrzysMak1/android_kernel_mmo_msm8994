@@ -2388,16 +2388,16 @@ static int f2fs_hidden_qcop_state(struct f2fs_sb_info *sbi, int type,
 {
 	struct super_block *sb = sbi->sb;
 
-	if (type != -1 && !f2fs_hidden_quota_type_supported(type))
+	if (type != -1 && !f2fs_hidden_quota_provider_type(sbi, type))
 		return -EINVAL;
-	if (f2fs_hidden_quota_provider_mask(sbi) != F2FS_HIDDEN_QUOTA_MASK ||
+	if (!f2fs_hidden_quota_provider_mask(sbi) ||
 	    sb->s_qcop != &f2fs_hidden_quotactl_ops)
 		return -EINVAL;
 	if (is_sbi_flag_set(sbi, SBI_POR_DOING))
 		return -EAGAIN;
 	if (f2fs_cp_error(sbi) || is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR))
 		return -EIO;
-	if (!f2fs_hidden_quota_all_active(sb))
+	if (!f2fs_hidden_quota_owner_all_active(sbi))
 		return -ESRCH;
 	if (write && f2fs_readonly(sb))
 		return -EROFS;
@@ -2412,7 +2412,7 @@ static int f2fs_hidden_quota_limits(struct super_block *sb, int type,
 	struct inode *inode = NULL;
 	int ret;
 
-	if (!f2fs_hidden_quota_type_supported(type) ||
+	if (!f2fs_hidden_quota_provider_type(sbi, type) ||
 	    (enable && format != QFMT_VFS_V1))
 		return -EINVAL;
 	lockdep_assert_held(&sb->s_umount);
@@ -2440,7 +2440,7 @@ static int f2fs_hidden_quota_limits(struct super_block *sb, int type,
 		/* Do not unload or suspend the system file. */
 		ret = dquot_disable(sb, type, DQUOT_LIMITS_ENABLED);
 	}
-	if (!ret && (!f2fs_hidden_quota_all_active(sb) ||
+	if (!ret && (!f2fs_hidden_quota_owner_all_active(sbi) ||
 		     sb_has_quota_limits_enabled(sb, type) != enable)) {
 		f2fs_hidden_quota_mark_repair(sbi);
 		ret = -EIO;
@@ -2499,7 +2499,7 @@ static int f2fs_hidden_qcop_get_info(struct super_block *sb, int type,
 	struct f2fs_sb_info *sbi = F2FS_SB(sb);
 	int ret;
 
-	if (!f2fs_hidden_quota_type_supported(type))
+	if (!f2fs_hidden_quota_provider_type(sbi, type))
 		return -EINVAL;
 	ret = f2fs_hidden_qcop_begin(sbi, type, false);
 	if (ret)
@@ -2513,7 +2513,7 @@ static int f2fs_hidden_qcop_set_info(struct super_block *sb, int type,
 	struct f2fs_sb_info *sbi = F2FS_SB(sb);
 	int ret;
 
-	if (!f2fs_hidden_quota_type_supported(type))
+	if (!f2fs_hidden_quota_provider_type(sbi, type))
 		return -EINVAL;
 	ret = f2fs_hidden_qcop_begin(sbi, type, true);
 	if (ret)
@@ -2527,7 +2527,7 @@ static int f2fs_hidden_qcop_get_dqblk(struct super_block *sb, struct kqid qid,
 	struct f2fs_sb_info *sbi = F2FS_SB(sb);
 	int ret;
 
-	if (!f2fs_hidden_quota_type_supported(qid.type))
+	if (!f2fs_hidden_quota_provider_type(sbi, qid.type))
 		return -EINVAL;
 	/* dqget/dqput may instantiate a real quota record. */
 	ret = f2fs_hidden_qcop_begin(sbi, qid.type, true);
@@ -2542,7 +2542,7 @@ static int f2fs_hidden_qcop_set_dqblk(struct super_block *sb, struct kqid qid,
 	struct f2fs_sb_info *sbi = F2FS_SB(sb);
 	int ret;
 
-	if (!f2fs_hidden_quota_type_supported(qid.type))
+	if (!f2fs_hidden_quota_provider_type(sbi, qid.type))
 		return -EINVAL;
 	ret = f2fs_hidden_qcop_begin(sbi, qid.type, true);
 	if (ret)
@@ -2555,7 +2555,7 @@ static int f2fs_hidden_qcop_sync(struct super_block *sb, int type)
 	struct f2fs_sb_info *sbi = F2FS_SB(sb);
 	int ret;
 
-	if (type != -1 && !f2fs_hidden_quota_type_supported(type))
+	if (type != -1 && !f2fs_hidden_quota_provider_type(sbi, type))
 		return -EINVAL;
 	lockdep_assert_held(&sb->s_umount);
 	/* A completely drained selected read-only owner has no quota work. */
