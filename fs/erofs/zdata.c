@@ -1118,7 +1118,7 @@ static int z_erofs_decompress_pcluster(struct super_block *sb,
 {
 	struct erofs_sb_info *const sbi = EROFS_SB(sb);
 	struct z_erofs_pagevec_ctor ctor;
-	unsigned int i, inputsize, outputsize, llen, nr_pages;
+	unsigned int i, inputsize, outputsize, llen, nr_pages, length;
 	struct page *pages_onstack[Z_EROFS_VMAP_ONSTACK_PAGES];
 	struct page **pages, **compressed_pages, *page;
 
@@ -1251,10 +1251,12 @@ decode_ready:
 	if (err)
 		goto out;
 
-	llen = pcl->length >> Z_EROFS_PCLUSTER_LENGTH_BIT;
+	/* Length and FULL describe the same observed collection state. */
+	length = READ_ONCE(pcl->length);
+	llen = length >> Z_EROFS_PCLUSTER_LENGTH_BIT;
 	if (nr_pages << PAGE_SHIFT >= cl->pageofs + llen) {
 		outputsize = llen;
-		partial = !(pcl->length & Z_EROFS_PCLUSTER_FULL_LENGTH);
+		partial = !(length & Z_EROFS_PCLUSTER_FULL_LENGTH);
 	} else {
 		outputsize = (nr_pages << PAGE_SHIFT) - cl->pageofs;
 		partial = true;
