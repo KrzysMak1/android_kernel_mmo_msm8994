@@ -1433,6 +1433,42 @@ static inline void clear_ckpt_flags(struct f2fs_sb_info *sbi, unsigned int f)
 #ifdef CONFIG_QUOTA
 extern const struct dquot_operations f2fs_hidden_quota_operations;
 
+/* Selected owner types, independent of generic quota slot capacity. */
+#define F2FS_HIDDEN_QUOTA_TYPES	(GRPQUOTA + 1)
+#define F2FS_HIDDEN_QUOTA_MASK	((1U << USRQUOTA) | (1U << GRPQUOTA))
+
+static inline bool f2fs_hidden_quota_type_supported(int type)
+{
+	return type == USRQUOTA || type == GRPQUOTA;
+}
+
+static inline unsigned int f2fs_hidden_quota_active_mask(struct super_block *sb)
+{
+	unsigned int mask = 0;
+	int type;
+
+	for (type = 0; type < MAXQUOTAS; type++)
+		if (sb_has_quota_active(sb, type))
+			mask |= 1U << type;
+	return mask;
+}
+
+static inline bool f2fs_hidden_quota_all_active(struct super_block *sb)
+{
+	return f2fs_hidden_quota_active_mask(sb) == F2FS_HIDDEN_QUOTA_MASK;
+}
+
+static inline unsigned int f2fs_hidden_quota_refs_mask(struct inode * const *held)
+{
+	unsigned int mask = 0;
+	int type;
+
+	for (type = 0; type < MAXQUOTAS; type++)
+		if (held[type])
+			mask |= 1U << type;
+	return mask;
+}
+
 static inline bool f2fs_has_hidden_quota_identity(struct f2fs_sb_info *sbi)
 {
 	return sbi->hidden_quota_nid[USRQUOTA] &&
@@ -1499,29 +1535,26 @@ static inline bool f2fs_hidden_quota_ro_inactive(struct f2fs_sb_info *sbi)
 
 	return (sb->s_flags & MS_RDONLY) &&
 		!is_sbi_flag_set(sbi, SBI_POR_DOING) &&
-		!sb_has_quota_active(sb, USRQUOTA) &&
-		!sb_has_quota_active(sb, GRPQUOTA);
+		!f2fs_hidden_quota_active_mask(sb);
 }
 
 static inline int f2fs_hidden_dquot_initialize(struct inode *inode)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
-	bool user_active, group_active;
+	unsigned int active;
 	int err;
 
 	if (IS_NOQUOTA(inode))
 		return 0;
-	user_active = sb_has_quota_active(inode->i_sb, USRQUOTA);
-	group_active = sb_has_quota_active(inode->i_sb, GRPQUOTA);
+	active = f2fs_hidden_quota_active_mask(inode->i_sb);
 
 	/* Selected hidden mode remains reserved after a clean RO stop.
 	 * No permission to mutate, but inactivity alone is not corruption.
 	 * POR and partial-active states still require checked accounting.
 	 */
-	if (!user_active && !group_active &&
-		f2fs_hidden_quota_ro_inactive(sbi))
+	if (!active && f2fs_hidden_quota_ro_inactive(sbi))
 		return -EROFS;
-	if (!user_active || !group_active)
+	if (active != F2FS_HIDDEN_QUOTA_MASK)
 		err = -EIO;
 	else {
 		err = dquot_initialize_checked(inode);
@@ -1538,8 +1571,7 @@ static inline bool f2fs_hidden_quota_retry_marker(struct f2fs_sb_info *sbi)
 {
 	return f2fs_hidden_quota_cp_enabled(sbi) &&
 		!is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) &&
-		sb_has_quota_active(sbi->sb, USRQUOTA) &&
-		sb_has_quota_active(sbi->sb, GRPQUOTA) &&
+		f2fs_hidden_quota_all_active(sbi->sb) &&
 		is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG);
 }
 
@@ -1572,8 +1604,7 @@ static inline void f2fs_update_hidden_quota_repair(struct f2fs_sb_info *sbi,
 			is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH))
 		__set_ckpt_flags(F2FS_CKPT(sbi), CP_QUOTA_NEED_FSCK_FLAG);
 	else if (quota_synced && f2fs_hidden_quota_cp_enabled(sbi) &&
-			sb_has_quota_active(sbi->sb, USRQUOTA) &&
-			sb_has_quota_active(sbi->sb, GRPQUOTA) &&
+			f2fs_hidden_quota_all_active(sbi->sb) &&
 			!is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) &&
 			!atomic_read(&sbi->hidden_quota_dirty_pages))
 		__clear_ckpt_flags(F2FS_CKPT(sbi), CP_QUOTA_NEED_FSCK_FLAG);
