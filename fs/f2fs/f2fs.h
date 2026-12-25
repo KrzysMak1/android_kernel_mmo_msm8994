@@ -319,6 +319,11 @@ struct discard_cmd_control {
 	struct list_head wait_list;		/* store on-flushing entries */
 	wait_queue_head_t discard_wait_queue;	/* waiting queue for wake-up */
 	struct mutex cmd_lock;
+#ifdef CONFIG_QUOTA
+	/* Hidden-identity discard issue/wait ownership during transitions. */
+	struct mutex transition_lock;
+	bool transition_paused;
+#endif
 	unsigned int nr_discards;		/* # of discards in the list */
 	unsigned int max_discards;		/* max. discards to be issued */
 	unsigned int undiscard_blks;		/* # of undiscard blocks */
@@ -2682,6 +2687,11 @@ void invalidate_blocks(struct f2fs_sb_info *sbi, block_t addr);
 bool is_checkpointed_data(struct f2fs_sb_info *sbi, block_t blkaddr);
 void refresh_sit_entry(struct f2fs_sb_info *sbi, block_t old, block_t new);
 void stop_discard_thread(struct f2fs_sb_info *sbi);
+#ifdef CONFIG_QUOTA
+int f2fs_pause_discard_worker_locked(struct f2fs_sb_info *sbi, bool *prior);
+void f2fs_restore_discard_worker_locked(struct f2fs_sb_info *sbi, bool prior);
+bool f2fs_discard_transition_idle(struct f2fs_sb_info *sbi);
+#endif
 void f2fs_wait_discard_bios(struct f2fs_sb_info *sbi);
 void clear_prefree_segments(struct f2fs_sb_info *sbi, struct cp_control *cpc);
 void release_discard_addrs(struct f2fs_sb_info *sbi);

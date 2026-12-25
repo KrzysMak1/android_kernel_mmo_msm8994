@@ -1264,25 +1264,129 @@ void f2fs_wait_discard_bios(struct f2fs_sb_info *sbi)
 	__wait_discard_cmd(sbi, false);
 }
 
+#ifdef CONFIG_QUOTA
+/* A future hidden mount must establish immutable identity before starting
+ * the discard worker. Ordinary identity-absent mounts keep the old path.
+ */
+static bool f2fs_discard_worker_can_issue(struct f2fs_sb_info *sbi,
+		struct discard_cmd_control *dcc)
+{
+	return !f2fs_has_hidden_quota_identity(sbi) ||
+		!ACCESS_ONCE(dcc->transition_paused);
+}
+
+/* The caller owns exclusive s_umount and the lifecycle writer. It must not
+ * hold cp_mutex, gc_mutex or cmd_lock when waiting for a worker iteration.
+ */
+int f2fs_pause_discard_worker_locked(struct f2fs_sb_info *sbi, bool *prior)
+{
+	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (!f2fs_has_hidden_quota_identity(sbi) || !dcc ||
+			!dcc->f2fs_issue_discard || !prior)
+		return -EINVAL;
+	mutex_lock(&dcc->transition_lock);
+	*prior = ACCESS_ONCE(dcc->transition_paused);
+	ACCESS_ONCE(dcc->transition_paused) = true;
+	mutex_unlock(&dcc->transition_lock);
+	wake_up(&dcc->discard_wait_queue);
+	return 0;
+}
+
+void f2fs_restore_discard_worker_locked(struct f2fs_sb_info *sbi, bool prior)
+{
+	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (!f2fs_has_hidden_quota_identity(sbi) || !dcc ||
+			!dcc->f2fs_issue_discard)
+		return;
+	mutex_lock(&dcc->transition_lock);
+	ACCESS_ONCE(dcc->transition_paused) = prior;
+	mutex_unlock(&dcc->transition_lock);
+	wake_up(&dcc->discard_wait_queue);
+}
+
+/* Snapshot actual outstanding work; never discard commands or reset counts
+ * to manufacture an idle result. Future owners must exclude all producers.
+ * Try the CP and command locks, so a busy owner cannot turn this check into
+ * an unbounded wait under the lifecycle writer.
+ */
+bool f2fs_discard_transition_idle(struct f2fs_sb_info *sbi)
+{
+	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
+	bool idle = false;
+	int i;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (!f2fs_has_hidden_quota_identity(sbi) || !dcc ||
+			!dcc->f2fs_issue_discard)
+		return false;
+	mutex_lock(&dcc->transition_lock);
+	if (!ACCESS_ONCE(dcc->transition_paused) ||
+			!mutex_trylock(&sbi->cp_mutex))
+		goto unlock_transition;
+	if (!mutex_trylock(&dcc->cmd_lock))
+		goto unlock_cp;
+	idle = list_empty(&dcc->entry_list) && !dcc->nr_discards &&
+		list_empty(&dcc->wait_list) && RB_EMPTY_ROOT(&dcc->root) &&
+		!dcc->undiscard_blks && !atomic_read(&dcc->discard_cmd_cnt) &&
+		!atomic_read(&dcc->issing_discard);
+	for (i = 0; i < MAX_PLIST_NUM && idle; i++)
+		idle = list_empty(&dcc->pend_list[i]);
+	mutex_unlock(&dcc->cmd_lock);
+unlock_cp:
+	mutex_unlock(&sbi->cp_mutex);
+unlock_transition:
+	mutex_unlock(&dcc->transition_lock);
+	return idle;
+}
+#endif
+
 static int issue_discard_thread(void *data)
 {
 	struct f2fs_sb_info *sbi = data;
 	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
 	wait_queue_head_t *q = &dcc->discard_wait_queue;
+#ifdef CONFIG_QUOTA
+	bool owned;
+#endif
 
 	set_freezable();
 
 	do {
 		wait_event_interruptible(*q, kthread_should_stop() ||
 					freezing(current) ||
-					atomic_read(&dcc->discard_cmd_cnt));
+					(atomic_read(&dcc->discard_cmd_cnt)
+#ifdef CONFIG_QUOTA
+					 && f2fs_discard_worker_can_issue(sbi, dcc)
+#endif
+					));
 		if (try_to_freeze())
 			continue;
 		if (kthread_should_stop())
 			return 0;
 
+#ifdef CONFIG_QUOTA
+		owned = f2fs_has_hidden_quota_identity(sbi);
+		if (owned) {
+			mutex_lock(&dcc->transition_lock);
+			if (!f2fs_discard_worker_can_issue(sbi, dcc)) {
+				mutex_unlock(&dcc->transition_lock);
+				continue;
+			}
+		}
+#endif
 		__issue_discard_cmd(sbi, true);
 		__wait_discard_cmd(sbi, true);
+#ifdef CONFIG_QUOTA
+		if (owned)
+			mutex_unlock(&dcc->transition_lock);
+#endif
 
 		congestion_wait(BLK_RW_SYNC, HZ/50);
 	} while (!kthread_should_stop());
@@ -1584,6 +1688,9 @@ static int create_discard_cmd_control(struct f2fs_sb_info *sbi)
 		INIT_LIST_HEAD(&dcc->pend_list[i]);
 	INIT_LIST_HEAD(&dcc->wait_list);
 	mutex_init(&dcc->cmd_lock);
+#ifdef CONFIG_QUOTA
+	mutex_init(&dcc->transition_lock);
+#endif
 	atomic_set(&dcc->issued_discard, 0);
 	atomic_set(&dcc->issing_discard, 0);
 	atomic_set(&dcc->discard_cmd_cnt, 0);
