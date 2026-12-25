@@ -30,6 +30,11 @@ struct x509_parse_context {
 	size_t		key_size;		/* Size of key data */
 	bool		retain_raw;
 	bool		extension_critical;
+	bool		raw_akid_kid_seen;
+	bool		raw_akid_names_seen;
+	bool		raw_akid_name_seen;
+	bool		raw_akid_serial_seen;
+	bool		raw_akid_unrepresented;
 	const void	*raw_serial;
 	size_t		raw_serial_size;
 	const void	*raw_issuer;
@@ -96,8 +101,10 @@ static struct x509_certificate *x509_cert_parse_common(const void *data,
 
 	ctx->cert = cert;
 	ctx->retain_raw = retain_raw;
-	if (retain_raw)
+	if (retain_raw) {
 		cert->raw_usage.critical_extensions = X509_RAW_CRITICAL_REPRESENTED;
+		cert->raw_usage.all_extensions = X509_RAW_EXTENSION_PARSED;
+	}
 	ctx->data = (unsigned long)data;
 
 	/* Attempt to decode the certificate */
@@ -117,6 +124,38 @@ static struct x509_certificate *x509_cert_parse_common(const void *data,
 					       ctx->raw_akid, ctx->raw_akid_size);
 			if (ret < 0)
 				goto error_decode;
+		}
+		/* Do not claim that a partially represented AKID is complete.
+		 * This records the actual narrow represented identity forms only. */
+		if (ctx->raw_akid) {
+			if (ctx->raw_akid_unrepresented ||
+			    ctx->raw_akid_names_seen != ctx->raw_akid_name_seen ||
+			    ctx->raw_akid_names_seen != ctx->raw_akid_serial_seen ||
+			    (!ctx->raw_akid_kid_seen && !ctx->raw_akid_names_seen) ||
+			    (ctx->raw_akid_kid_seen && !cert->raw_auth_skid) ||
+			    (ctx->raw_akid_names_seen && !cert->raw_auth_id)) {
+				cert->raw_usage.authority_ids =
+					X509_RAW_EXTENSION_UNREPRESENTED;
+				cert->raw_usage.all_extensions =
+					X509_RAW_EXTENSION_UNREPRESENTED;
+			} else {
+				cert->raw_usage.authority_ids =
+					X509_RAW_EXTENSION_PARSED;
+			}
+		}
+		if (cert->raw_usage.critical_extensions !=
+		    X509_RAW_CRITICAL_REPRESENTED)
+			cert->raw_usage.all_extensions =
+				X509_RAW_EXTENSION_UNREPRESENTED;
+
+		/* Both actual time callbacks must supply represented UTC scalars. */
+		if (cert->raw_usage.not_before && cert->raw_usage.not_after &&
+		    cert->raw_usage.not_before <= cert->raw_usage.not_after) {
+			cert->raw_usage.validity = X509_RAW_EXTENSION_PARSED;
+		} else {
+			cert->raw_usage.validity = X509_RAW_EXTENSION_UNREPRESENTED;
+			cert->raw_usage.not_before = 0;
+			cert->raw_usage.not_after = 0;
 		}
 		if (ctx->key_size > UINT_MAX) {
 			ret = -EOVERFLOW;
@@ -603,25 +642,37 @@ int x509_process_extension(void *context, size_t hdrlen,
 		if (ctx->last_oid == OID_basicConstraints) {
 			e->basic_constraints_critical |= ctx->extension_critical;
 			x509_raw_note_constraints(e, v, vlen);
-			if (e->basic_constraints_critical &&
-			    e->basic_constraints != X509_RAW_EXTENSION_PARSED)
-				e->critical_extensions =
-					X509_RAW_CRITICAL_UNREPRESENTED;
+			if (e->basic_constraints != X509_RAW_EXTENSION_PARSED) {
+				e->all_extensions =
+					X509_RAW_EXTENSION_UNREPRESENTED;
+				if (e->basic_constraints_critical)
+					e->critical_extensions =
+						X509_RAW_CRITICAL_UNREPRESENTED;
+			}
 			return 0;
 		}
 		if (ctx->last_oid == OID_keyUsage) {
 			e->key_usage_critical |= ctx->extension_critical;
 			x509_raw_note_key_usage(e, v, vlen);
-			if (e->key_usage_critical &&
-			    e->key_usage != X509_RAW_EXTENSION_PARSED)
-				e->critical_extensions =
-					X509_RAW_CRITICAL_UNREPRESENTED;
+			if (e->key_usage != X509_RAW_EXTENSION_PARSED) {
+				e->all_extensions =
+					X509_RAW_EXTENSION_UNREPRESENTED;
+				if (e->key_usage_critical)
+					e->critical_extensions =
+						X509_RAW_CRITICAL_UNREPRESENTED;
+			}
 			return 0;
 		}
 		/* Other critical extensions do not have a represented policy
 		 * value here, including an unknown OID.  This is sticky. */
 		if (ctx->extension_critical)
 			e->critical_extensions = X509_RAW_CRITICAL_UNREPRESENTED;
+		/* A conservative future path consumer must not ignore an
+		 * extension whose policy meaning is not represented here,
+		 * even when that extension is noncritical. */
+		if (ctx->last_oid != OID_subjectKeyIdentifier &&
+		    ctx->last_oid != OID_authorityKeyIdentifier)
+			e->all_extensions = X509_RAW_EXTENSION_UNREPRESENTED;
 	}
 
 	if (ctx->last_oid == OID_subjectKeyIdentifier) {
@@ -729,6 +780,9 @@ int x509_akid_note_kid(void *context, size_t hdrlen, unsigned char tag,
 	char *f;
 	size_t i;
 
+	if (ctx->raw_akid_kid_seen || !vlen)
+		ctx->raw_akid_unrepresented = true;
+	ctx->raw_akid_kid_seen = true;
 	if (ctx->cert->raw_auth_skid)
 		return 0;
 	kid = asymmetric_key_generate_id(value, vlen, "", 0);
@@ -752,6 +806,9 @@ int x509_akid_note_name(void *context, size_t hdrlen, unsigned char tag,
 {
 	struct x509_parse_context *ctx = context;
 
+	if (ctx->raw_akid_name_seen || !vlen)
+		ctx->raw_akid_unrepresented = true;
+	ctx->raw_akid_name_seen = true;
 	ctx->akid_raw_issuer = value;
 	ctx->akid_raw_issuer_size = vlen;
 	return 0;
@@ -763,6 +820,9 @@ int x509_akid_note_serial(void *context, size_t hdrlen, unsigned char tag,
 	struct x509_parse_context *ctx = context;
 	struct asymmetric_key_id *kid;
 
+	if (ctx->raw_akid_serial_seen || !vlen)
+		ctx->raw_akid_unrepresented = true;
+	ctx->raw_akid_serial_seen = true;
 	if (!ctx->akid_raw_issuer || ctx->cert->raw_auth_id)
 		return 0;
 	kid = asymmetric_key_generate_id(value, vlen,
@@ -772,6 +832,81 @@ int x509_akid_note_serial(void *context, size_t hdrlen, unsigned char tag,
 		return PTR_ERR(kid);
 	ctx->cert->raw_auth_id = kid;
 	return 0;
+}
+
+
+int x509_akid_note_names(void *context, size_t hdrlen, unsigned char tag,
+			 const void *value, size_t vlen)
+{
+	struct x509_parse_context *ctx = context;
+
+	if (ctx->raw_akid_names_seen || !vlen)
+		ctx->raw_akid_unrepresented = true;
+	ctx->raw_akid_names_seen = true;
+	return 0;
+}
+
+int x509_akid_note_other_name(void *context, size_t hdrlen, unsigned char tag,
+			      const void *value, size_t vlen)
+{
+	struct x509_parse_context *ctx = context;
+
+	ctx->raw_akid_unrepresented = true;
+	return 0;
+}
+
+/* Validate the actual raw DER UTC/GeneralizedTime before retaining a
+ * bounded calendar scalar.  This is independent of the legacy struct tm,
+ * and does not change legacy or current raw parser admission.
+ */
+static u64 x509_raw_time_value(unsigned char tag, const u8 *v, size_t len)
+{
+	static const u8 months[] = { 31, 28, 31, 30, 31, 30,
+				     31, 31, 30, 31, 30, 31 };
+	unsigned int year, month, day, hour, minute, second, i, mdays;
+	u64 result;
+
+	if ((tag == ASN1_UNITIM && len != 13) ||
+	    (tag == ASN1_GENTIM && len != 15) ||
+	    (tag != ASN1_UNITIM && tag != ASN1_GENTIM))
+		return 0;
+	if (v[len - 1] != 'Z')
+		return 0;
+	for (i = 0; i < len - 1; i++)
+		if (v[i] < '0' || v[i] > '9')
+			return 0;
+#define TAKE_PAIR(p) ({ unsigned int n = ((p)[0] - '0') * 10 + \
+				       (p)[1] - '0'; (p) += 2; n; })
+	if (tag == ASN1_UNITIM) {
+		year = TAKE_PAIR(v);
+		year += year >= 50 ? 1900 : 2000;
+	} else {
+		year = TAKE_PAIR(v) * 100;
+		year += TAKE_PAIR(v);
+	}
+	month = TAKE_PAIR(v);
+	day = TAKE_PAIR(v);
+	hour = TAKE_PAIR(v);
+	minute = TAKE_PAIR(v);
+	second = TAKE_PAIR(v);
+#undef TAKE_PAIR
+	if (year < 1970 || (tag == ASN1_GENTIM && year < 2050) ||
+	    month < 1 || month > 12 || !day || hour > 23 ||
+	    minute > 59 || second > 59)
+		return 0;
+	mdays = months[month - 1];
+	if (month == 2 && !(year % 4) &&
+	    ((year % 100) || !(year % 400)))
+		mdays++;
+	if (day > mdays)
+		return 0;
+
+	result = year;
+	result = result * 100 + month;
+	result = result * 100 + day;
+	result = result * 100 + hour;
+	result = result * 100 + minute;
+	return result * 100 + second;
 }
 
 /*
@@ -827,6 +962,9 @@ int x509_note_not_before(void *context, size_t hdrlen,
 			 const void *value, size_t vlen)
 {
 	struct x509_parse_context *ctx = context;
+	if (ctx->retain_raw)
+		ctx->cert->raw_usage.not_before =
+			x509_raw_time_value(tag, value, vlen);
 	return x509_note_time(&ctx->cert->valid_from, hdrlen, tag, value, vlen);
 }
 
@@ -835,5 +973,8 @@ int x509_note_not_after(void *context, size_t hdrlen,
 			const void *value, size_t vlen)
 {
 	struct x509_parse_context *ctx = context;
+	if (ctx->retain_raw)
+		ctx->cert->raw_usage.not_after =
+			x509_raw_time_value(tag, value, vlen);
 	return x509_note_time(&ctx->cert->valid_to, hdrlen, tag, value, vlen);
 }
