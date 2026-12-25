@@ -1134,7 +1134,7 @@ out:
 		if (z_erofs_put_shortlivedpage(pagepool, page))
 			continue;
 
-		if (err < 0)
+		if (err)
 			SetPageError(page);
 
 		z_erofs_onlinepage_endio(page);
