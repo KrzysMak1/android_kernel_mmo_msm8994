@@ -107,6 +107,7 @@ enum {
 	Opt_fault_injection,
 	Opt_usrquota,
 	Opt_grpquota,
+	Opt_prjquota,
 	Opt_err,
 };
 
@@ -142,6 +143,7 @@ static match_table_t f2fs_tokens = {
 	{Opt_fault_injection, "fault_injection=%u"},
 	{Opt_usrquota, "usrquota"},
 	{Opt_grpquota, "grpquota"},
+	{Opt_prjquota, "prjquota"},
 	{Opt_err, NULL},
 };
 
@@ -382,7 +384,17 @@ static int parse_options(struct super_block *sb, char *options)
 		case Opt_grpquota:
 			set_opt(sbi, GRPQUOTA);
 			break;
+		case Opt_prjquota:
+			/* A raw feature bit alone never selects the project owner. */
+			if (!sbi->raw_super || f2fs_extra_attr_profile_size(sbi,
+				le32_to_cpu(sbi->raw_super->feature)) !=
+				F2FS_EXTRA_ATTR_PROJECT_8B_SIZE)
+				return -EINVAL;
+			set_opt(sbi, PRJQUOTA);
+			break;
 #else
+		case Opt_prjquota:
+			return -EINVAL;
 		case Opt_usrquota:
 		case Opt_grpquota:
 			f2fs_msg(sb, KERN_INFO,
@@ -853,6 +865,8 @@ static int f2fs_show_options(struct seq_file *seq, struct dentry *root)
 		seq_puts(seq, ",usrquota");
 	if (test_opt(sbi, GRPQUOTA))
 		seq_puts(seq, ",grpquota");
+	if (test_opt(sbi, PRJQUOTA))
+		seq_puts(seq, ",prjquota");
 #endif
 
 	return 0;
