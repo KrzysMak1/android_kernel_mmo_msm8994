@@ -476,6 +476,79 @@ int rsa_extract_mpi(void *context, size_t hdrlen,
 /* The keyIdentifier in AuthorityKeyIdentifier SEQUENCE is tag(CONT,PRIM,0) */
 #define SEQ_TAG_KEYID (ASN1_CONT << 6)
 
+
+/*
+ * Retain a bounded DER BasicConstraints representation.  The common
+ * encoding uses a short SEQUENCE with omitted DEFAULT FALSE or canonical
+ * TRUE, followed by an optional nonnegative INTEGER.  Anything outside the
+ * represented forms remains explicitly unavailable; do not change raw or
+ * legacy admission merely to retain evidence.
+ */
+static void x509_raw_note_constraints(struct x509_raw_usage_evidence *e,
+				      const u8 *v, size_t len)
+{
+	u8 previous = e->basic_constraints;
+	u32 pathlen = 0;
+	size_t n, i;
+
+	e->basic_constraints = X509_RAW_EXTENSION_UNREPRESENTED;
+	e->ca = false;
+	e->pathlen_present = false;
+	e->pathlen = 0;
+	if (previous != X509_RAW_EXTENSION_ABSENT || len < 2 ||
+	    v[0] != (ASN1_SEQ | (ASN1_CONS << 5)) || v[1] >= 128 ||
+	    v[1] != len - 2)
+		return;
+	if (len == 2) {
+		e->basic_constraints = X509_RAW_EXTENSION_PARSED;
+		return;
+	}
+	if (len < 5 || v[2] != ASN1_BOOL || v[3] != 1 || v[4] != 0xff)
+		return;
+	if (len > 5) {
+		if (len < 8 || v[5] != ASN1_INT)
+			return;
+		n = v[6];
+		if (!n || n > 5 || n != len - 7 || (v[7] & 0x80) ||
+		    (n > 1 && !v[7] && !(v[8] & 0x80)))
+			return;
+		for (i = 0; i < n; i++) {
+			if (pathlen > (UINT_MAX >> 8))
+				return;
+			pathlen = (pathlen << 8) | v[7 + i];
+		}
+	}
+	e->ca = true;
+	e->pathlen_present = len > 5;
+	e->pathlen = pathlen;
+	e->basic_constraints = X509_RAW_EXTENSION_PARSED;
+}
+
+/* DER named BIT STRING for RFC 5280 KeyUsage, up to bit 8. */
+static void x509_raw_note_key_usage(struct x509_raw_usage_evidence *e,
+				    const u8 *v, size_t len)
+{
+	u8 previous = e->key_usage;
+	unsigned int i, bits;
+	u16 usage = 0;
+
+	e->key_usage = X509_RAW_EXTENSION_UNREPRESENTED;
+	e->key_usage_bits = 0;
+	if (previous != X509_RAW_EXTENSION_ABSENT ||
+	    (len != 4 && len != 5) || v[0] != ASN1_BTS ||
+	    v[1] != len - 2 || v[2] >= 8)
+		return;
+	bits = (len - 3) * 8 - v[2];
+	if (bits > 9 || !(v[len - 1] & (1U << v[2])) ||
+	    (v[len - 1] & ((1U << v[2]) - 1)))
+		return;
+	for (i = 0; i < bits; i++)
+		if (v[3 + i / 8] & (0x80 >> (i % 8)))
+			usage |= 1U << i;
+	e->key_usage_bits = usage;
+	e->key_usage = X509_RAW_EXTENSION_PARSED;
+}
+
 /*
  * Process certificate extensions that are used to qualify the certificate.
  */
@@ -489,6 +562,15 @@ int x509_process_extension(void *context, size_t hdrlen,
 	int i;
 
 	pr_debug("Extension: %u\n", ctx->last_oid);
+
+	if (ctx->retain_raw && ctx->last_oid == OID_basicConstraints) {
+		x509_raw_note_constraints(&ctx->cert->raw_usage, v, vlen);
+		return 0;
+	}
+	if (ctx->retain_raw && ctx->last_oid == OID_keyUsage) {
+		x509_raw_note_key_usage(&ctx->cert->raw_usage, v, vlen);
+		return 0;
+	}
 
 	if (ctx->last_oid == OID_subjectKeyIdentifier) {
 		/* Get hold of the key fingerprint */

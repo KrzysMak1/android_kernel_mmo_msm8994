@@ -10,6 +10,7 @@
  */
 
 #include <crypto/public_key.h>
+#include <keys/x509-raw-usage.h>
 
 struct asymmetric_key_id;
 
@@ -39,6 +40,7 @@ struct x509_certificate {
 	size_t raw_issuer_name_size;
 	const void *raw_subject_name;	/* Borrowed Name value */
 	size_t raw_subject_name_size;
+	struct x509_raw_usage_evidence raw_usage;
 };
 
 /*
