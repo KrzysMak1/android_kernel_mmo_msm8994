@@ -1,0 +1,63 @@
+EROFS on Talkman Linux 3.10 -- optional review candidate
+======================================================
+
+This backport originates in the public erofs/erofs-backports tree at
+f68c34ca41a19fb33fc6bfaee1b1b383264ad01c. The filesystem source and
+trace header retain their upstream licensing and notices. The local
+namespaced LZ4 decoder and its two headers originate in the same commit
+(lib/lz4/lz4_decompress.c, lib/lz4/lz4defs.h, include/linux/lz4.h),
+whose original blob IDs are cda8b794da042b3deb773cca831373a352bb383e,
+673bd206aa98b6d325a5e01439c250ac3c7a1dd6 and
+394e3d9213b8d58cab811737cc8dbf1029650852, respectively. Their license
+notices are retained. The private decoder has no exported symbols and
+does not replace the target's existing LZ4 implementation.
+
+The 3.10 adaptation covers native VFS/directory/symlink, xattr/security
+and POSIX ACL callbacks, BIO completion/submission, cache and shrinker
+interfaces, bounded legacy compressed allocation and decompression
+ownership. Unmount handling adapts upstream b10a1e5643e505c367c7e16aa6d8a9a0dc07354b
+and 1aee05e814d292064bf5fa15733741040cdc48ba to the old radix-tree and
+workqueue interfaces. RCU callbacks are drained before pcluster cache
+teardown.
+
+Configuration and scope
+-----------------------
+
+CONFIG_EROFS_FS is optional and defaults to n. Existing device defconfigs
+and ext4 remain unchanged. When compression is enabled, Kconfig selects
+an internal mandatory bounded legacy allocation profile. It reserves a
+fallible input page before owning a fresh/NIL compressed workgroup,
+retains existing cached and in-place reads, and avoids speculative
+managed-cache preallocation. Uncompressed-only EROFS is a distinct
+configuration; it rejects compressed inodes rather than interpreting
+compressed data as raw bytes. XATTR, SECURITY and POSIX_ACL default to y.
+
+The compressed profile targets the ordinary Android 12L EROFS writer
+at AOSP erofs-utils b4b786ca611bc01daeab3a9e40db03885840ee20
+(legacy single physical-block pclusters,
+LZ4/LZ4HC, legacy or compact index layout, 4KiB blocks, 32/64-byte
+inodes, LZ4 zero padding and superblock CRC32C). It does not claim support
+for later compression-config/big-pcluster formats, alternative codecs,
+chunk/fragments/deduplication or other new on-disk features.
+
+Evidence and remaining acceptance
+---------------------------------
+
+Native old Kconfig parser on the selected ARM64 tree: unchanged 1313
+stock enabled/value symbols; seven selection cases (including built-in,
+module, uncompressed-only and attempted disabling of required legacy
+selection) passed. Actual ARM64 GCC4.9 native Kbuild `make fs/erofs/`
+compiled and linked eight uncompressed TUs and twelve compressed TUs,
+respectively. The compressed module profile also compiled and linked
+all twelve component TUs (not final kernel module modpost/loading).
+All retain xattr, ACL and security labels. The pre-existing
+ARM64 syscall warnings were not modified. The linked component is not a
+full vmlinux build. No actual kernel mount, flash, device or ROM run is
+claimed. Independent ordinary valid-source and lifecycle reviews and a
+real Android 12L synthetic writer fixture are not runtime acceptance.
+
+Do not change Android fstab, default kernel config, recovery or partition
+format based solely on this draft. Complete kernel/ROM build, signed
+legacy dm-verity/FEC and actual image read checks, recovery/OTA and
+same-handset testing are outstanding. In particular immutable EROFS must
+not be used with addon.d operations that require writable partitions.
