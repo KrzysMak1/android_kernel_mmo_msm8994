@@ -4,6 +4,7 @@
 
 #include <linux/key.h>
 #include <keys/asymmetric-type.h>
+#include <keys/x509-raw-usage.h>
 
 #ifdef CONFIG_X509_RAW_KEY_PAYLOAD
 
@@ -31,6 +32,7 @@ struct x509_raw_key_view {
 	/* Owned Name value in the immutable key payload (may be absent). */
 	const u8 *subject_name;
 	unsigned int subject_name_size;
+	struct x509_raw_usage_evidence usage;
 };
 
 /* The supplied key/keyring reference remains owned by the caller. */

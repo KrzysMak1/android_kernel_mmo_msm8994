@@ -117,6 +117,7 @@ struct x509_raw_key_payload {
 	struct asymmetric_key_id *raw_skid;
 	u8 *raw_subject_name;
 	unsigned int raw_subject_name_size;
+	struct x509_raw_usage_evidence raw_usage;
 };
 
 static void x509_raw_key_describe(const struct key *key, struct seq_file *m)
@@ -189,6 +190,7 @@ int x509_raw_key_get(key_ref_t key_ref, struct x509_raw_key_view *view)
 	view->skid = payload->raw_skid;
 	view->subject_name = payload->raw_subject_name;
 	view->subject_name_size = payload->raw_subject_name_size;
+	view->usage = payload->raw_usage;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(x509_raw_key_get);
@@ -338,6 +340,7 @@ static int x509_prepare_raw_payload(struct key_preparsed_payload *prep,
 
 	/* No failure is possible after transferring these owned allocations. */
 	payload->legacy = *cert->pub;
+	payload->raw_usage = cert->raw_usage;
 	kfree(cert->pub);
 	cert->pub = NULL;
 	payload->raw_key = cert->raw_key;
