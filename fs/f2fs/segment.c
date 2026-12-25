@@ -606,18 +606,17 @@ int f2fs_issue_flush(struct f2fs_sb_info *sbi)
 	return cmd.ret;
 }
 
-int create_flush_cmd_control(struct f2fs_sb_info *sbi)
+/*
+ * Prepare the direct flush path without starting a worker. Initial mount or
+ * a quiesced remount owns controller lifetime. A temporary RW transition
+ * must prepare this before changing MS_RDONLY, even with no flush merging.
+ */
+int f2fs_prepare_flush_cmd_control(struct f2fs_sb_info *sbi)
 {
-	dev_t dev = sbi->sb->s_bdev->bd_dev;
 	struct flush_cmd_control *fcc;
-	int err = 0;
 
-	if (SM_I(sbi)->fcc_info) {
-		fcc = SM_I(sbi)->fcc_info;
-		if (fcc->f2fs_issue_flush)
-			return err;
-		goto init_thread;
-	}
+	if (SM_I(sbi)->fcc_info)
+		return 0;
 
 	fcc = kzalloc(sizeof(struct flush_cmd_control), GFP_KERNEL);
 	if (!fcc)
@@ -627,20 +626,37 @@ int create_flush_cmd_control(struct f2fs_sb_info *sbi)
 	init_waitqueue_head(&fcc->flush_wait_queue);
 	init_llist_head(&fcc->issue_list);
 	SM_I(sbi)->fcc_info = fcc;
-	if (!test_opt(sbi, FLUSH_MERGE))
-		return err;
+	return 0;
+}
 
-init_thread:
-	fcc->f2fs_issue_flush = kthread_run(issue_flush_thread, sbi,
+int create_flush_cmd_control(struct f2fs_sb_info *sbi)
+{
+	dev_t dev = sbi->sb->s_bdev->bd_dev;
+	bool prepared = !!SM_I(sbi)->fcc_info;
+	struct flush_cmd_control *fcc;
+	struct task_struct *thread;
+	int err;
+
+	err = f2fs_prepare_flush_cmd_control(sbi);
+	if (err)
+		return err;
+	fcc = SM_I(sbi)->fcc_info;
+	if (fcc->f2fs_issue_flush || !test_opt(sbi, FLUSH_MERGE))
+		return 0;
+
+	thread = kthread_run(issue_flush_thread, sbi,
 				"f2fs_flush-%u:%u", MAJOR(dev), MINOR(dev));
-	if (IS_ERR(fcc->f2fs_issue_flush)) {
-		err = PTR_ERR(fcc->f2fs_issue_flush);
-		kfree(fcc);
-		SM_I(sbi)->fcc_info = NULL;
+	if (IS_ERR(thread)) {
+		err = PTR_ERR(thread);
+		/* A caller-owned direct controller must survive rollback. */
+		if (!prepared) {
+			kfree(fcc);
+			SM_I(sbi)->fcc_info = NULL;
+		}
 		return err;
 	}
-
-	return err;
+	fcc->f2fs_issue_flush = thread;
+	return 0;
 }
 
 void destroy_flush_cmd_control(struct f2fs_sb_info *sbi, bool free)
