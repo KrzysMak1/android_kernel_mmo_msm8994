@@ -1649,15 +1649,34 @@ static bool add_discard_addrs(struct f2fs_sb_info *sbi, struct cp_control *cpc,
 	return false;
 }
 
+/* nr_discards owns the set bits of cached discard entries, independently
+ * of which committed runs are subsequently eligible for media discard. */
+static void f2fs_release_discard_entry(struct f2fs_sb_info *sbi,
+			struct discard_entry *entry, unsigned int blocks)
+{
+	list_del(&entry->list);
+	SM_I(sbi)->dcc_info->nr_discards -= blocks;
+	kmem_cache_free(discard_entry_slab, entry);
+}
+
 void release_discard_addrs(struct f2fs_sb_info *sbi)
 {
 	struct list_head *head = &(SM_I(sbi)->dcc_info->entry_list);
 	struct discard_entry *entry, *this;
 
-	/* drop caches */
+	/* Consume the actual cached entry charge, including unissued runs. */
 	list_for_each_entry_safe(entry, this, head, list) {
-		list_del(&entry->list);
-		kmem_cache_free(discard_entry_slab, entry);
+		unsigned int start = 0, end, blocks = 0;
+
+		while ((start = find_next_bit_le(entry->discard_map,
+						sbi->blocks_per_seg, start)) <
+						sbi->blocks_per_seg) {
+			end = find_next_zero_bit_le(entry->discard_map,
+						sbi->blocks_per_seg, start);
+			blocks += end - start;
+			start = end;
+		}
+		f2fs_release_discard_entry(sbi, entry, blocks);
 	}
 }
 
@@ -1701,8 +1720,8 @@ void f2fs_drain_hidden_final_discards_locked(struct f2fs_sb_info *sbi)
 	}
 	release_discard_addrs(sbi);
 	mutex_unlock(&dcc->cmd_lock);
-	/* nr_discards records uncommitted entry-cache work, not a live
-	 * command; do not zero it to manufacture an idle controller. */
+	/* Actual entry destruction consumed its bitmap charge; never
+	 * reset nr_discards to manufacture an idle controller. */
 }
 
 #endif
@@ -1784,6 +1803,9 @@ find_next:
 			next_pos = find_next_zero_bit_le(entry->discard_map,
 					sbi->blocks_per_seg, cur_pos);
 			len = next_pos - cur_pos;
+			/* Every set run leaves the entry cache, even when it
+			 * does not meet the media discard admission policy. */
+			total_len += len;
 
 			if (f2fs_sb_mounted_blkzoned(sbi->sb) ||
 			    (force && len < cpc->trim_minlen))
@@ -1792,7 +1814,6 @@ find_next:
 			f2fs_issue_discard(sbi, entry->start_blkaddr + cur_pos,
 									len);
 			cpc->trimmed += len;
-			total_len += len;
 		} else {
 			next_pos = find_next_bit_le(entry->discard_map,
 					sbi->blocks_per_seg, cur_pos);
@@ -1804,9 +1825,7 @@ skip:
 		if (cur_pos < sbi->blocks_per_seg)
 			goto find_next;
 
-		list_del(&entry->list);
-		SM_I(sbi)->dcc_info->nr_discards -= total_len;
-		kmem_cache_free(discard_entry_slab, entry);
+		f2fs_release_discard_entry(sbi, entry, total_len);
 	}
 
 	wake_up(&SM_I(sbi)->dcc_info->discard_wait_queue);
