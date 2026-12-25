@@ -41,6 +41,13 @@ struct x509_raw_usage_evidence {
 	u8 critical_extensions;
 	bool basic_constraints_critical;
 	bool key_usage_critical;
+	/* Raw-only bounded policy input; zero is unavailable/unchecked.
+	 * Calendar scalars are UTC YYYYMMDDhhmmss, not Unix time. */
+	u8 validity;
+	u8 all_extensions;
+	u8 authority_ids;
+	u64 not_before;
+	u64 not_after;
 };
 
 #endif

@@ -8,7 +8,7 @@
 
 AuthorityKeyIdentifier ::= SEQUENCE {
 	keyIdentifier			[0] IMPLICIT KeyIdentifier		OPTIONAL,
-	authorityCertIssuer		[1] IMPLICIT GeneralNames		OPTIONAL,
+	authorityCertIssuer		[1] IMPLICIT GeneralNames		OPTIONAL ({ x509_akid_note_names }),
 	authorityCertSerialNumber	[2] IMPLICIT CertificateSerialNumber	OPTIONAL
 	}
 
@@ -19,15 +19,15 @@ CertificateSerialNumber ::= INTEGER ({ x509_akid_note_serial })
 GeneralNames ::= SEQUENCE OF GeneralName
 
 GeneralName ::= CHOICE {
-	otherName			[0] IMPLICIT OtherName,
-	rfc822Name			[1] IMPLICIT IA5String,
-	dNSName				[2] IMPLICIT IA5String,
-	x400Address			[3] ANY,
+	otherName			[0] IMPLICIT OtherName ({ x509_akid_note_other_name }),
+	rfc822Name			[1] IMPLICIT IA5String ({ x509_akid_note_other_name }),
+	dNSName				[2] IMPLICIT IA5String ({ x509_akid_note_other_name }),
+	x400Address			[3] ANY ({ x509_akid_note_other_name }),
 	directoryName			[4] Name ({ x509_akid_note_name }),
-	ediPartyName			[5] IMPLICIT EDIPartyName,
-	uniformResourceIdentifier	[6] IMPLICIT IA5String,
-	iPAddress			[7] IMPLICIT OCTET STRING,
-	registeredID			[8] IMPLICIT OBJECT IDENTIFIER
+	ediPartyName			[5] IMPLICIT EDIPartyName ({ x509_akid_note_other_name }),
+	uniformResourceIdentifier	[6] IMPLICIT IA5String ({ x509_akid_note_other_name }),
+	iPAddress			[7] IMPLICIT OCTET STRING ({ x509_akid_note_other_name }),
+	registeredID			[8] IMPLICIT OBJECT IDENTIFIER ({ x509_akid_note_other_name })
 	}
 
 Name ::= SEQUENCE OF RelativeDistinguishedName
