@@ -1683,7 +1683,11 @@ skip:
 	wake_up(&SM_I(sbi)->dcc_info->discard_wait_queue);
 }
 
+#ifdef CONFIG_QUOTA
+static int create_discard_cmd_control(struct f2fs_sb_info *sbi, bool defer_start)
+#else
 static int create_discard_cmd_control(struct f2fs_sb_info *sbi)
+#endif
 {
 	dev_t dev = sbi->sb->s_bdev->bd_dev;
 	struct discard_cmd_control *dcc;
@@ -1691,6 +1695,10 @@ static int create_discard_cmd_control(struct f2fs_sb_info *sbi)
 
 	if (SM_I(sbi)->dcc_info) {
 		dcc = SM_I(sbi)->dcc_info;
+#ifdef CONFIG_QUOTA
+		if (defer_start)
+			return -EBUSY;
+#endif
 		goto init_thread;
 	}
 
@@ -1716,6 +1724,15 @@ static int create_discard_cmd_control(struct f2fs_sb_info *sbi)
 
 	init_waitqueue_head(&dcc->discard_wait_queue);
 	SM_I(sbi)->dcc_info = dcc;
+#ifdef CONFIG_QUOTA
+	if (defer_start) {
+		/* Future hidden mount: all allocation/queues are ready, but
+		 * no worker may run before immutable identity is established.
+		 */
+		ACCESS_ONCE(dcc->transition_paused) = true;
+		return 0;
+	}
+#endif
 init_thread:
 	dcc->f2fs_issue_discard = kthread_run(issue_discard_thread, sbi,
 				"f2fs_discard-%u:%u", MAJOR(dev), MINOR(dev));
@@ -1728,6 +1745,46 @@ init_thread:
 
 	return err;
 }
+
+#ifdef CONFIG_QUOTA
+/* Future initial hidden mount owns s_umount and the lifecycle writer.
+ * Keep the allocated controller on thread preparation failure. The manager
+ * owner, not thread creation, is responsible for its eventual destruction.
+ */
+int f2fs_prepare_discard_thread_locked(struct f2fs_sb_info *sbi)
+{
+	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
+	struct task_struct *task;
+	dev_t dev = sbi->sb->s_bdev->bd_dev;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (!f2fs_has_hidden_quota_identity(sbi) || !dcc ||
+			dcc->f2fs_issue_discard ||
+			!ACCESS_ONCE(dcc->transition_paused))
+		return -EINVAL;
+	task = kthread_create(issue_discard_thread, sbi,
+			"f2fs_discard-%u:%u", MAJOR(dev), MINOR(dev));
+	if (IS_ERR(task))
+		return PTR_ERR(task);
+	dcc->f2fs_issue_discard = task;
+	return 0;
+}
+
+/* Start only the prepared task, leaving its pause state controlled by
+ * the explicit hidden transition owner. A clean RO mount stays paused.
+ */
+void f2fs_wake_discard_thread_locked(struct f2fs_sb_info *sbi)
+{
+	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (f2fs_has_hidden_quota_identity(sbi) && dcc &&
+			dcc->f2fs_issue_discard)
+		wake_up_process(dcc->f2fs_issue_discard);
+}
+#endif
 
 static void destroy_discard_cmd_control(struct f2fs_sb_info *sbi)
 {
@@ -3530,7 +3587,12 @@ static void init_min_max_mtime(struct f2fs_sb_info *sbi)
 	mutex_unlock(&sit_i->sentry_lock);
 }
 
+#ifdef CONFIG_QUOTA
+static int build_segment_manager_common(struct f2fs_sb_info *sbi,
+					bool defer_discard)
+#else
 int build_segment_manager(struct f2fs_sb_info *sbi)
+#endif
 {
 	struct f2fs_super_block *raw_super = F2FS_RAW_SUPER(sbi);
 	struct f2fs_checkpoint *ckpt = F2FS_CKPT(sbi);
@@ -3571,7 +3633,11 @@ int build_segment_manager(struct f2fs_sb_info *sbi)
 			return err;
 	}
 
+#ifdef CONFIG_QUOTA
+	err = create_discard_cmd_control(sbi, defer_discard);
+#else
 	err = create_discard_cmd_control(sbi);
+#endif
 	if (err)
 		return err;
 
@@ -3596,6 +3662,21 @@ int build_segment_manager(struct f2fs_sb_info *sbi)
 	init_min_max_mtime(sbi);
 	return 0;
 }
+
+#ifdef CONFIG_QUOTA
+int build_segment_manager(struct f2fs_sb_info *sbi)
+{
+	return build_segment_manager_common(sbi, false);
+}
+
+/* No worker start or hidden admission: future clean initial mount must
+ * establish real ownership and prepare the task before publication.
+ */
+int f2fs_build_segment_manager_deferred_discard(struct f2fs_sb_info *sbi)
+{
+	return build_segment_manager_common(sbi, true);
+}
+#endif
 
 static void discard_dirty_segmap(struct f2fs_sb_info *sbi,
 		enum dirty_type dirty_type)
