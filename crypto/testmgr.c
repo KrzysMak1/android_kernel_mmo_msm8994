@@ -27,20 +27,28 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <crypto/rng.h>
+#ifdef CONFIG_CRYPTO_RSA_SIG_TEST
+#include <crypto/sig.h>
+#endif
 
 #include "internal.h"
 
 #ifdef CONFIG_CRYPTO_MANAGER_DISABLE_TESTS
 
-/* a perfect nop */
+/* Preserve legacy disabled-test behavior, never certify an untested SIG. */
 int alg_test(const char *driver, const char *alg, u32 type, u32 mask)
 {
+	if ((type & CRYPTO_ALG_TYPE_MASK) == CRYPTO_ALG_TYPE_SIG)
+		return -ENOPKG;
 	return 0;
 }
 
 #else
 
 #include "testmgr.h"
+#ifdef CONFIG_CRYPTO_RSA_SIG_TEST
+#include "testmgr_sig.h"
+#endif
 
 /*
  * Need slab memory for testing (size in number of pages).
@@ -108,6 +116,13 @@ struct cprng_test_suite {
 	unsigned int count;
 };
 
+#ifdef CONFIG_CRYPTO_RSA_SIG_TEST
+struct sig_test_suite {
+	const struct sig_testvec *vecs;
+	unsigned int count;
+};
+#endif
+
 struct alg_test_desc {
 	const char *alg;
 	int (*test)(const struct alg_test_desc *desc, const char *driver,
@@ -121,6 +136,9 @@ struct alg_test_desc {
 		struct pcomp_test_suite pcomp;
 		struct hash_test_suite hash;
 		struct cprng_test_suite cprng;
+#ifdef CONFIG_CRYPTO_RSA_SIG_TEST
+		struct sig_test_suite sig;
+#endif
 	} suite;
 };
 
@@ -1627,6 +1645,120 @@ static int alg_test_cprng(const struct alg_test_desc *desc, const char *driver,
 	return err;
 }
 
+#ifdef CONFIG_CRYPTO_RSA_SIG_TEST
+/* Adapted from the Linux v6.13 SIG testmgr path; fixed positive vectors. */
+static u8 *test_pack_u32(u8 *dst, u32 val)
+{
+	memcpy(dst, &val, sizeof(val));
+	return dst + sizeof(val);
+}
+
+static int test_sig_one(struct crypto_sig *tfm, const struct sig_testvec *vecs)
+{
+	u8 *ptr, *key, *sig = NULL;
+	int err, sig_size;
+
+	key = kmalloc(vecs->key_len + 2 * sizeof(u32) + vecs->param_len,
+		      GFP_KERNEL);
+	if (!key)
+		return -ENOMEM;
+
+	/* Preserve canonical packed key parameters for the typed API. */
+	memcpy(key, vecs->key, vecs->key_len);
+	ptr = key + vecs->key_len;
+	ptr = test_pack_u32(ptr, vecs->algo);
+	ptr = test_pack_u32(ptr, vecs->param_len);
+	if (vecs->param_len)
+		memcpy(ptr, vecs->params, vecs->param_len);
+
+	if (vecs->public_key_vec)
+		err = crypto_sig_set_pubkey(tfm, key, vecs->key_len);
+	else
+		err = crypto_sig_set_privkey(tfm, key, vecs->key_len);
+	if (err)
+		goto out;
+
+	/* Verify the independently cooked signature before signing. */
+	err = crypto_sig_verify(tfm, vecs->c, vecs->c_size,
+				vecs->m, vecs->m_size);
+	if (err) {
+		pr_err("alg: sig: verify test failed: err %d\n", err);
+		goto out;
+	}
+
+	if (vecs->public_key_vec)
+		goto out;
+
+	/* The v6.13 SIG ABI reports sizes in bytes and zero status on sign. */
+	sig_size = crypto_sig_keysize(tfm);
+	if (sig_size < vecs->c_size) {
+		pr_err("alg: sig: invalid maxsize %u\n", sig_size);
+		err = -EINVAL;
+		goto out;
+	}
+
+	sig = kzalloc(sig_size, GFP_KERNEL);
+	if (!sig) {
+		err = -ENOMEM;
+		goto out;
+	}
+
+	err = crypto_sig_sign(tfm, vecs->m, vecs->m_size, sig, sig_size);
+	if (err) {
+		pr_err("alg: sig: sign test failed: err %d\n", err);
+		goto out;
+	}
+
+	if (memcmp(sig, vecs->c, vecs->c_size) ||
+	    memchr_inv(sig + vecs->c_size, 0, sig_size - vecs->c_size)) {
+		pr_err("alg: sig: sign test failed: invalid output\n");
+		err = -EINVAL;
+	}
+
+out:
+	kzfree(sig);
+	kzfree(key);
+	return err;
+}
+
+static int test_sig(struct crypto_sig *tfm, const struct sig_testvec *vecs,
+		    unsigned int tcount)
+{
+	const char *algo = crypto_tfm_alg_driver_name(crypto_sig_tfm(tfm));
+	int ret, i;
+
+	for (i = 0; i < tcount; i++) {
+		ret = test_sig_one(tfm, vecs++);
+		if (ret) {
+			pr_err("alg: sig: test %d failed for %s: err %d\n",
+			       i + 1, algo, ret);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static int alg_test_sig(const struct alg_test_desc *desc, const char *driver,
+			u32 type, u32 mask)
+{
+	struct crypto_sig *tfm;
+	int err;
+
+	if (!desc->suite.sig.vecs || !desc->suite.sig.count)
+		return -ENOPKG;
+
+	tfm = crypto_alloc_sig(driver, type, mask);
+	if (IS_ERR(tfm)) {
+		pr_err("alg: sig: Failed to load tfm for %s: %ld\n",
+		       driver, PTR_ERR(tfm));
+		return PTR_ERR(tfm);
+	}
+	err = test_sig(tfm, desc->suite.sig.vecs, desc->suite.sig.count);
+	crypto_free_sig(tfm);
+	return err;
+}
+#endif
+
 static int alg_test_null(const struct alg_test_desc *desc,
 			     const char *driver, u32 type, u32 mask)
 {
@@ -2742,6 +2874,28 @@ static const struct alg_test_desc alg_test_descs[] = {
 				}
 			}
 		}
+#ifdef CONFIG_CRYPTO_RSA_SIG_TEST
+	}, {
+		.alg = "pkcs1(rsa,sha256)",
+		.test = alg_test_sig,
+		.fips_allowed = 1,
+		.suite = {
+			.sig = {
+				.vecs = pkcs1_sha256_tv_template,
+				.count = ARRAY_SIZE(pkcs1_sha256_tv_template),
+			}
+		}
+	}, {
+		.alg = "pkcs1(rsa,sha512)",
+		.test = alg_test_sig,
+		.fips_allowed = 1,
+		.suite = {
+			.sig = {
+				.vecs = pkcs1_sha512_tv_template,
+				.count = ARRAY_SIZE(pkcs1_sha512_tv_template),
+			}
+		}
+#endif
 	}, {
 		.alg = "rfc3686(ctr(aes))",
 		.test = alg_test_skcipher,
@@ -3119,6 +3273,16 @@ int alg_test(const char *driver, const char *alg, u32 type, u32 mask)
 
 	i = alg_find_test(alg);
 	j = alg_find_test(driver);
+	/* New typed SIG providers require a genuine signature test descriptor. */
+	if ((type & CRYPTO_ALG_TYPE_MASK) == CRYPTO_ALG_TYPE_SIG) {
+#ifdef CONFIG_CRYPTO_RSA_SIG_TEST
+		if (i < 0 || alg_test_descs[i].test != alg_test_sig ||
+		    (j >= 0 && alg_test_descs[j].test != alg_test_sig))
+			return -ENOPKG;
+#else
+		return -ENOPKG;
+#endif
+	}
 	if (i < 0 && j < 0)
 		goto notest;
 
