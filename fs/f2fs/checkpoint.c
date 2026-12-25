@@ -118,6 +118,21 @@ struct page *get_tmp_page(struct f2fs_sb_info *sbi, pgoff_t index)
 	return __get_meta_page(sbi, index, false);
 }
 
+/* Summary reconstruction consumes metadata before a mount is published.
+ * Return a locked page only when the requested data was actually read. */
+struct page *f2fs_get_summary_page(struct f2fs_sb_info *sbi, pgoff_t index,
+						bool is_meta)
+{
+	struct page *page = __get_meta_page(sbi, index, is_meta);
+
+	if (page->mapping != META_MAPPING(sbi) || page->index != index ||
+	    !PageUptodate(page) || PageError(page) || f2fs_cp_error(sbi)) {
+		f2fs_put_page(page, 1);
+		return ERR_PTR(-EIO);
+	}
+	return page;
+}
+
 bool is_valid_blkaddr(struct f2fs_sb_info *sbi, block_t blkaddr, int type)
 {
 	switch (type) {
