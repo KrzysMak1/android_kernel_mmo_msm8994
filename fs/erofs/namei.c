@@ -91,16 +91,16 @@ static struct page *find_target_block_classic(struct inode *dir,
 					      int *_ndirents)
 {
 	unsigned int startprfx, endprfx;
-	int head, back;
+	loff_t head, back;
 	struct address_space *const mapping = dir->i_mapping;
 	struct page *candidate = ERR_PTR(-ENOENT);
 
 	startprfx = endprfx = 0;
 	head = 0;
-	back = erofs_inode_datablocks(dir) - 1;
+	back = (loff_t)erofs_inode_datablocks(dir) - 1;
 
 	while (head <= back) {
-		const int mid = head + (back - head) / 2;
+		const loff_t mid = head + (back - head) / 2;
 		struct page *page = read_mapping_page(mapping, mid, NULL);
 
 		if (!IS_ERR(page)) {
@@ -116,7 +116,7 @@ static struct page *find_target_block_classic(struct inode *dir,
 				kunmap_atomic(de);
 				put_page(page);
 				erofs_err(dir->i_sb,
-					  "corrupted dir block %d @ nid %llu",
+					  "corrupted dir block %lld @ nid %llu",
 					  mid, EROFS_I(dir)->nid);
 				DBG_BUGON(1);
 				page = ERR_PTR(-EFSCORRUPTED);

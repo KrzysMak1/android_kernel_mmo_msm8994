@@ -118,6 +118,8 @@ static struct page *erofs_read_inode(struct inode *inode,
 		inode->i_ctime.tv_sec = le64_to_cpu(die->i_ctime);
 		inode->i_ctime.tv_nsec = le32_to_cpu(die->i_ctime_nsec);
 
+		if (le64_to_cpu(die->i_size) > (u64)sb->s_maxbytes)
+			goto bogus_size;
 		inode->i_size = le64_to_cpu(die->i_size);
 
 		/* total blocks for compressed files */
@@ -158,6 +160,8 @@ static struct page *erofs_read_inode(struct inode *inode,
 		inode->i_ctime.tv_sec = sbi->build_time;
 		inode->i_ctime.tv_nsec = sbi->build_time_nsec;
 
+		if (le32_to_cpu(dic->i_size) > (u64)sb->s_maxbytes)
+			goto bogus_size;
 		inode->i_size = le32_to_cpu(dic->i_size);
 		if (erofs_inode_is_data_compressed(vi->datalayout))
 			nblks = le32_to_cpu(dic->i_u.compressed_blocks);
@@ -179,8 +183,13 @@ static struct page *erofs_read_inode(struct inode *inode,
 		/* measure inode.i_blocks as generic filesystems */
 		inode->i_blocks = roundup(inode->i_size, EROFS_BLKSIZ) >> 9;
 	else
-		inode->i_blocks = nblks << LOG_SECTORS_PER_BLOCK;
+		inode->i_blocks = (u64)nblks << LOG_SECTORS_PER_BLOCK;
 	return page;
+
+bogus_size:
+	erofs_err(inode->i_sb, "invalid inode size @ nid %llu", vi->nid);
+	err = -EFSCORRUPTED;
+	goto err_out;
 
 bogusimode:
 	erofs_err(inode->i_sb, "bogus i_mode (%o) @ nid %llu",
