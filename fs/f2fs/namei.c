@@ -252,7 +252,7 @@ struct dentry *f2fs_get_parent(struct dentry *child)
 			return ERR_CAST(page);
 		return ERR_PTR(-ENOENT);
 	}
-	return d_obtain_alias(f2fs_iget(child->d_sb, ino));
+	return d_obtain_alias(f2fs_iget_public(child->d_sb, ino));
 }
 
 #ifdef CONFIG_QUOTA
@@ -368,7 +368,7 @@ static struct dentry *f2fs_lookup(struct inode *dir, struct dentry *dentry,
 	f2fs_dentry_kunmap(dir, page);
 	f2fs_put_page(page, 0);
 
-	inode = f2fs_iget(dir->i_sb, ino);
+	inode = f2fs_iget_public(dir->i_sb, ino);
 	if (IS_ERR(inode))
 		return ERR_CAST(inode);
 
