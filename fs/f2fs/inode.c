@@ -192,6 +192,16 @@ static bool f2fs_valid_hidden_quota_node(struct f2fs_sb_info *sbi,
 		le64_to_cpu(ri->i_size) && le64_to_cpu(ri->i_blocks) > 1;
 }
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+/* Use the identical raw system-file admission predicate for fresh media
+ * identity readback; existing initial load remains the policy owner. */
+bool f2fs_valid_quiet_hidden_quota_node(struct f2fs_sb_info *sbi,
+					nid_t nid, const struct f2fs_node *node)
+{
+	return f2fs_valid_hidden_quota_node(sbi, nid, node);
+}
+#endif
+
 /*
  * Future mount caller must have accepted the full filesystem feature set,
  * hold s_umount for write, and call after node/meta manager construction but
