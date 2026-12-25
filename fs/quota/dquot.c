@@ -2570,7 +2570,11 @@ static void dquot_reset_checked_sysfile_slot(struct quota_info *dqopt, int type)
  * quota file and no quota information is loaded.
  */
 static int vfs_load_quota_inode_common(struct inode *inode, int type,
-		int format_id, unsigned int flags, bool checked)
+		int format_id, unsigned int flags, bool checked
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		, bool quiesced
+#endif
+		)
 {
 	struct quota_format_type *fmt = find_quota_format(format_id);
 	struct super_block *sb = inode->i_sb;
@@ -2695,6 +2699,11 @@ static int vfs_load_quota_inode_common(struct inode *inode, int type,
 	dqopt->flags |= dquot_state_flag(flags, type);
 	spin_unlock(&dq_state_lock);
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	/* The separate checked entry verified the real VFS writer gate. */
+	if (quiesced)
+		goto out_loaded;
+#endif
 	if (checked) {
 		error = add_dquot_ref_common(sb, type, true);
 		if (error) {
@@ -2709,6 +2718,9 @@ static int vfs_load_quota_inode_common(struct inode *inode, int type,
 	} else {
 		add_dquot_ref(sb, type);
 	}
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+out_loaded:
+#endif
 	mutex_unlock(&dqopt->dqonoff_mutex);
 
 	return 0;
@@ -2740,7 +2752,11 @@ out_fmt:
 static int vfs_load_quota_inode(struct inode *inode, int type, int format_id,
 	unsigned int flags)
 {
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	return vfs_load_quota_inode_common(inode, type, format_id, flags, false, false);
+#else
 	return vfs_load_quota_inode_common(inode, type, format_id, flags, false);
+#endif
 }
 
 /*
@@ -2760,9 +2776,50 @@ int dquot_enable_sysfile_checked(struct inode *inode, int type, int format_id,
 	    !(flags & DQUOT_USAGE_ENABLED) ||
 	    (flags & ~(DQUOT_USAGE_ENABLED | DQUOT_LIMITS_ENABLED)))
 		return -EINVAL;
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	return vfs_load_quota_inode_common(inode, type, format_id, flags, true, false);
+#else
 	return vfs_load_quota_inode_common(inode, type, format_id, flags, true);
+#endif
 }
 EXPORT_SYMBOL(dquot_enable_sysfile_checked);
+
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+/*
+ * Bounded live selected U/G owner only. Existing admitted writable file
+ * owners are excluded by the actual VFS all-alias recheck, and no new one
+ * can be admitted before the VFS ends this transition. All subsequent
+ * writable opens and modifications must initialize their dquots normally.
+ *
+ * The old preattach scan treats any nonzero i_writecount as a writer,
+ * including executable deny-write refs and transient open pre-admission.
+ * Neither is a real admitted writer during this proven gate. The fresh
+ * format, slot, inode, sysfile, usage/limits and failure cleanup checks
+ * are identical to the existing checked load. Initial/ordinary callers
+ * never omit their existing writer scan.
+ */
+int dquot_enable_sysfile_checked_quiesced(struct inode *inode, int type,
+					int format_id, unsigned int flags)
+{
+	struct super_block *sb = inode->i_sb;
+	int ret;
+
+	if (format_id != QFMT_VFS_V1 ||
+	    (type != USRQUOTA && type != GRPQUOTA) ||
+	    !(flags & DQUOT_USAGE_ENABLED) ||
+	    (flags & ~(DQUOT_USAGE_ENABLED | DQUOT_LIMITS_ENABLED)) ||
+	    !(sb->s_flags & MS_ACTIVE))
+		return -EINVAL;
+	/* A mere s_readonly_remount flag is insufficient after forced RO.
+	 * Recheck every actual mount alias before any generic slot load. */
+	ret = sb_recheck_remount_ro(sb);
+	if (ret)
+		return ret;
+
+	return vfs_load_quota_inode_common(inode, type, format_id, flags,
+					 true, true);
+}
+#endif
 
 /* Reenable quotas on remount RW */
 int dquot_resume(struct super_block *sb, int type)

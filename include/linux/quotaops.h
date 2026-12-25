@@ -84,6 +84,10 @@ int dquot_enable(struct inode *inode, int type, int format_id,
 	unsigned int flags);
 int dquot_enable_sysfile_checked(struct inode *inode, int type, int format_id,
 	unsigned int flags);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+int dquot_enable_sysfile_checked_quiesced(struct inode *inode, int type,
+	int format_id, unsigned int flags);
+#endif
 int dquot_quota_on(struct super_block *sb, int type, int format_id,
  	struct path *path);
 int dquot_quota_on_mount(struct super_block *sb, char *qf_name,
