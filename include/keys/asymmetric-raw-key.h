@@ -28,6 +28,9 @@ struct x509_raw_key_view {
 	unsigned int rsa_der_size;
 	const struct asymmetric_key_id *id;
 	const struct asymmetric_key_id *skid;
+	/* Owned Name value in the immutable key payload (may be absent). */
+	const u8 *subject_name;
+	unsigned int subject_name_size;
 };
 
 /* The supplied key/keyring reference remains owned by the caller. */

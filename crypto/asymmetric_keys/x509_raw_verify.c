@@ -9,6 +9,7 @@
 #include <crypto/hash.h>
 #include <crypto/sha.h>
 #include <crypto/public_key_raw.h>
+#include <keys/asymmetric-type.h>
 #include "x509_parser.h"
 
 int x509_verify_signature_raw(const struct x509_certificate *issuer,
@@ -82,6 +83,36 @@ out_tfm:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(x509_verify_signature_raw);
+
+int x509_raw_verify_issuer(const struct x509_certificate *issuer,
+			   const struct x509_certificate *cert)
+{
+	if (!issuer || !cert || !issuer->raw_subject_name ||
+	    !issuer->raw_subject_name_size || !cert->raw_issuer_name ||
+	    !cert->raw_issuer_name_size)
+		return -EINVAL;
+
+	/* Exact encoded Name values only; never fall back to a displayed CN. */
+	if (issuer->raw_subject_name_size != cert->raw_issuer_name_size ||
+	    memcmp(issuer->raw_subject_name, cert->raw_issuer_name,
+		   cert->raw_issuer_name_size))
+		return -EKEYREJECTED;
+
+	/* As in the canonical PKCS#7 issuer walk, require all authority IDs
+	 * supplied by the child. No issuer selection or AKID-free fallback. */
+	if (!cert->raw_auth_id && !cert->raw_auth_skid)
+		return -ENOKEY;
+	if (cert->raw_auth_id &&
+	    !asymmetric_key_id_same(cert->raw_auth_id, issuer->raw_id))
+		return -EKEYREJECTED;
+	if (cert->raw_auth_skid &&
+	    !asymmetric_key_id_same(cert->raw_auth_skid, issuer->raw_skid))
+		return -EKEYREJECTED;
+
+	return x509_verify_signature_raw(issuer, cert);
+}
+EXPORT_SYMBOL_GPL(x509_raw_verify_issuer);
+
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Raw RSA verification of an embedded X.509 certificate");

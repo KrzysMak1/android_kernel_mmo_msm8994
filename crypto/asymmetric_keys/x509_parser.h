@@ -35,6 +35,10 @@ struct x509_certificate {
 	struct asymmetric_key_id *raw_skid;	/* Owned optional SKID */
 	struct asymmetric_key_id *raw_auth_id;	/* Owned optional AKID issuer/serial */
 	struct asymmetric_key_id *raw_auth_skid; /* Owned optional AKID key ID */
+	const void *raw_issuer_name;	/* Borrowed Name value */
+	size_t raw_issuer_name_size;
+	const void *raw_subject_name;	/* Borrowed Name value */
+	size_t raw_subject_name_size;
 };
 
 /*
@@ -46,7 +50,7 @@ extern struct x509_certificate *x509_cert_parse(const void *data, size_t datalen
  * The raw DER copy and binary identities belong to the certificate until
  * x509_free_certificate().  Authority IDs describe the optional AKID,
  * not certificate or key trust.  No authority ID is synthesized if absent.
- * TBS and signature pointers still borrow the original input; keep it alive
+ * TBS, signature and raw Name pointers borrow the original input; keep it alive
  * for as long as those pointers are used.
  */
 extern struct x509_certificate *x509_cert_parse_with_raw(const void *data,
@@ -59,3 +63,13 @@ extern struct x509_certificate *x509_cert_parse_with_raw(const void *data,
  */
 int x509_verify_signature_raw(const struct x509_certificate *issuer,
 			      const struct x509_certificate *cert);
+
+/*
+ * Check one explicitly supplied issuer relationship: exact encoded Name
+ * values, every supplied binary AKID, and the actual certificate signature.
+ * This is a conservative structural/cryptographic edge only.  It does not
+ * select trust, validate a path or enforce CA/usage/validity policy.
+ * Both original certificate inputs must remain alive through this call.
+ */
+int x509_raw_verify_issuer(const struct x509_certificate *issuer,
+			   const struct x509_certificate *cert);
