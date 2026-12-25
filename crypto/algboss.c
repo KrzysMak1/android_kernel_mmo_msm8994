@@ -215,8 +215,9 @@ static int cryptomgr_test(void *data)
 	int err = 0;
 
 #ifdef CONFIG_CRYPTO_MANAGER_DISABLE_TESTS
-	/* A disabled manager must not certify a new SIG provider. */
-	if ((type & CRYPTO_ALG_TYPE_MASK) == CRYPTO_ALG_TYPE_SIG)
+	/* A disabled manager must not certify a new PKE provider. */
+	if ((type & CRYPTO_ALG_TYPE_MASK) == CRYPTO_ALG_TYPE_SIG ||
+	    (type & CRYPTO_ALG_TYPE_MASK) == CRYPTO_ALG_TYPE_AKCIPHER)
 		err = -ENOPKG;
 	goto skiptest;
 #endif

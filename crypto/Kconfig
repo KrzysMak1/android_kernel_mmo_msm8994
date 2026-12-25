@@ -107,9 +107,17 @@ config CRYPTO_AKCIPHER
 # Raw RSA primitive only. No selector until real padding and self-tests exist.
 config CRYPTO_RSA_RAW
 	tristate
+	depends on CRYPTO_MANAGER
 	select CRYPTO_AKCIPHER
 	select MPILIB
 	select ASN1
+
+# Real raw self-tests must be reachable from the crypto manager.
+config CRYPTO_RSA_RAW_TEST
+	bool
+	depends on CRYPTO_MANAGER2 && !CRYPTO_MANAGER_DISABLE_TESTS
+	default y if CRYPTO_RSA_RAW != n
+	select CRYPTO_AKCIPHER2 if CRYPTO_MANAGER2 = y
 
 # Dormant signature template; no selector until real self-tests are integrated.
 config CRYPTO_RSA_SIG
