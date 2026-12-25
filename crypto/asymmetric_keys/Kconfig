@@ -35,4 +35,12 @@ config X509_CERTIFICATE_PARSER
 	  data and provides the ability to instantiate a crypto key from a
 	  public key packet found inside the certificate.
 
+config X509_RAW_SIG_VERIFY
+	tristate
+	depends on X509_CERTIFICATE_PARSER && CRYPTO_RSA_SIG && CRYPTO_RSA_SIG_TEST
+	depends on CRYPTO_SHA256 && CRYPTO_SHA512
+	help
+	  Verify embedded RSA X.509 certificate signatures using the
+	  tested raw SIG provider, separately from legacy MPI verification.
+
 endif # ASYMMETRIC_KEY_TYPE
