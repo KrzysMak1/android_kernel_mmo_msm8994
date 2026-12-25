@@ -1217,6 +1217,105 @@ int f2fs_sync_hidden_quota_trylock(struct f2fs_sb_info *sbi, int type)
 	return ret;
 }
 
+/*
+ * Drain the pages of a disabled hidden quota type using an owned inode
+ * reference from before quota-off. The caller holds s_umount for write
+ * and has quiesced ordinary quota users. Keep the hidden provider selected.
+ * The caller still owns the reference and the eventual checkpoint.
+ */
+int f2fs_drain_hidden_quota_inode_locked(struct f2fs_sb_info *sbi, int type,
+						struct inode *inode)
+{
+	struct super_block *sb = sbi->sb;
+	struct quota_info *dqopt = sb_dqopt(sb);
+	int ret = 0;
+
+	if ((type != USRQUOTA && type != GRPQUOTA) || !inode ||
+			inode->i_sb != sb || !f2fs_is_hidden_quota_io(inode) ||
+			inode->i_ino != sbi->hidden_quota_nid[type] ||
+			!S_ISREG(inode->i_mode) || !IS_NOQUOTA(inode))
+		return -EINVAL;
+
+	lockdep_assert_held(&sb->s_umount);
+	mutex_lock(&dqopt->dqonoff_mutex);
+	if (!(dqopt->flags & DQUOT_QUOTA_SYS_FILE) ||
+			sb_has_quota_loaded(sb, type) ||
+			sb_has_quota_suspended(sb, type) || dqopt->files[type])
+		ret = -EBUSY;
+	mutex_unlock(&dqopt->dqonoff_mutex);
+	if (ret)
+		return ret;
+
+	if (f2fs_readonly(sb))
+		return -EROFS;
+	if (is_sbi_flag_set(sbi, SBI_POR_DOING))
+		return -EAGAIN;
+	if (f2fs_cp_error(sbi))
+		return -EIO;
+
+	f2fs_lock_op(sbi);
+	down_read(&sbi->hidden_quota_sem);
+	ret = filemap_write_and_wait(inode->i_mapping);
+	if (ret)
+		f2fs_hidden_quota_mark_repair(sbi);
+	else if (is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
+			f2fs_cp_error(sbi)) {
+		f2fs_hidden_quota_mark_repair(sbi);
+		ret = -EIO;
+	} else if (get_dirty_pages(inode)) {
+		f2fs_hidden_quota_mark_pending(sbi);
+		ret = -EAGAIN;
+	}
+	up_read(&sbi->hidden_quota_sem);
+	f2fs_unlock_op(sbi);
+	return ret;
+}
+
+/*
+ * Clean full quota-off for one type, not a user-visible limit toggle.
+ * As soon as generic quota-off is attempted, transfer the extra inode
+ * reference to the caller, even on an error. It prevents eviction of
+ * final quota pages and must be retained through final drain/checkpoint
+ * or explicit abort cleanup. Before quota-off an error leaves the type
+ * active and no reference is transferred. No quota state is fabricated.
+ */
+int f2fs_off_hidden_quota_locked(struct f2fs_sb_info *sbi, int type,
+						struct inode **held)
+{
+	struct inode *inode;
+	int ret;
+
+	if (!held || *held || (type != USRQUOTA && type != GRPQUOTA))
+		return -EINVAL;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	if (!f2fs_hidden_quota_cp_enabled(sbi))
+		return -EINVAL;
+
+	inode = f2fs_grab_active_hidden_quota_inode(sbi, type);
+	if (IS_ERR(inode)) {
+		f2fs_hidden_quota_mark_repair(sbi);
+		return PTR_ERR(inode);
+	}
+	if (!inode)
+		return -ESRCH;
+
+	ret = f2fs_sync_hidden_quota_locked(sbi, type);
+	if (ret) {
+		iput(inode);
+		return ret;
+	}
+
+	*held = inode;
+	ret = dquot_quota_off(sbi->sb, type);
+	if (ret) {
+		f2fs_hidden_quota_mark_repair(sbi);
+		return ret;
+	}
+
+	return f2fs_drain_hidden_quota_inode_locked(sbi, type, inode);
+}
+
 static int f2fs_quota_sync(struct super_block *sb, int type)
 {
 	struct quota_info *dqopt = sb_dqopt(sb);
