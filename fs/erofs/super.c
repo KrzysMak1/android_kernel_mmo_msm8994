@@ -122,6 +122,20 @@ static bool check_layout_compatibility(struct super_block *sb,
 			   feature & ~EROFS_ALL_FEATURE_INCOMPAT);
 		return false;
 	}
+	/*
+	 * Inline compressed-file tails are separately selected, only with
+	 * the qualified single-device 4 KiB LZ4 format (0x10 or 0x11).
+	 * Do not infer support for combinations with other format features.
+	 */
+	if (feature & EROFS_FEATURE_INCOMPAT_ZTAILPACKING) {
+		if (!IS_ENABLED(CONFIG_EROFS_FS_ZTAILPACKING) ||
+		    dsb->sb_extslots ||
+		    (feature & ~(EROFS_FEATURE_INCOMPAT_ZTAILPACKING |
+				 EROFS_FEATURE_INCOMPAT_LZ4_0PADDING))) {
+			erofs_err(sb, "inline tails outside selected profile");
+			return false;
+		}
+	}
 	if ((feature & EROFS_FEATURE_INCOMPAT_CHUNKED_FILE) &&
 	    !IS_ENABLED(CONFIG_EROFS_FS_CHUNKED_FILE))
 		return false;
