@@ -100,6 +100,123 @@ error_no_sig:
 	return ret;
 }
 
+#ifdef CONFIG_X509_RAW_KEY_PAYLOAD
+/*
+ * Keep the legacy payload at offset zero.  Its existing subtype callbacks
+ * still receive the actual key, and public_key_destroy() frees this base.
+ * Raw DER and IDs are owned metadata only; no raw verification fallback.
+ */
+struct x509_raw_key_payload {
+	struct public_key legacy;
+	u8 *raw_key;
+	unsigned int raw_key_size;
+	struct asymmetric_key_id *raw_id;
+	struct asymmetric_key_id *raw_skid;
+};
+
+static void x509_raw_key_describe(const struct key *key, struct seq_file *m)
+{
+	public_key_subtype.describe(key, m);
+}
+
+static int x509_raw_key_verify(const struct key *key,
+			       const struct public_key_signature *sig)
+{
+	return public_key_subtype.verify_signature(key, sig);
+}
+
+static void x509_raw_key_destroy(void *data)
+{
+	struct x509_raw_key_payload *payload = data;
+
+	if (!payload)
+		return;
+	kfree(payload->raw_key);
+	kfree(payload->raw_id);
+	kfree(payload->raw_skid);
+	public_key_destroy(&payload->legacy);
+}
+
+/* The existing public_key subtype has name_len zero; keep matching unchanged. */
+static struct asymmetric_key_subtype x509_raw_key_subtype = {
+	.owner = THIS_MODULE,
+	.name = "public_key",
+	.name_len = 0,
+	.describe = x509_raw_key_describe,
+	.destroy = x509_raw_key_destroy,
+	.verify_signature = x509_raw_key_verify,
+};
+
+static int x509_raw_charge_add(size_t *charge, size_t amount)
+{
+	if (amount > USHRT_MAX - *charge)
+		return -EOVERFLOW;
+	*charge += amount;
+	return 0;
+}
+
+static int x509_prepare_raw_payload(struct key_preparsed_payload *prep,
+				    struct x509_certificate *cert, char *desc)
+{
+	struct x509_raw_key_payload *payload;
+	size_t charge = 100;
+	int ret;
+
+	BUILD_BUG_ON(offsetof(struct x509_raw_key_payload, legacy) != 0);
+	if (!cert->raw_key || !cert->raw_key_size || !cert->raw_id ||
+	    !cert->raw_skid)
+		return -ENOPKG;
+
+	/* Retain the old MPI charge and account for every added allocation. */
+	ret = x509_raw_charge_add(&charge, sizeof(*payload) -
+					 sizeof(payload->legacy));
+	if (ret)
+		return ret;
+	ret = x509_raw_charge_add(&charge, cert->raw_key_size);
+	if (ret)
+		return ret;
+	ret = x509_raw_charge_add(&charge, sizeof(*cert->raw_id) +
+					 cert->raw_id->len);
+	if (ret)
+		return ret;
+	ret = x509_raw_charge_add(&charge, sizeof(*cert->raw_skid) +
+					 cert->raw_skid->len);
+	if (ret)
+		return ret;
+
+	payload = kzalloc(sizeof(*payload), GFP_KERNEL);
+	if (!payload)
+		return -ENOMEM;
+
+	/* Pin the parser module itself; its linkage pins the legacy subtype. */
+	if (!try_module_get(THIS_MODULE)) {
+		kfree(payload);
+		return -ENODEV;
+	}
+
+	/* No failure is possible after transferring these owned allocations. */
+	payload->legacy = *cert->pub;
+	kfree(cert->pub);
+	cert->pub = NULL;
+	payload->raw_key = cert->raw_key;
+	payload->raw_key_size = cert->raw_key_size;
+	payload->raw_id = cert->raw_id;
+	payload->raw_skid = cert->raw_skid;
+	cert->raw_key = NULL;
+	cert->raw_key_size = 0;
+	cert->raw_id = NULL;
+	cert->raw_skid = NULL;
+
+	prep->type_data[0] = &x509_raw_key_subtype;
+	prep->type_data[1] = cert->fingerprint;
+	prep->payload = payload;
+	prep->description = desc;
+	prep->quotalen = charge;
+	cert->fingerprint = NULL;
+	return 0;
+}
+#endif
+
 /*
  * Attempt to parse a data blob for a key as an X509 certificate.
  */
@@ -110,7 +227,11 @@ static int x509_key_preparse(struct key_preparsed_payload *prep)
 	char *desc = NULL;
 	int ret;
 
+#ifdef CONFIG_X509_RAW_KEY_PAYLOAD
+	cert = x509_cert_parse_with_raw(prep->data, prep->datalen);
+#else
 	cert = x509_cert_parse(prep->data, prep->datalen);
+#endif
 	if (IS_ERR(cert))
 		return PTR_ERR(cert);
 
@@ -159,6 +280,13 @@ static int x509_key_preparse(struct key_preparsed_payload *prep)
 	memcpy(desc + sulen + 2, cert->fingerprint, srlen);
 	desc[sulen + 2 + srlen] = 0;
 
+#ifdef CONFIG_X509_RAW_KEY_PAYLOAD
+	ret = x509_prepare_raw_payload(prep, cert, desc);
+	if (ret) {
+		kfree(desc);
+		goto error_free_cert;
+	}
+#else
 	/* We're pinning the module by being linked against it */
 	__module_get(public_key_subtype.owner);
 	prep->type_data[0] = &public_key_subtype;
@@ -166,6 +294,7 @@ static int x509_key_preparse(struct key_preparsed_payload *prep)
 	prep->payload = cert->pub;
 	prep->description = desc;
 	prep->quotalen = 100;
+#endif
 
 	/* We've finished with the certificate */
 	cert->pub = NULL;
