@@ -171,20 +171,6 @@ enum z_erofs_collectmode {
 	COLLECT_SECONDARY,
 	COLLECT_PRIMARY,
 	/*
-	 * The current collection was the tail of an exist chain, in addition
-	 * that the previous processed chained collections are all decided to
-	 * be hooked up to it.
-	 * A new chain will be created for the remaining collections which are
-	 * not processed yet, therefore different from COLLECT_PRIMARY_FOLLOWED,
-	 * the next collection cannot reuse the whole page safely in
-	 * the following scenario:
-	 *  ________________________________________________________________
-	 * |      tail (partial) page     |       head (partial) page       |
-	 * |   (belongs to the next cl)   |   (belongs to the current cl)   |
-	 * |_______PRIMARY_FOLLOWED_______|________PRIMARY_HOOKED___________|
-	 */
-	COLLECT_PRIMARY_HOOKED,
-	/*
 	 * a weak form of COLLECT_PRIMARY_FOLLOWED, the difference is that it
 	 * could be dispatched into bypass queue later due to uptodated managed
 	 * pages. All related online pages cannot be reused for inplace I/O (or
@@ -201,8 +187,8 @@ enum z_erofs_collectmode {
 	 *  ________________________________________________________________
 	 * |  tail (partial) page |          head (partial) page           |
 	 * |  (of the current cl) |      (of the previous collection)      |
-	 * |  PRIMARY_FOLLOWED or |                                        |
-	 * |_____PRIMARY_HOOKED___|____________PRIMARY_FOLLOWED____________|
+	 * |  PRIMARY_FOLLOWED   |                                        |
+	 * |______________________|____________PRIMARY_FOLLOWED____________|
 	 *
 	 * [  (*) the above page can be used as inplace I/O.               ]
 	 */
@@ -405,7 +391,7 @@ static int z_erofs_attach_page(struct z_erofs_collector *clt,
 	int ret;
 
 	/* give priority for inplaceio */
-	if (clt->mode >= COLLECT_PRIMARY &&
+	if (clt->mode >= COLLECT_PRIMARY_FOLLOWED &&
 	    type == Z_EROFS_PAGE_TYPE_EXCLUSIVE &&
 	    z_erofs_try_inplace_io(clt, page))
 		return 0;
@@ -424,24 +410,15 @@ static void z_erofs_try_to_claim_pcluster(struct z_erofs_collector *clt)
 	/* type 1, nil pcluster (this pcluster doesn't belong to any chain.) */
 	if (cmpxchg(&pcl->next, Z_EROFS_PCLUSTER_NIL,
 		    *owned_head) == Z_EROFS_PCLUSTER_NIL) {
+		if (*owned_head == Z_EROFS_PCLUSTER_TAIL)
+			clt->tailpcl = pcl;
 		*owned_head = &pcl->next;
 		/* so we can attach this pcluster to our submission chain. */
 		clt->mode = COLLECT_PRIMARY_FOLLOWED;
 		return;
 	}
 
-	/*
-	 * type 2, link to the end of an existing open chain, be careful
-	 * that its submission is controlled by the original attached chain.
-	 */
-	if (cmpxchg(&pcl->next, Z_EROFS_PCLUSTER_TAIL,
-		    *owned_head) == Z_EROFS_PCLUSTER_TAIL) {
-		*owned_head = Z_EROFS_PCLUSTER_TAIL;
-		clt->mode = COLLECT_PRIMARY_HOOKED;
-		clt->tailpcl = NULL;
-		return;
-	}
-	/* type 3, it belongs to a chain, but it isn't the end of the chain */
+	/* type 2, it belongs to an ongoing chain */
 	clt->mode = COLLECT_PRIMARY;
 }
 
@@ -516,9 +493,6 @@ static int z_erofs_lookup_collection(struct z_erofs_collector *clt,
 			put_page(reserve);
 	}
 #endif
-	/* used to check tail merging loop due to corrupted images */
-	if (clt->owned_head == Z_EROFS_PCLUSTER_TAIL)
-		clt->tailpcl = pcl;
 	clt->pcl = pcl;
 	z_erofs_try_to_claim_pcluster(clt);
 	clt->pcl = pcl;
@@ -588,7 +562,7 @@ static int z_erofs_register_collection(struct z_erofs_collector *clt,
 		return -EAGAIN;
 #endif
 	}
-	/* used to check tail merging loop due to corrupted images */
+	/* Remember the tail of this owned chain for the existing sanity check. */
 	if (clt->owned_head == Z_EROFS_PCLUSTER_TAIL)
 		clt->tailpcl = pcl;
 	clt->owned_head = &pcl->next;
@@ -829,8 +803,7 @@ hitted:
 	 * those chains are handled asynchronously thus the page cannot be used
 	 * for inplace I/O or pagevec (should be processed in strict order.)
 	 */
-	tight &= (clt->mode >= COLLECT_PRIMARY_HOOKED &&
-		  clt->mode != COLLECT_PRIMARY_FOLLOWED_NOINPLACE);
+	tight &= (clt->mode >= COLLECT_PRIMARY_FOLLOWED);
 
 	cur = end - min_t(unsigned int, offset + end - map->m_la, end);
 	if (!(map->m_flags & EROFS_MAP_MAPPED)) {
