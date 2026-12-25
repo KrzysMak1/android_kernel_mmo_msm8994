@@ -104,6 +104,115 @@ static void __recover_inline_status(struct inode *inode, struct page *ipage)
 	return;
 }
 
+#ifdef CONFIG_QUOTA
+/* Only the legacy-layout UID/GID quota profile is supported here. */
+static int f2fs_validate_quota_ino_array(const struct f2fs_super_block *raw,
+					nid_t max_nid, nid_t *nids)
+{
+	nid_t root = le32_to_cpu(raw->root_ino);
+	nid_t node = le32_to_cpu(raw->node_ino);
+	nid_t meta = le32_to_cpu(raw->meta_ino);
+	int i, j;
+
+	/* In legacy filesystems these bytes are reserved, not quota IDs. */
+	if (!(le32_to_cpu(raw->feature) & F2FS_FEATURE_QUOTA_INO))
+		return -EOPNOTSUPP;
+	for (i = MAXQUOTAS; i < F2FS_MAX_QUOTAS; i++)
+		if (le32_to_cpu(raw->qf_ino[i]))
+			return -EOPNOTSUPP;
+	for (i = 0; i < MAXQUOTAS; i++) {
+		nid_t nid = le32_to_cpu(raw->qf_ino[i]);
+
+		if (nid <= root || nid == node || nid == meta || nid >= max_nid)
+			return -EINVAL;
+		for (j = 0; j < i; j++)
+			if (nids[j] == nid)
+				return -EINVAL;
+		nids[i] = nid;
+	}
+	return 0;
+}
+
+static bool f2fs_valid_hidden_quota_node(nid_t nid, const struct f2fs_node *node)
+{
+	const struct f2fs_inode *ri = &node->i;
+
+	return RAW_IS_INODE(node) && le32_to_cpu(node->footer.nid) == nid &&
+		!(le32_to_cpu(node->footer.flag) >> OFFSET_BIT_SHIFT) &&
+		S_ISREG(le16_to_cpu(ri->i_mode)) && le32_to_cpu(ri->i_links) == 1 &&
+		(le32_to_cpu(ri->i_flags) & FS_IMMUTABLE_FL) &&
+		!(ri->i_advise & FADVISE_ENCRYPT_BIT) && !ri->i_inline &&
+		le64_to_cpu(ri->i_size) && le64_to_cpu(ri->i_blocks) > 1;
+}
+
+/*
+ * Future mount caller must have accepted the full filesystem feature set,
+ * hold s_umount for write, and call after node/meta manager construction but
+ * before root/orphan recovery and before any quota activation. IDs remain
+ * immutable for this mount, including later suspend/resume and inode eviction.
+ * This function does not enable any filesystem feature or quota accounting.
+ */
+int f2fs_prepare_hidden_quota_identity(struct f2fs_sb_info *sbi)
+{
+	nid_t nids[MAXQUOTAS];
+	int i, err;
+
+	if (!sbi->raw_super || !NM_I(sbi) || !SM_I(sbi) ||
+	    IS_ERR_OR_NULL(sbi->node_inode) || IS_ERR_OR_NULL(sbi->meta_inode) ||
+	    sbi->sb->s_root || !is_sbi_flag_set(sbi, SBI_POR_DOING))
+		return -EINVAL;
+	for (i = 0; i < MAXQUOTAS; i++)
+		if (sbi->hidden_quota_nid[i])
+			return -EBUSY;
+
+	err = f2fs_validate_quota_ino_array(sbi->raw_super, NM_I(sbi)->max_nid,
+					    nids);
+	if (err)
+		return err;
+	for (i = 0; i < MAXQUOTAS; i++) {
+		struct node_info ni;
+		struct page *page;
+		bool valid;
+
+		/* Validate the actual allocated NAT owner before reading the node. */
+		get_node_info(sbi, nids[i], &ni);
+		if (ni.ino != nids[i] || !is_valid_blkaddr(sbi, ni.blk_addr, META_POR))
+			return -EINVAL;
+		page = get_node_page(sbi, nids[i]);
+		if (IS_ERR(page))
+			return PTR_ERR(page);
+		valid = f2fs_valid_hidden_quota_node(nids[i], F2FS_NODE(page));
+		f2fs_put_page(page, 1);
+		if (!valid)
+			return -EINVAL;
+	}
+
+	/* No ordinary inode is visible until the mount caller returns. */
+	memcpy(sbi->hidden_quota_nid, nids, sizeof(nids));
+	return 0;
+}
+
+bool f2fs_is_hidden_quota_inode(struct f2fs_sb_info *sbi, unsigned long ino)
+{
+	int i;
+
+	if (!ino)
+		return false;
+	for (i = 0; i < MAXQUOTAS; i++)
+		if (sbi->hidden_quota_nid[i] == ino)
+			return true;
+	return false;
+}
+
+/* The caller receives the ordinary iget reference; quota load is separate. */
+struct inode *f2fs_get_hidden_quota_inode(struct f2fs_sb_info *sbi, int type)
+{
+	if (type < 0 || type >= MAXQUOTAS || !sbi->hidden_quota_nid[type])
+		return ERR_PTR(-EINVAL);
+	return f2fs_iget(sbi->sb, sbi->hidden_quota_nid[type]);
+}
+#endif
+
 static int do_read_inode(struct inode *inode)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
@@ -123,6 +232,13 @@ static int do_read_inode(struct inode *inode)
 	if (IS_ERR(node_page))
 		return PTR_ERR(node_page);
 
+#ifdef CONFIG_QUOTA
+	if (f2fs_is_hidden_quota_inode(sbi, inode->i_ino) &&
+	    !f2fs_valid_hidden_quota_node(inode->i_ino, F2FS_NODE(node_page))) {
+		f2fs_put_page(node_page, 1);
+		return -EINVAL;
+	}
+#endif
 	ri = F2FS_INODE(node_page);
 
 	inode->i_mode = le16_to_cpu(ri->i_mode);
@@ -184,6 +300,17 @@ struct inode *f2fs_iget(struct super_block *sb, unsigned long ino)
 	inode = iget_locked(sb, ino);
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
+#ifdef CONFIG_QUOTA
+	/* Validated system inode identity exists before any quota references. */
+	if (f2fs_is_hidden_quota_inode(sbi, ino)) {
+		if (inode->i_state & I_NEW) {
+			inode->i_flags |= S_NOQUOTA;
+		} else if (!IS_NOQUOTA(inode)) {
+			iput(inode);
+			return ERR_PTR(-EINVAL);
+		}
+	}
+#endif
 
 	if (!(inode->i_state & I_NEW)) {
 		trace_f2fs_iget(inode);
