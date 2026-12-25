@@ -69,16 +69,19 @@ struct z_erofs_pcluster {
 	/* I: compression algorithm format */
 	unsigned char algorithmformat;
 
-#ifdef CONFIG_EROFS_FS_LEGACY_DONTALLOC
-	/* One ordinary page per physical input slot, published before
-	 * collection ownership and consumed by the sole submission picker.
+	/* A: compressed pages (can be cached or inplaced pages).
+	 * The legacy profile allocates a second vector after the actual
+	 * physical input slots in the same slab object.
 	 */
-	struct page *legacy_reserve[EROFS_LZ4_MAX_PCLUSTER_BLOCKS];
-#endif
-
-	/* A: compressed pages (can be cached or inplaced pages) */
 	struct page *compressed_pages[];
 };
+
+#ifdef CONFIG_EROFS_FS_LEGACY_DONTALLOC
+static inline struct page **z_erofs_reserves(struct z_erofs_pcluster *pcl)
+{
+	return pcl->compressed_pages + pcl->pclusterpages;
+}
+#endif
 
 #define z_erofs_primarycollection(pcluster) (&(pcluster)->primary_collection)
 
