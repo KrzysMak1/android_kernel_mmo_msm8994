@@ -552,6 +552,8 @@ int key_reject_and_link(struct key *key,
 	if (keyring)
 		link_ret = __key_link_begin(keyring, key->type,
 					    key->description, &prealloc);
+	if (link_ret == -EPERM)
+		return link_ret;
 
 	mutex_lock(&key_construction_mutex);
 
