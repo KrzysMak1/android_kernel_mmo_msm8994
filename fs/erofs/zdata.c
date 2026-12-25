@@ -702,7 +702,8 @@ static int z_erofs_register_metadata_collection(struct z_erofs_collector *clt,
 	pcl->length = ((inode->i_size - map->m_la) <<
 		Z_EROFS_PCLUSTER_LENGTH_BIT) |
 		Z_EROFS_PCLUSTER_FULL_LENGTH;
-	pcl->algorithmformat = Z_EROFS_COMPRESSION_LZ4;
+	pcl->algorithmformat = (map->m_flags & EROFS_MAP_ZIPPED) ?
+		Z_EROFS_COMPRESSION_LZ4 : Z_EROFS_COMPRESSION_SHIFTED;
 	pcl->next = clt->owned_head;
 
 	cl = z_erofs_primarycollection(pcl);
@@ -861,13 +862,14 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 		const struct erofs_inode *vi = EROFS_I(inode);
 
 		if (!erofs_sb_has_ztailpacking(EROFS_I_SB(inode)) ||
-		    !(map->m_flags & EROFS_MAP_ZIPPED) ||
 		    !(map->m_flags & EROFS_MAP_FULL_MAPPED) ||
 		    !map->m_plen || map->m_plen != vi->z_idata_size ||
 		    map->m_la >= inode->i_size ||
 		    (map->m_la >> PAGE_SHIFT) != vi->z_tailextent_headlcn ||
 		    inode->i_size - map->m_la > maxbytes - pageofs ||
 		    map->m_llen > inode->i_size - map->m_la ||
+		    (!(map->m_flags & EROFS_MAP_ZIPPED) &&
+		     inode->i_size - map->m_la != map->m_plen) ||
 		    map->m_pa != vi->z_idataoff || map->m_pa >= devicebytes ||
 		    map->m_plen > devicebytes - map->m_pa ||
 		    map->m_plen > PAGE_SIZE - erofs_blkoff(map->m_pa))
