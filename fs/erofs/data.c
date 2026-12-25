@@ -316,7 +316,7 @@ static sector_t erofs_bmap(struct address_space *mapping, sector_t block)
 	if (EROFS_I(inode)->datalayout == EROFS_INODE_FLAT_INLINE) {
 		erofs_blk_t blks = i_size_read(inode) >> LOG_BLOCK_SIZE;
 
-		if (block >> LOG_SECTORS_PER_BLOCK >= blks)
+		if (block >= blks)
 			return 0;
 	}
 
