@@ -2481,6 +2481,13 @@ static int sanity_check_raw_super(struct f2fs_sb_info *sbi,
 		return 1;
 	}
 
+	/* Do not enter an unselected inode geometry. No mount selects it yet. */
+	if (f2fs_extra_attr_profile_size(sbi,
+				le32_to_cpu(raw_super->feature)) < 0) {
+		f2fs_msg(sb, KERN_INFO, "EXTRA_ATTR geometry not selected");
+		return 1;
+	}
+
 	/* Currently, support only 4KB page cache size */
 	if (F2FS_BLKSIZE != PAGE_SIZE) {
 		f2fs_msg(sb, KERN_INFO,

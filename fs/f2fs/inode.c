@@ -137,15 +137,23 @@ static int f2fs_validate_quota_ino_array(const struct f2fs_super_block *raw,
 	return 0;
 }
 
-static bool f2fs_valid_hidden_quota_node(nid_t nid, const struct f2fs_node *node)
+static bool f2fs_valid_hidden_quota_node(struct f2fs_sb_info *sbi,
+					 nid_t nid, const struct f2fs_node *node)
 {
 	const struct f2fs_inode *ri = &node->i;
+	int expected = f2fs_extra_attr_profile_size(sbi,
+				le32_to_cpu(sbi->raw_super->feature));
+	int extra = f2fs_raw_extra_isize(ri, expected);
+
+	if (extra < 0)
+		return false;
 
 	return RAW_IS_INODE(node) && le32_to_cpu(node->footer.nid) == nid &&
 		!(le32_to_cpu(node->footer.flag) >> OFFSET_BIT_SHIFT) &&
 		S_ISREG(le16_to_cpu(ri->i_mode)) && le32_to_cpu(ri->i_links) == 1 &&
 		(le32_to_cpu(ri->i_flags) & FS_IMMUTABLE_FL) &&
-		!(ri->i_advise & FADVISE_ENCRYPT_BIT) && !ri->i_inline &&
+		!(ri->i_advise & FADVISE_ENCRYPT_BIT) &&
+		ri->i_inline == (extra ? F2FS_EXTRA_ATTR : 0) &&
 		le64_to_cpu(ri->i_size) && le64_to_cpu(ri->i_blocks) > 1;
 }
 
@@ -185,7 +193,7 @@ int f2fs_prepare_hidden_quota_identity(struct f2fs_sb_info *sbi)
 		page = get_node_page(sbi, nids[i]);
 		if (IS_ERR(page))
 			return PTR_ERR(page);
-		valid = f2fs_valid_hidden_quota_node(nids[i], F2FS_NODE(page));
+		valid = f2fs_valid_hidden_quota_node(sbi, nids[i], F2FS_NODE(page));
 		f2fs_put_page(page, 1);
 		if (!valid)
 			return -EINVAL;
@@ -224,6 +232,7 @@ static int do_read_inode(struct inode *inode)
 	struct f2fs_inode_info *fi = F2FS_I(inode);
 	struct page *node_page;
 	struct f2fs_inode *ri;
+	int extra;
 
 	/* Check if ino is within scope */
 	if (check_nid_range(sbi, inode->i_ino)) {
@@ -237,14 +246,22 @@ static int do_read_inode(struct inode *inode)
 	if (IS_ERR(node_page))
 		return PTR_ERR(node_page);
 
+	ri = F2FS_INODE(node_page);
+	extra = f2fs_raw_extra_isize(ri, f2fs_extra_attr_profile_size(sbi,
+					le32_to_cpu(sbi->raw_super->feature)));
+	if (extra < 0) {
+		f2fs_put_page(node_page, 1);
+		return extra;
+	}
 #ifdef CONFIG_QUOTA
 	if (f2fs_is_hidden_quota_inode(sbi, inode->i_ino) &&
-	    !f2fs_valid_hidden_quota_node(inode->i_ino, F2FS_NODE(node_page))) {
+	    !f2fs_valid_hidden_quota_node(sbi, inode->i_ino, F2FS_NODE(node_page))) {
 		f2fs_put_page(node_page, 1);
 		return -EINVAL;
 	}
 #endif
-	ri = F2FS_INODE(node_page);
+	/* Immutable geometry before any extent or inline/rdev interpretation. */
+	fi->i_extra_isize = extra;
 
 	inode->i_mode = le16_to_cpu(ri->i_mode);
 	i_uid_write(inode, le32_to_cpu(ri->i_uid));

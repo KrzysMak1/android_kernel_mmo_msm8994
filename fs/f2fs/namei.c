@@ -30,11 +30,16 @@ static struct inode *f2fs_new_inode(struct inode *dir, umode_t mode)
 	nid_t ino;
 	struct inode *inode;
 	bool nid_free = false;
-	int err;
+	int err, extra;
 
+	extra = f2fs_extra_attr_profile_size(sbi,
+				le32_to_cpu(sbi->raw_super->feature));
+	if (extra < 0)
+		return ERR_PTR(extra);
 	inode = new_inode(dir->i_sb);
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
+	F2FS_I(inode)->i_extra_isize = extra;
 
 	f2fs_lock_op(sbi);
 	if (!alloc_nid(sbi, &ino)) {
