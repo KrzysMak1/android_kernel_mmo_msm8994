@@ -29,6 +29,7 @@ struct x509_parse_context {
 	const void	*key;			/* Key data */
 	size_t		key_size;		/* Size of key data */
 	bool		retain_raw;
+	bool		extension_critical;
 	const void	*raw_serial;
 	size_t		raw_serial_size;
 	const void	*raw_issuer;
@@ -95,6 +96,8 @@ static struct x509_certificate *x509_cert_parse_common(const void *data,
 
 	ctx->cert = cert;
 	ctx->retain_raw = retain_raw;
+	if (retain_raw)
+		cert->raw_usage.critical_extensions = X509_RAW_CRITICAL_REPRESENTED;
 	ctx->data = (unsigned long)data;
 
 	/* Attempt to decode the certificate */
@@ -189,6 +192,37 @@ int x509_note_OID(void *context, size_t hdrlen,
 		pr_debug("Unknown OID: [%lu] %s\n",
 			 (unsigned long)value - ctx->data, buffer);
 	}
+	return 0;
+}
+
+/* Each Extension starts with its OID; DEFAULT critical is false. */
+int x509_note_extension_oid(void *context, size_t hdrlen, unsigned char tag,
+			    const void *value, size_t vlen)
+{
+	struct x509_parse_context *ctx = context;
+
+	ctx->extension_critical = false;
+	return x509_note_OID(context, hdrlen, tag, value, vlen);
+}
+
+/* This callback runs only when the optional BOOLEAN is present. */
+int x509_note_extension_critical(void *context, size_t hdrlen,
+				 unsigned char tag,
+				 const void *value, size_t vlen)
+{
+	struct x509_parse_context *ctx = context;
+
+	if (!ctx->retain_raw)
+		return 0;
+	/* DER omits the DEFAULT FALSE and represents TRUE as 0xff.
+	 * A nonrepresented form is not a usable policy representation;
+	 * retaining evidence must not change existing parser admission. */
+	if (vlen != 1 || *(const u8 *)value != 0xff) {
+		ctx->cert->raw_usage.critical_extensions =
+			X509_RAW_CRITICAL_UNREPRESENTED;
+		return 0;
+	}
+	ctx->extension_critical = true;
 	return 0;
 }
 
@@ -563,13 +597,31 @@ int x509_process_extension(void *context, size_t hdrlen,
 
 	pr_debug("Extension: %u\n", ctx->last_oid);
 
-	if (ctx->retain_raw && ctx->last_oid == OID_basicConstraints) {
-		x509_raw_note_constraints(&ctx->cert->raw_usage, v, vlen);
-		return 0;
-	}
-	if (ctx->retain_raw && ctx->last_oid == OID_keyUsage) {
-		x509_raw_note_key_usage(&ctx->cert->raw_usage, v, vlen);
-		return 0;
+	if (ctx->retain_raw) {
+		struct x509_raw_usage_evidence *e = &ctx->cert->raw_usage;
+
+		if (ctx->last_oid == OID_basicConstraints) {
+			e->basic_constraints_critical |= ctx->extension_critical;
+			x509_raw_note_constraints(e, v, vlen);
+			if (e->basic_constraints_critical &&
+			    e->basic_constraints != X509_RAW_EXTENSION_PARSED)
+				e->critical_extensions =
+					X509_RAW_CRITICAL_UNREPRESENTED;
+			return 0;
+		}
+		if (ctx->last_oid == OID_keyUsage) {
+			e->key_usage_critical |= ctx->extension_critical;
+			x509_raw_note_key_usage(e, v, vlen);
+			if (e->key_usage_critical &&
+			    e->key_usage != X509_RAW_EXTENSION_PARSED)
+				e->critical_extensions =
+					X509_RAW_CRITICAL_UNREPRESENTED;
+			return 0;
+		}
+		/* Other critical extensions do not have a represented policy
+		 * value here, including an unknown OID.  This is sticky. */
+		if (ctx->extension_critical)
+			e->critical_extensions = X509_RAW_CRITICAL_UNREPRESENTED;
 	}
 
 	if (ctx->last_oid == OID_subjectKeyIdentifier) {

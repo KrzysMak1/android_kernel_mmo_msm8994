@@ -16,6 +16,17 @@ enum x509_raw_extension_state {
 	X509_RAW_EXTENSION_UNREPRESENTED,
 };
 
+/*
+ * Aggregate status of critical-extension representation, distinct from
+ * path, purpose and validity processing.  Unknown or unsupported critical
+ * extensions prevent REPRESENTED; legacy parsing leaves UNCHECKED.
+ */
+enum x509_raw_critical_state {
+	X509_RAW_CRITICAL_UNCHECKED,
+	X509_RAW_CRITICAL_REPRESENTED,
+	X509_RAW_CRITICAL_UNREPRESENTED,
+};
+
 /* Map RFC 5280 KeyUsage bit numbering to the scalar bit positions. */
 #define X509_RAW_USAGE_DIGITAL_SIGNATURE	(1U << 0)
 #define X509_RAW_USAGE_KEY_CERT_SIGN	(1U << 5)
@@ -27,6 +38,9 @@ struct x509_raw_usage_evidence {
 	bool pathlen_present;
 	u32 pathlen;
 	u16 key_usage_bits;
+	u8 critical_extensions;
+	bool basic_constraints_critical;
+	bool key_usage_critical;
 };
 
 #endif
