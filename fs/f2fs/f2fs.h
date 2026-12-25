@@ -1112,6 +1112,7 @@ struct f2fs_sb_info {
 	spinlock_t bio_lifetime_lock;
 	wait_queue_head_t bio_lifetime_wait;
 	unsigned long bio_lifetime_count;
+	unsigned long bio_write_lifetime_count;
 #endif
 	unsigned long last_time[MAX_TIME];	/* to store time in jiffies */
 	long interval_time[MAX_TIME];		/* to store thresholds */
@@ -3462,6 +3463,7 @@ void f2fs_flush_merged_writes(struct f2fs_sb_info *sbi);
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
 void f2fs_init_bio_lifetime(struct f2fs_sb_info *sbi);
 void f2fs_wait_bio_lifetime(struct f2fs_sb_info *sbi);
+void f2fs_wait_write_bio_lifetime(struct f2fs_sb_info *sbi);
 #endif
 int f2fs_submit_page_bio(struct f2fs_io_info *fio);
 int f2fs_submit_page_write(struct f2fs_io_info *fio);

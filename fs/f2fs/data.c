@@ -74,36 +74,42 @@ static bool f2fs_bio_lifetime_selected(struct f2fs_sb_info *sbi)
 	return sbi && is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED);
 }
 
-static void f2fs_bio_lifetime_get(struct f2fs_sb_info *sbi)
+static void f2fs_bio_lifetime_get(struct f2fs_sb_info *sbi, bool write)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&sbi->bio_lifetime_lock, flags);
 	sbi->bio_lifetime_count++;
+	if (write)
+		sbi->bio_write_lifetime_count++;
 	spin_unlock_irqrestore(&sbi->bio_lifetime_lock, flags);
 }
 
-static void f2fs_bio_lifetime_put(struct f2fs_sb_info *sbi)
+static void f2fs_bio_lifetime_put(struct f2fs_sb_info *sbi, bool write)
 {
 	unsigned long flags;
+	bool write_idle = false;
 
 	if (!f2fs_bio_lifetime_selected(sbi))
 		return;
 	spin_lock_irqsave(&sbi->bio_lifetime_lock, flags);
-	if (!--sbi->bio_lifetime_count)
+	if (write)
+		write_idle = !--sbi->bio_write_lifetime_count;
+	if (!--sbi->bio_lifetime_count || write_idle)
 		wake_up_all(&sbi->bio_lifetime_wait);
 	/* The waiter must take this lock before observing zero. This is the
 	 * final access to sbi by the callback, including on the last put. */
 	spin_unlock_irqrestore(&sbi->bio_lifetime_lock, flags);
 }
 
-static bool f2fs_bio_lifetime_idle(struct f2fs_sb_info *sbi)
+static bool f2fs_bio_lifetime_idle(struct f2fs_sb_info *sbi, bool write_only)
 {
 	unsigned long flags;
 	bool idle;
 
 	spin_lock_irqsave(&sbi->bio_lifetime_lock, flags);
-	idle = !sbi->bio_lifetime_count;
+	idle = write_only ? !sbi->bio_write_lifetime_count :
+			!sbi->bio_lifetime_count;
 	spin_unlock_irqrestore(&sbi->bio_lifetime_lock, flags);
 	return idle;
 }
@@ -115,10 +121,20 @@ static bool f2fs_bio_lifetime_idle(struct f2fs_sb_info *sbi)
 void f2fs_wait_bio_lifetime(struct f2fs_sb_info *sbi)
 {
 	if (f2fs_bio_lifetime_selected(sbi))
-		wait_event(sbi->bio_lifetime_wait, f2fs_bio_lifetime_idle(sbi));
+		wait_event(sbi->bio_lifetime_wait, f2fs_bio_lifetime_idle(sbi, false));
+}
+/* Live transition: independent write submitters have been quiesced and
+ * merged writes flushed, but ordinary readers may continue. A write BIO
+ * (including dummy pages and its final status) remains owned until its
+ * actual callback's final sbi access; ordinary read owners do not delay
+ * this wait. This does not itself stop any producer. */
+void f2fs_wait_write_bio_lifetime(struct f2fs_sb_info *sbi)
+{
+	if (f2fs_bio_lifetime_selected(sbi))
+		wait_event(sbi->bio_lifetime_wait, f2fs_bio_lifetime_idle(sbi, true));
 }
 #else
-static inline void f2fs_bio_lifetime_put(struct f2fs_sb_info *sbi) { }
+static inline void f2fs_bio_lifetime_put(struct f2fs_sb_info *sbi, bool write) { }
 #endif
 
 #if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
@@ -193,7 +209,7 @@ static void f2fs_finish_post_read_bio(struct bio *bio, int err,
 		unlock_page(page);
 	}
 	bio_put(bio);
-	f2fs_bio_lifetime_put(owner);
+	f2fs_bio_lifetime_put(owner, false);
 }
 
 static void bio_post_read_processing(struct bio_post_read_ctx *ctx);
@@ -389,7 +405,7 @@ static void f2fs_read_end_io(struct bio *bio, int err)
 		unlock_page(page);
 	}
 	bio_put(bio);
-	f2fs_bio_lifetime_put(owner);
+	f2fs_bio_lifetime_put(owner, false);
 }
 
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
@@ -401,7 +417,7 @@ static void f2fs_read_owned_end_io(struct bio *bio, int err)
 
 	bio->bi_private = NULL;
 	f2fs_read_end_io(bio, err);
-	f2fs_bio_lifetime_put(owner);
+	f2fs_bio_lifetime_put(owner, false);
 }
 #endif
 
@@ -441,7 +457,7 @@ static void f2fs_write_end_io(struct bio *bio, int err)
 		wake_up(&sbi->cp_wait);
 
 	bio_put(bio);
-	f2fs_bio_lifetime_put(sbi);
+	f2fs_bio_lifetime_put(sbi, true);
 }
 
 /*
@@ -562,7 +578,7 @@ submit_io:
 		}
 		/* Real acquisition only at submission, after all preparation.
 		 * Synchronous completion may run before submit_bio returns. */
-		f2fs_bio_lifetime_get(sbi);
+		f2fs_bio_lifetime_get(sbi, !is_read_io(bio_op(bio)));
 	}
 #endif
 	submit_bio(bio_op(bio), bio);
