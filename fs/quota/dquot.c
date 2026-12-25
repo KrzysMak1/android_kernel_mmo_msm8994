@@ -2552,6 +2552,20 @@ EXPORT_SYMBOL(dquot_quota_off);
  */
 
 /*
+ * A checked fresh sysfile slot has no loaded/suspended type, file or ops.
+ * Normal quota-off has already released its format/private ownership, but
+ * leaves some inactive info fields behind. Never free those stale values.
+ * On the preactivation V1 error path no private owner has been acquired.
+ */
+static void dquot_reset_checked_sysfile_slot(struct quota_info *dqopt, int type)
+{
+	lockdep_assert_held(&dqopt->dqonoff_mutex);
+	dqopt->ops[type] = NULL;
+	memset(&dqopt->info[type], 0, sizeof(dqopt->info[type]));
+	INIT_LIST_HEAD(&dqopt->info[type].dqi_dirty_list);
+}
+
+/*
  * Helper function to turn quotas on when we already have the inode of
  * quota file and no quota information is loaded.
  */
@@ -2618,10 +2632,13 @@ static int vfs_load_quota_inode_common(struct inode *inode, int type,
 			error = -EINVAL;
 			goto out_lock;
 		}
-		/* Do not mix existing external or suspended quota files. */
+		/* Every occupied slot must already have a complete active owner. */
 		for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
-			if ((sb_has_quota_loaded(sb, cnt) || dqopt->files[cnt]) &&
+			if ((sb_has_quota_loaded(sb, cnt) ||
+			     sb_has_quota_suspended(sb, cnt) || dqopt->files[cnt] ||
+			     dqopt->ops[cnt]) &&
 			    (!sb_has_quota_active(sb, cnt) || !dqopt->files[cnt] ||
+			     !dqopt->ops[cnt] || !dqopt->info[cnt].dqi_format ||
 			     !(dqopt->info[cnt].dqi_flags & DQF_SYS_FILE))) {
 				error = -EBUSY;
 				goto out_lock;
@@ -2629,10 +2646,13 @@ static int vfs_load_quota_inode_common(struct inode *inode, int type,
 		}
 	}
 	if (sb_has_quota_loaded(sb, type) ||
-	    (checked && (sb_has_quota_suspended(sb, type) || dqopt->files[type]))) {
+	    (checked && (sb_has_quota_suspended(sb, type) || dqopt->files[type] ||
+			 dqopt->ops[type]))) {
 		error = -EBUSY;
 		goto out_lock;
 	}
+	if (checked)
+		dquot_reset_checked_sysfile_slot(dqopt, type);
 
 	if (!(dqopt->flags & DQUOT_QUOTA_SYS_FILE)) {
 		/* We don't want quota and atime on quota files (deadlocks
@@ -2694,6 +2714,11 @@ static int vfs_load_quota_inode_common(struct inode *inode, int type,
 	return 0;
 
 out_file_init:
+	/* V1 read_file_info returns errors before acquiring private ownership.
+	 * The local format/inode refs are still released exactly once below.
+	 */
+	if (checked)
+		dquot_reset_checked_sysfile_slot(dqopt, type);
 	dqopt->files[type] = NULL;
 	iput(inode);
 out_lock:
@@ -2727,9 +2752,11 @@ static int vfs_load_quota_inode(struct inode *inode, int type, int format_id,
 int dquot_enable_sysfile_checked(struct inode *inode, int type, int format_id,
 				unsigned int flags)
 {
-	if ((type != USRQUOTA && type != GRPQUOTA &&
+	/* The checked fresh-slot ownership contract is qualified for V1. */
+	if (format_id != QFMT_VFS_V1 ||
+	    (type != USRQUOTA && type != GRPQUOTA &&
 	     (type != PRJQUOTA || !inode->i_sb->dq_op ||
-	      !inode->i_sb->dq_op->get_projid || format_id != QFMT_VFS_V1)) ||
+	      !inode->i_sb->dq_op->get_projid)) ||
 	    !(flags & DQUOT_USAGE_ENABLED) ||
 	    (flags & ~(DQUOT_USAGE_ENABLED | DQUOT_LIMITS_ENABLED)))
 		return -EINVAL;
