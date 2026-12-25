@@ -50,19 +50,21 @@ int erofs_pcpubuf_growsize(unsigned int nrpages)
 	static DEFINE_MUTEX(pcb_resize_mutex);
 	static unsigned int pcb_nrpages;
 	LIST_HEAD(pagepool);
-	int delta, cpu, ret, i;
+	int cpu, ret, i;
 
 	mutex_lock(&pcb_resize_mutex);
-	delta = nrpages - pcb_nrpages;
 	ret = 0;
 	/* avoid shrinking pcpubuf, since no idea how many fses rely on */
-	if (delta <= 0)
+	if (nrpages <= pcb_nrpages)
 		goto out;
 
 	for_each_possible_cpu(cpu) {
 		struct erofs_pcpubuf *pcb = &per_cpu(erofs_pcb, cpu);
 		struct page **pages, **oldpages;
 		void *ptr, *old_ptr;
+
+		if (pcb->nrpages >= nrpages)
+			continue;
 
 		pages = kmalloc_array(nrpages, sizeof(*pages), GFP_KERNEL);
 		if (!pages) {
@@ -107,7 +109,8 @@ free_pagearray:
 		if (ret)
 			break;
 	}
-	pcb_nrpages = nrpages;
+	if (!ret)
+		pcb_nrpages = nrpages;
 	put_pages_list(&pagepool);
 out:
 	mutex_unlock(&pcb_resize_mutex);
