@@ -23,6 +23,9 @@
 #include <linux/mm.h>
 #include <linux/memcontrol.h>
 #include <linux/cleancache.h>
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+#include <linux/cpumask.h>
+#endif
 
 #include "f2fs.h"
 #include "node.h"
@@ -116,14 +119,20 @@ static void decrypt_work(struct work_struct *work)
 {
 	struct bio_post_read_ctx *ctx =
 		container_of(work, struct bio_post_read_ctx, work);
+	struct bio *bio = ctx->bio;
 	struct bio_vec *bv;
 	int i;
 
-	/* This successful read starts a new post-read operation. */
-	bio_for_each_segment_all(bv, ctx->bio, i)
+	/* Decryption is the final post-read step in this driver. The BIO
+	 * still owns all locked pages, but no later step needs its context.
+	 * Return it before the cipher allocates requests; the worker's tail
+	 * is still covered by the per-mount queue lifetime.
+	 */
+	f2fs_release_read_ctx(bio);
+	bio_for_each_segment_all(bv, bio, i)
 		ClearPageError(bv->bv_page);
-	fscrypt_decrypt_bio(ctx->bio);
-	bio_post_read_processing(ctx);
+	fscrypt_decrypt_bio(bio);
+	f2fs_finish_post_read_bio(bio, 0);
 }
 
 static void bio_post_read_processing(struct bio_post_read_ctx *ctx)
@@ -174,8 +183,14 @@ void f2fs_destroy_post_read_processing(void)
 /* A filesystem-owned queue permits draining all callbacks before unmount. */
 int f2fs_init_post_read_wq(struct f2fs_sb_info *sbi)
 {
-	/* The legacy encryption policy setter does not require the super bit. */
-	sbi->post_read_wq = alloc_workqueue("f2fs_post_read_wq", WQ_HIGHPRI, 0);
+	/* The legacy encryption policy setter does not require the super bit.
+	 * Read completion releases page locks and mempool contexts that can
+	 * be needed for reclaim. Reserve a rescuer and distribute software
+	 * decryption as in the modern F2FS post-read queue.
+	 */
+	sbi->post_read_wq = alloc_workqueue("f2fs_post_read_wq",
+			WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM,
+			num_online_cpus());
 	return sbi->post_read_wq ? 0 : -ENOMEM;
 }
 
