@@ -18,6 +18,10 @@
 #ifndef __XFS_FS_H__
 #define __XFS_FS_H__
 
+#ifdef __KERNEL__
+#include <uapi/linux/fs.h>
+#endif
+
 /*
  * SGI's XFS filesystem's major stuff (constants, structures)
  */
@@ -38,7 +42,7 @@ struct dioattr {
 /*
  * Structure for XFS_IOC_FSGETXATTR[A] and XFS_IOC_FSSETXATTR.
  */
-#ifndef HAVE_FSXATTR
+#if !defined(HAVE_FSXATTR) && !defined(FS_IOC_FSGETXATTR)
 struct fsxattr {
 	__u32		fsx_xflags;	/* xflags field value (get/set) */
 	__u32		fsx_extsize;	/* extsize field value (get/set)*/
