@@ -593,7 +593,7 @@ static void f2fs_put_super(struct super_block *sb)
 		struct cp_control cpc = {
 			.reason = CP_UMOUNT,
 		};
-		write_checkpoint(sbi, &cpc);
+		write_checkpoint_locked(sbi, &cpc);
 	}
 
 	/* be sure to wait for any on-going discard commands */
@@ -603,7 +603,7 @@ static void f2fs_put_super(struct super_block *sb)
 		struct cp_control cpc = {
 			.reason = CP_UMOUNT | CP_TRIMMED,
 		};
-		write_checkpoint(sbi, &cpc);
+		write_checkpoint_locked(sbi, &cpc);
 	}
 
 	/* write_checkpoint can update stat informaion */
@@ -650,7 +650,12 @@ static void f2fs_put_super(struct super_block *sb)
 	kfree(sbi);
 }
 
+#ifdef CONFIG_QUOTA
+static int f2fs_sync_fs_common(struct super_block *sb, int sync,
+					bool quota_locked)
+#else
 int f2fs_sync_fs(struct super_block *sb, int sync)
+#endif
 {
 	struct f2fs_sb_info *sbi = F2FS_SB(sb);
 	int err = 0;
@@ -666,13 +671,33 @@ int f2fs_sync_fs(struct super_block *sb, int sync)
 		cpc.reason = __get_cp_reason(sbi);
 
 		mutex_lock(&sbi->gc_mutex);
+#ifdef CONFIG_QUOTA
+		err = quota_locked ? write_checkpoint_locked(sbi, &cpc) :
+					write_checkpoint(sbi, &cpc);
+#else
 		err = write_checkpoint(sbi, &cpc);
+#endif
 		mutex_unlock(&sbi->gc_mutex);
 	}
 	f2fs_trace_ios(NULL, 1);
 
 	return err;
 }
+
+#ifdef CONFIG_QUOTA
+int f2fs_sync_fs(struct super_block *sb, int sync)
+{
+	return f2fs_sync_fs_common(sb, sync, false);
+}
+
+/* The VFS sync_fs callback and remount caller hold s_umount. */
+static int f2fs_sync_fs_locked(struct super_block *sb, int sync)
+{
+	return f2fs_sync_fs_common(sb, sync, true);
+}
+#else
+#define f2fs_sync_fs_locked f2fs_sync_fs
+#endif
 
 static int f2fs_freeze(struct super_block *sb)
 {
@@ -930,7 +955,7 @@ static int f2fs_remount(struct super_block *sb, int *flags, char *data)
 
 		set_sbi_flag(sbi, SBI_IS_DIRTY);
 		set_sbi_flag(sbi, SBI_IS_CLOSE);
-		f2fs_sync_fs(sb, 1);
+		f2fs_sync_fs_locked(sb, 1);
 		clear_sbi_flag(sbi, SBI_IS_CLOSE);
 	}
 
@@ -1391,7 +1416,7 @@ static struct super_operations f2fs_sops = {
 #endif
 	.evict_inode	= f2fs_evict_inode,
 	.put_super	= f2fs_put_super,
-	.sync_fs	= f2fs_sync_fs,
+	.sync_fs	= f2fs_sync_fs_locked,
 	.freeze_fs	= f2fs_freeze,
 	.unfreeze_fs	= f2fs_unfreeze,
 	.statfs		= f2fs_statfs,
