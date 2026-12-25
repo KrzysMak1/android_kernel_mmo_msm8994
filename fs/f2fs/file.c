@@ -805,9 +805,7 @@ int f2fs_setattr(struct dentry *dentry, struct iattr *attr)
 		 */
 #ifdef CONFIG_QUOTA
 		if (f2fs_use_hidden_quota_accounting(inode)) {
-			f2fs_lock_op(F2FS_I_SB(inode));
 			err = f2fs_transfer_hidden_quota(inode, attr);
-			f2fs_unlock_op(F2FS_I_SB(inode));
 		} else
 #endif
 			err = dquot_transfer(inode, attr);
