@@ -2465,6 +2465,10 @@ int f2fs_inode_dirtied(struct inode *inode, bool sync);
 void f2fs_inode_synced(struct inode *inode);
 int f2fs_commit_super(struct f2fs_sb_info *sbi, bool recover);
 int f2fs_sync_fs(struct super_block *sb, int sync);
+#ifdef CONFIG_QUOTA
+struct inode *f2fs_grab_active_hidden_quota_inode(struct f2fs_sb_info *sbi,
+						int type);
+#endif
 extern __printf(3, 4)
 void f2fs_msg(struct super_block *sb, const char *level, const char *fmt, ...);
 int sanity_check_ckpt(struct f2fs_sb_info *sbi);
