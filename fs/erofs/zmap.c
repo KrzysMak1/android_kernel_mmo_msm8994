@@ -656,6 +656,9 @@ static int z_erofs_do_map_blocks(struct inode *inode,
 			EROFS_MAP_FULL_MAPPED;
 		goto unmap_out;
 	}
+	/* A physical extent must not decode over the logical end of file. */
+	if (end > inode->i_size)
+		end = inode->i_size;
 	map->m_llen = end - map->m_la;
 	map->m_pa = blknr_to_addr(m.pblk);
 	map->m_flags |= EROFS_MAP_MAPPED;
