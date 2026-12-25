@@ -624,6 +624,10 @@ static void f2fs_put_super(struct super_block *sb)
 	iput(sbi->node_inode);
 	iput(sbi->meta_inode);
 
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+	/* All file pages are evicted; drain callbacks before releasing mount state. */
+	f2fs_destroy_post_read_wq(sbi);
+#endif
 	/* destroy f2fs internal modules */
 	destroy_node_manager(sbi);
 	destroy_segment_manager(sbi);
@@ -1908,6 +1912,11 @@ try_onemore:
 	sb->s_fs_info = sbi;
 	sbi->raw_super = raw_super;
 
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+	err = f2fs_init_post_read_wq(sbi);
+	if (err)
+		goto free_sb_buf;
+#endif
 	/*
 	 * The BLKZONED feature indicates that the drive was formatted with
 	 * zone alignment optimization. This is optional for host-aware
@@ -2198,6 +2207,10 @@ free_node_inode:
 	mutex_unlock(&sbi->umount_mutex);
 	f2fs_destroy_stats(sbi);
 free_nm:
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+	/* Recovery inodes have been released before disposing managers. */
+	f2fs_destroy_post_read_wq(sbi);
+#endif
 	destroy_node_manager(sbi);
 free_sm:
 	destroy_segment_manager(sbi);
@@ -2216,8 +2229,14 @@ free_options:
 	destroy_percpu_info(sbi);
 	kfree(options);
 free_sb_buf:
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+	f2fs_destroy_post_read_wq(sbi);
+#endif
 	kfree(raw_super);
 free_sbi:
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+	f2fs_destroy_post_read_wq(sbi);
+#endif
 	if (sbi->s_chksum_driver)
 		crypto_free_shash(sbi->s_chksum_driver);
 	kfree(sbi);
@@ -2300,20 +2319,30 @@ static int __init init_f2fs_fs(void)
 	if (err)
 		goto free_extent_cache;
 
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+	err = f2fs_init_post_read_processing();
+	if (err)
+		goto free_sysfs;
+#endif
 	register_shrinker(&f2fs_shrinker_info);
 
-	err = register_filesystem(&f2fs_fs_type);
-	if (err)
-		goto free_shrinker;
 	err = f2fs_create_root_stats();
 	if (err)
-		goto free_filesystem;
+		goto free_shrinker;
+	/* Publish the filesystem only after its complete init can succeed. */
+	err = register_filesystem(&f2fs_fs_type);
+	if (err)
+		goto free_root_stats;
 	return 0;
 
-free_filesystem:
-	unregister_filesystem(&f2fs_fs_type);
+free_root_stats:
+	f2fs_destroy_root_stats();
 free_shrinker:
 	unregister_shrinker(&f2fs_shrinker_info);
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+	f2fs_destroy_post_read_processing();
+free_sysfs:
+#endif
 	f2fs_unregister_sysfs();
 free_extent_cache:
 	destroy_extent_cache();
@@ -2331,8 +2360,11 @@ fail:
 
 static void __exit exit_f2fs_fs(void)
 {
-	f2fs_destroy_root_stats();
 	unregister_filesystem(&f2fs_fs_type);
+	f2fs_destroy_root_stats();
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+	f2fs_destroy_post_read_processing();
+#endif
 	unregister_shrinker(&f2fs_shrinker_info);
 	f2fs_unregister_sysfs();
 	destroy_extent_cache();

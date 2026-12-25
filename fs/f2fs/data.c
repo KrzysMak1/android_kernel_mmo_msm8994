@@ -50,6 +50,140 @@ static bool __is_cp_guaranteed(struct page *page)
 	return false;
 }
 
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+#define NUM_PREALLOC_POST_READ_CTXS 128
+static struct kmem_cache *bio_post_read_ctx_cache;
+static mempool_t *bio_post_read_ctx_pool;
+
+enum bio_post_read_step {
+	STEP_INITIAL = 0,
+	STEP_DECRYPT,
+};
+
+struct bio_post_read_ctx {
+	struct bio *bio;
+	struct work_struct work;
+	struct workqueue_struct *wq;
+	unsigned int cur_step;
+	unsigned int enabled_steps;
+};
+
+/* Release the post-read context before publishing any page. */
+static void f2fs_release_read_ctx(struct bio *bio)
+{
+	struct bio_post_read_ctx *ctx = bio->bi_private;
+
+	bio->bi_private = NULL;
+	if (ctx)
+		mempool_free(ctx, bio_post_read_ctx_pool);
+}
+
+/* The read BIO owns its post-read context until completion or abandonment. */
+static void f2fs_free_read_bio(struct bio *bio)
+{
+	f2fs_release_read_ctx(bio);
+	bio_put(bio);
+}
+
+static void f2fs_finish_post_read_bio(struct bio *bio, int err)
+{
+	struct bio_vec *bv;
+	int i;
+
+	/* The per-mount workqueue drains the rest of this callback at unmount. */
+	f2fs_release_read_ctx(bio);
+	bio_for_each_segment_all(bv, bio, i) {
+		struct page *page = bv->bv_page;
+
+		if (err || PageError(page)) {
+			ClearPageUptodate(page);
+			SetPageError(page);
+		} else {
+			SetPageUptodate(page);
+		}
+		unlock_page(page);
+	}
+	bio_put(bio);
+}
+
+static void bio_post_read_processing(struct bio_post_read_ctx *ctx);
+
+static void decrypt_work(struct work_struct *work)
+{
+	struct bio_post_read_ctx *ctx =
+		container_of(work, struct bio_post_read_ctx, work);
+	struct bio_vec *bv;
+	int i;
+
+	/* This successful read starts a new post-read operation. */
+	bio_for_each_segment_all(bv, ctx->bio, i)
+		ClearPageError(bv->bv_page);
+	fscrypt_decrypt_bio(ctx->bio);
+	bio_post_read_processing(ctx);
+}
+
+static void bio_post_read_processing(struct bio_post_read_ctx *ctx)
+{
+	switch (++ctx->cur_step) {
+	case STEP_DECRYPT:
+		if (ctx->enabled_steps & (1 << STEP_DECRYPT)) {
+			INIT_WORK(&ctx->work, decrypt_work);
+			queue_work(ctx->wq, &ctx->work);
+			return;
+		}
+		ctx->cur_step++;
+		/* fall through */
+	default:
+		f2fs_finish_post_read_bio(ctx->bio, 0);
+	}
+}
+
+static void f2fs_post_read_end_io(struct bio *bio)
+{
+	struct bio_post_read_ctx *ctx = bio->bi_private;
+
+	ctx->cur_step = STEP_INITIAL;
+	bio_post_read_processing(ctx);
+}
+
+int __init f2fs_init_post_read_processing(void)
+{
+	bio_post_read_ctx_cache = KMEM_CACHE(bio_post_read_ctx, 0);
+	if (!bio_post_read_ctx_cache)
+		return -ENOMEM;
+	bio_post_read_ctx_pool = mempool_create_slab_pool(
+		NUM_PREALLOC_POST_READ_CTXS, bio_post_read_ctx_cache);
+	if (!bio_post_read_ctx_pool) {
+		kmem_cache_destroy(bio_post_read_ctx_cache);
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+/* Also used by init unwind; must not reside in discarded __exit text. */
+void f2fs_destroy_post_read_processing(void)
+{
+	mempool_destroy(bio_post_read_ctx_pool);
+	kmem_cache_destroy(bio_post_read_ctx_cache);
+}
+
+/* A filesystem-owned queue permits draining all callbacks before unmount. */
+int f2fs_init_post_read_wq(struct f2fs_sb_info *sbi)
+{
+	/* The legacy encryption policy setter does not require the super bit. */
+	sbi->post_read_wq = alloc_workqueue("f2fs_post_read_wq", WQ_HIGHPRI, 0);
+	return sbi->post_read_wq ? 0 : -ENOMEM;
+}
+
+void f2fs_destroy_post_read_wq(struct f2fs_sb_info *sbi)
+{
+	if (sbi->post_read_wq) {
+		destroy_workqueue(sbi->post_read_wq);
+		sbi->post_read_wq = NULL;
+	}
+}
+#endif
+
 static void f2fs_read_end_io(struct bio *bio, int err)
 {
 	struct bio_vec *bvec;
@@ -62,14 +196,16 @@ static void f2fs_read_end_io(struct bio *bio, int err)
 	}
 #endif
 
-	if (f2fs_bio_encrypted(bio)) {
-		if (err) {
-			fscrypt_release_ctx(bio->bi_private);
-		} else {
-			fscrypt_decrypt_bio_pages(bio->bi_private, bio);
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+	if (bio->bi_private) {
+		if (!err) {
+			f2fs_post_read_end_io(bio);
 			return;
 		}
+		/* Preserve the legacy direct completion with no live new context. */
+		f2fs_release_read_ctx(bio);
 	}
+#endif
 
 	bio_for_each_segment_all(bvec, bio, i) {
 		struct page *page = bvec->bv_page;
@@ -1146,27 +1282,44 @@ static struct bio *f2fs_grab_bio(struct inode *inode, block_t blkaddr,
 				 unsigned nr_pages)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
-	struct fscrypt_ctx *ctx = NULL;
 	struct bio *bio;
+	bool encrypted = f2fs_encrypted_inode(inode) && S_ISREG(inode->i_mode);
 
-	if (f2fs_encrypted_inode(inode) && S_ISREG(inode->i_mode)) {
-		ctx = fscrypt_get_ctx(inode, GFP_NOFS);
-		if (IS_ERR(ctx))
-			return ERR_CAST(ctx);
+	if (encrypted) {
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+		if (!fscrypt_has_encryption_key(inode))
+			return ERR_PTR(-ENOKEY);
+		if (!sbi->post_read_wq)
+			return ERR_PTR(-EOPNOTSUPP);
 
 		/* wait the page to be moved by cleaning */
 		f2fs_wait_on_encrypted_page_writeback(sbi, blkaddr);
+#else
+		return ERR_PTR(-EOPNOTSUPP);
+#endif
 	}
 
 	bio = bio_alloc(GFP_KERNEL, min_t(int, nr_pages, BIO_MAX_PAGES));
-	if (!bio) {
-		if (ctx)
-			fscrypt_release_ctx(ctx);
+	if (!bio)
 		return ERR_PTR(-ENOMEM);
-	}
 	f2fs_target_device(sbi, blkaddr, bio);
 	bio->bi_end_io = f2fs_read_end_io;
-	bio->bi_private = ctx;
+	bio->bi_private = NULL;
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+	if (encrypted) {
+		struct bio_post_read_ctx *ctx;
+
+		ctx = mempool_alloc(bio_post_read_ctx_pool, GFP_NOFS);
+		if (!ctx) {
+			bio_put(bio);
+			return ERR_PTR(-ENOMEM);
+		}
+		ctx->bio = bio;
+		ctx->wq = sbi->post_read_wq;
+		ctx->enabled_steps = 1 << STEP_DECRYPT;
+		bio->bi_private = ctx;
+	}
+#endif
 
 	return bio;
 }
@@ -1981,7 +2134,11 @@ repeat:
 		}
 		bio->bi_rw = READ_SYNC;
 		if (bio_add_page(bio, page, PAGE_SIZE, 0) < PAGE_SIZE) {
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+			f2fs_free_read_bio(bio);
+#else
 			bio_put(bio);
+#endif
 			err = -EFAULT;
 			goto fail;
 		}

@@ -1032,6 +1032,9 @@ struct f2fs_sb_info {
 						/* bio ordering for NODE/DATA */
 	int write_io_size_bits;			/* Write IO size bits */
 	mempool_t *write_io_dummy;		/* Dummy pages */
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+	struct workqueue_struct *post_read_wq;	/* owned by this mount */
+#endif
 
 	/* for checkpoint */
 	struct f2fs_checkpoint *ckpt;		/* raw checkpoint pointer */
@@ -2911,10 +2914,12 @@ static inline void f2fs_set_encrypted_inode(struct inode *inode)
 #endif
 }
 
-static inline bool f2fs_bio_encrypted(struct bio *bio)
-{
-	return bio->bi_private != NULL;
-}
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+int f2fs_init_post_read_processing(void);
+void f2fs_destroy_post_read_processing(void);
+int f2fs_init_post_read_wq(struct f2fs_sb_info *sbi);
+void f2fs_destroy_post_read_wq(struct f2fs_sb_info *sbi);
+#endif
 
 static inline int f2fs_sb_has_crypto(struct super_block *sb)
 {
