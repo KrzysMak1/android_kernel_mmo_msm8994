@@ -107,6 +107,13 @@ static int init_inode_xattrs(struct inode *inode)
 
 	ih = (struct erofs_xattr_ibody_header *)(it.kaddr + it.ofs);
 
+	/* The shared index array belongs to this inode's xattr body. */
+	if (sizeof(*ih) + sizeof(__le32) * ih->h_shared_count >
+	    vi->xattr_isize) {
+		xattr_iter_end(&it, atomic_map);
+		ret = -EFSCORRUPTED;
+		goto out_unlock;
+	}
 	vi->xattr_shared_count = ih->h_shared_count;
 	vi->xattr_shared_xattrs = kmalloc_array(vi->xattr_shared_count,
 						sizeof(uint), GFP_KERNEL);
@@ -751,6 +758,11 @@ struct posix_acl *erofs_get_acl(struct inode *inode, int type)
 		return ERR_PTR(-EINVAL);
 	}
 
+	/* Linux 3.10's VFS expects the filesystem to maintain this cache. */
+	acl = get_cached_acl(inode, type);
+	if (acl != ACL_NOT_CACHED)
+		return acl;
+
 	rc = erofs_getxattr(inode, prefix, "", NULL, 0);
 	if (rc > 0) {
 		value = kmalloc(rc, GFP_KERNEL);
@@ -766,6 +778,8 @@ struct posix_acl *erofs_get_acl(struct inode *inode, int type)
 	else
 		acl = posix_acl_from_xattr(&init_user_ns, value, rc);
 	kfree(value);
+	if (!IS_ERR(acl))
+		set_cached_acl(inode, type, acl);
 	return acl;
 }
 #endif
