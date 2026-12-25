@@ -227,7 +227,11 @@ out:
 	return err;
 }
 
+#ifdef CONFIG_QUOTA
+static struct dentry *f2fs_get_parent_common(struct dentry *child)
+#else
 struct dentry *f2fs_get_parent(struct dentry *child)
+#endif
 {
 	struct qstr dotdot = QSTR_INIT("..", 2);
 	struct page *page;
@@ -239,6 +243,20 @@ struct dentry *f2fs_get_parent(struct dentry *child)
 	}
 	return d_obtain_alias(f2fs_iget(child->d_sb, ino));
 }
+
+#ifdef CONFIG_QUOTA
+struct dentry *f2fs_get_parent(struct dentry *child)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(child->d_sb);
+	struct dentry *parent;
+
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return ERR_PTR(-EAGAIN);
+	parent = f2fs_get_parent_common(child);
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return parent;
+}
+#endif
 
 static int __recover_dot_dentries(struct inode *dir, nid_t pino)
 {
@@ -290,8 +308,13 @@ out:
 	return err;
 }
 
+#ifdef CONFIG_QUOTA
+static struct dentry *f2fs_lookup_common(struct inode *dir, struct dentry *dentry,
+		unsigned int flags)
+#else
 static struct dentry *f2fs_lookup(struct inode *dir, struct dentry *dentry,
 		unsigned int flags)
+#endif
 {
 	struct inode *inode = NULL;
 	struct f2fs_dir_entry *de;
@@ -359,6 +382,22 @@ err_out:
 	iput(inode);
 	return ERR_PTR(err);
 }
+
+#ifdef CONFIG_QUOTA
+/* Includes inline dot recovery, not just the initial iget. */
+static struct dentry *f2fs_lookup(struct inode *dir, struct dentry *dentry,
+		unsigned int flags)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(dir);
+	struct dentry *result;
+
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return ERR_PTR(-EAGAIN);
+	result = f2fs_lookup_common(dir, dentry, flags);
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return result;
+}
+#endif
 
 static int f2fs_unlink(struct inode *dir, struct dentry *dentry)
 {

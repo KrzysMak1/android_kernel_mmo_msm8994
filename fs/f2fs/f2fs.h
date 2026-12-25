@@ -1179,6 +1179,8 @@ struct f2fs_sb_info {
 	atomic_t hidden_quota_dirty_pages;
 	/* Future checkpoint only takes the writer with a trylock. */
 	struct rw_semaphore hidden_quota_sem;
+	/* Serialize ordinary nominally read-only paths which can dirty metadata. */
+	struct rw_semaphore hidden_quota_lifecycle_sem;
 #endif
 };
 
@@ -1430,6 +1432,25 @@ static inline bool f2fs_has_hidden_quota_identity(struct f2fs_sb_info *sbi)
 {
 	return sbi->hidden_quota_nid[USRQUOTA] &&
 		sbi->hidden_quota_nid[GRPQUOTA];
+}
+
+/*
+ * Identity is immutable once the initial mount prepares it. Only these
+ * ordinary VFS paths take the reader; an exclusive remount owner must use
+ * a trylock for the writer under s_umount. Neither is a substitute for
+ * mount writer exclusion or for stopping filesystem workers.
+ */
+static inline bool f2fs_hidden_quota_lifecycle_tryget(struct f2fs_sb_info *sbi)
+{
+	if (!f2fs_has_hidden_quota_identity(sbi))
+		return true;
+	return down_read_trylock(&sbi->hidden_quota_lifecycle_sem);
+}
+
+static inline void f2fs_hidden_quota_lifecycle_put(struct f2fs_sb_info *sbi)
+{
+	if (f2fs_has_hidden_quota_identity(sbi))
+		up_read(&sbi->hidden_quota_lifecycle_sem);
 }
 
 static inline void f2fs_hidden_quota_mark_pending(struct f2fs_sb_info *sbi)

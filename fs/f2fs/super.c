@@ -2200,8 +2200,13 @@ static const struct fscrypt_operations f2fs_cryptops = {
 };
 #endif
 
+#ifdef CONFIG_QUOTA
+static struct inode *f2fs_nfs_get_inode_common(struct super_block *sb,
+		u64 ino, u32 generation)
+#else
 static struct inode *f2fs_nfs_get_inode(struct super_block *sb,
 		u64 ino, u32 generation)
+#endif
 {
 	struct f2fs_sb_info *sbi = F2FS_SB(sb);
 	struct inode *inode;
@@ -2224,6 +2229,21 @@ static struct inode *f2fs_nfs_get_inode(struct super_block *sb,
 	}
 	return inode;
 }
+
+#ifdef CONFIG_QUOTA
+static struct inode *f2fs_nfs_get_inode(struct super_block *sb,
+		u64 ino, u32 generation)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+	struct inode *inode;
+
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return ERR_PTR(-EAGAIN);
+	inode = f2fs_nfs_get_inode_common(sb, ino, generation);
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return inode;
+}
+#endif
 
 static struct dentry *f2fs_fh_to_dentry(struct super_block *sb, struct fid *fid,
 		int fh_len, int fh_type)
@@ -2548,6 +2568,7 @@ static void init_sb_info(struct f2fs_sb_info *sbi)
 #ifdef CONFIG_QUOTA
 	atomic_set(&sbi->hidden_quota_dirty_pages, 0);
 	init_rwsem(&sbi->hidden_quota_sem);
+	init_rwsem(&sbi->hidden_quota_lifecycle_sem);
 #endif
 
 	atomic_set(&sbi->wb_sync_req, 0);

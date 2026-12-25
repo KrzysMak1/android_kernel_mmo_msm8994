@@ -297,7 +297,19 @@ out:
 
 int f2fs_sync_file(struct file *file, loff_t start, loff_t end, int datasync)
 {
+#ifdef CONFIG_QUOTA
+	struct f2fs_sb_info *sbi = F2FS_I_SB(file->f_mapping->host);
+	int ret;
+
+	/* fsync on a read-only fd holds no mount writer reference. */
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return -EAGAIN;
+	ret = f2fs_do_sync_file(file, start, end, datasync, false);
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return ret;
+#else
 	return f2fs_do_sync_file(file, start, end, datasync, false);
+#endif
 }
 
 static pgoff_t __get_first_dirty_index(struct address_space *mapping,
@@ -446,7 +458,11 @@ static loff_t f2fs_llseek(struct file *file, loff_t offset, int whence)
 	return -EINVAL;
 }
 
+#ifdef CONFIG_QUOTA
+static int f2fs_file_mmap_common(struct file *file, struct vm_area_struct *vma)
+#else
 static int f2fs_file_mmap(struct file *file, struct vm_area_struct *vma)
+#endif
 {
 	struct inode *inode = file_inode(file);
 	int err;
@@ -460,6 +476,21 @@ static int f2fs_file_mmap(struct file *file, struct vm_area_struct *vma)
 	vma->vm_ops = &f2fs_file_vm_ops;
 	return 0;
 }
+
+#ifdef CONFIG_QUOTA
+/* Inline conversion can allocate even for an ordinary read-only mmap. */
+static int f2fs_file_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(file_inode(file));
+	int ret;
+
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return -EAGAIN;
+	ret = f2fs_file_mmap_common(file, vma);
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return ret;
+}
+#endif
 
 static int f2fs_file_open(struct inode *inode, struct file *filp)
 {
