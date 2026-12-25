@@ -521,6 +521,7 @@ key_ref_t keyring_search(key_ref_t keyring,
 }
 EXPORT_SYMBOL(keyring_search);
 
+#ifdef CONFIG_X509_RAW_KEY_PAYLOAD
 /**
  * keyring_search_asymmetric_match - Search by typed asymmetric identity
  * @keyring: held permission-bearing reference to the root keyring
@@ -663,6 +664,7 @@ out:
 	return result;
 }
 EXPORT_SYMBOL_GPL(keyring_search_sealed_asymmetric_direct);
+#endif /* CONFIG_X509_RAW_KEY_PAYLOAD */
 
 
 /*

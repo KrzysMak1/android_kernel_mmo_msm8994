@@ -287,6 +287,7 @@ extern key_ref_t keyring_search(key_ref_t keyring,
 				struct key_type *type,
 				const char *description);
 
+#ifdef CONFIG_X509_RAW_KEY_PAYLOAD
 /* Asymmetric typed search: caller holds the registered type and keyring ref. */
 extern key_ref_t keyring_search_asymmetric_match(key_ref_t keyring,
 					struct key_type *type,
@@ -300,6 +301,7 @@ extern key_ref_t keyring_search_sealed_asymmetric_direct(key_ref_t keyring,
 					int (*match)(const struct key *,
 						     const void *));
 extern int key_ref_validate_search(key_ref_t key_ref);
+#endif /* CONFIG_X509_RAW_KEY_PAYLOAD */
 
 extern int keyring_add_key(struct key *keyring,
 			   struct key *key);
