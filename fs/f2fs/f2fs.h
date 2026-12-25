@@ -1646,6 +1646,7 @@ static inline int f2fs_initialize_dquot(struct inode *inode)
  */
 #ifdef CONFIG_QUOTA
 int f2fs_transfer_hidden_quota(struct inode *inode, struct iattr *attr);
+int f2fs_transfer_hidden_quota_por(struct inode *inode, struct iattr *attr);
 #endif
 
 static inline void disable_nat_bits(struct f2fs_sb_info *sbi, bool lock)

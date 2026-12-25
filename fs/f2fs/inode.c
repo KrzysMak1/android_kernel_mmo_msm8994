@@ -503,11 +503,40 @@ int f2fs_write_inode(struct inode *inode, struct writeback_control *wbc)
 
 #ifdef CONFIG_QUOTA
 /*
- * Called under the operation lock for ordinary setattr, or during exclusive
- * POR. Keep the inode owner and the already transferred quota references
+ * Ordinary setattr acquires prepared quota references outside the operation
+ * lock. Keep the inode owner and already transferred quota references
  * coherent before later fallible metadata changes.
  */
 int f2fs_transfer_hidden_quota(struct inode *inode, struct iattr *attr)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	struct dquot *prepared[MAXQUOTAS] = {};
+	unsigned int mask = 0;
+	int err, type;
+
+	err = dquot_prepare_owner_transfer(inode, attr, prepared, &mask);
+	if (err)
+		goto out_repair;
+	f2fs_lock_op(sbi);
+	err = dquot_transfer_owner_prepared(inode, attr, prepared, mask);
+	if (!err) {
+		if (attr->ia_valid & ATTR_UID)
+			inode->i_uid = attr->ia_uid;
+		if (attr->ia_valid & ATTR_GID)
+			inode->i_gid = attr->ia_gid;
+		f2fs_mark_inode_dirty_sync(inode, true);
+	}
+	f2fs_unlock_op(sbi);
+	for (type = 0; type < MAXQUOTAS; type++)
+		if (prepared[type])
+			dqput(prepared[type]);
+out_repair:
+	if (err && err != -EDQUOT)
+		f2fs_hidden_quota_mark_repair(sbi);
+	return err;
+}
+
+int f2fs_transfer_hidden_quota_por(struct inode *inode, struct iattr *attr)
 {
 	int err = dquot_transfer_checked(inode, attr);
 

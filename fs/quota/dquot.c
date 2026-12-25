@@ -1991,7 +1991,8 @@ EXPORT_SYMBOL(dquot_free_inode);
  *
  */
 static int __dquot_transfer_common(struct inode *inode, struct dquot **transfer_to,
-			const struct kqid *project_from, const struct kqid *project_to)
+			const struct kqid *expected_from, const struct kqid *expected_to,
+			unsigned int checked_mask)
 {
 	qsize_t space, cur_space;
 	qsize_t rsv_space = 0;
@@ -2005,7 +2006,7 @@ static int __dquot_transfer_common(struct inode *inode, struct dquot **transfer_
 	/* First test before acquiring mutex - solves deadlocks when we
          * re-enter the quota code and are already holding the mutex */
 	if (IS_NOQUOTA(inode))
-		return project_from ? -EINVAL : 0;
+		return checked_mask ? -EINVAL : 0;
 	/* Initialize the arrays */
 	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
 		warn_to[cnt].w_type = QUOTA_NL_NOWARN;
@@ -2015,23 +2016,29 @@ static int __dquot_transfer_common(struct inode *inode, struct dquot **transfer_
 	down_write(&sb_dqopt(inode->i_sb)->dqptr_sem);
 	if (IS_NOQUOTA(inode)) {	/* File without quota accounting? */
 		up_write(&sb_dqopt(inode->i_sb)->dqptr_sem);
-		return project_from ? -EINVAL : 0;
+		return checked_mask ? -EINVAL : 0;
 	}
-	if (project_from) {
+	if (checked_mask) {
 		struct super_block *sb = inode->i_sb;
-		struct dquot *from = inode->i_dquot[PRJQUOTA];
-		struct dquot *to = transfer_to[PRJQUOTA];
 
-		/* Prepared project refs may not be silently skipped. */
-		if (!project_to || transfer_to[USRQUOTA] || transfer_to[GRPQUOTA] ||
-		    !sb->dq_op || !sb->dq_op->get_projid ||
-		    !sb_has_quota_active(sb, PRJQUOTA) ||
-		    !from || !to || from == to ||
-		    from->dq_sb != sb || to->dq_sb != sb ||
-		    !qid_eq(from->dq_id, *project_from) ||
-		    !qid_eq(to->dq_id, *project_to)) {
-			up_write(&sb_dqopt(sb)->dqptr_sem);
-			return -EINVAL;
+		/* Prepared refs must never be silently skipped. */
+		for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+			struct dquot *from = inode->i_dquot[cnt];
+			struct dquot *to = transfer_to[cnt];
+
+			if (!(checked_mask & (1U << cnt))) {
+				if (!to)
+					continue;
+				goto invalid_prepared;
+			}
+			if ((cnt == PRJQUOTA &&
+			     (!sb->dq_op || !sb->dq_op->get_projid)) ||
+			    !sb_has_quota_active(sb, cnt) ||
+			    !from || !to || from == to ||
+			    from->dq_sb != sb || to->dq_sb != sb ||
+			    !qid_eq(from->dq_id, expected_from[cnt]) ||
+			    !qid_eq(to->dq_id, expected_to[cnt]))
+				goto invalid_prepared;
 		}
 	}
 	spin_lock(&dq_data_lock);
@@ -2100,6 +2107,9 @@ static int __dquot_transfer_common(struct inode *inode, struct dquot **transfer_
 		if (is_valid[cnt])
 			transfer_to[cnt] = transfer_from[cnt];
 	return 0;
+invalid_prepared:
+	up_write(&sb_dqopt(inode->i_sb)->dqptr_sem);
+	return -EINVAL;
 over_quota:
 	spin_unlock(&dq_data_lock);
 	up_write(&sb_dqopt(inode->i_sb)->dqptr_sem);
@@ -2108,7 +2118,7 @@ over_quota:
 }
 int __dquot_transfer(struct inode *inode, struct dquot **transfer_to)
 {
-	return __dquot_transfer_common(inode, transfer_to, NULL, NULL);
+	return __dquot_transfer_common(inode, transfer_to, NULL, NULL, 0);
 }
 EXPORT_SYMBOL(__dquot_transfer);
 
@@ -2204,19 +2214,89 @@ int dquot_transfer_project_prepared(struct inode *inode, kprojid_t old,
 				    kprojid_t new, struct dquot **prepared)
 {
 	struct dquot *transfer_to[MAXQUOTAS] = {};
-	struct kqid from = make_kqid_projid(old);
-	struct kqid to = make_kqid_projid(new);
+	struct kqid from[MAXQUOTAS] = {};
+	struct kqid to[MAXQUOTAS] = {};
 	int ret;
 
 	if (!prepared || IS_ERR_OR_NULL(*prepared) || projid_eq(old, new))
 		return -EINVAL;
+	from[PRJQUOTA] = make_kqid_projid(old);
+	to[PRJQUOTA] = make_kqid_projid(new);
 	transfer_to[PRJQUOTA] = *prepared;
-	ret = __dquot_transfer_common(inode, transfer_to, &from, &to);
+	ret = __dquot_transfer_common(inode, transfer_to, from, to, 1U << PRJQUOTA);
 	if (!ret)
 		*prepared = transfer_to[PRJQUOTA];
 	return ret;
 }
 EXPORT_SYMBOL_GPL(dquot_transfer_project_prepared);
+
+/* Stable inode/lifecycle owner; obtain changed UID/GID refs before CP. */
+int dquot_prepare_owner_transfer(struct inode *inode, struct iattr *attr,
+				 struct dquot **prepared, unsigned int *mask)
+{
+	struct super_block *sb = inode->i_sb;
+	int ret = 0, type;
+
+	if (!prepared || !mask || IS_NOQUOTA(inode))
+		return -EINVAL;
+	*mask = 0;
+	for (type = 0; type < MAXQUOTAS; type++)
+		if (prepared[type])
+			return -EINVAL;
+	if ((attr->ia_valid & ATTR_UID) && !uid_eq(attr->ia_uid, inode->i_uid)) {
+		prepared[USRQUOTA] = dqget_checked(sb, make_kqid_uid(attr->ia_uid));
+		if (IS_ERR(prepared[USRQUOTA])) {
+			ret = PTR_ERR(prepared[USRQUOTA]);
+			prepared[USRQUOTA] = NULL;
+			goto out;
+		}
+		*mask |= 1U << USRQUOTA;
+	}
+	if ((attr->ia_valid & ATTR_GID) && !gid_eq(attr->ia_gid, inode->i_gid)) {
+		prepared[GRPQUOTA] = dqget_checked(sb, make_kqid_gid(attr->ia_gid));
+		if (IS_ERR(prepared[GRPQUOTA])) {
+			ret = PTR_ERR(prepared[GRPQUOTA]);
+			prepared[GRPQUOTA] = NULL;
+			goto out;
+		}
+		*mask |= 1U << GRPQUOTA;
+	}
+	return 0;
+out:
+	for (type = 0; type < MAXQUOTAS; type++) {
+		if (prepared[type])
+			dqput(prepared[type]);
+		prepared[type] = NULL;
+	}
+	*mask = 0;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dquot_prepare_owner_transfer);
+
+int dquot_transfer_owner_prepared(struct inode *inode, struct iattr *attr,
+				  struct dquot **prepared, unsigned int mask)
+{
+	struct kqid from[MAXQUOTAS] = {}, to[MAXQUOTAS] = {};
+	unsigned int expected = 0;
+
+	if (!prepared)
+		return -EINVAL;
+	if ((attr->ia_valid & ATTR_UID) && !uid_eq(attr->ia_uid, inode->i_uid)) {
+		expected |= 1U << USRQUOTA;
+		from[USRQUOTA] = make_kqid_uid(inode->i_uid);
+		to[USRQUOTA] = make_kqid_uid(attr->ia_uid);
+	}
+	if ((attr->ia_valid & ATTR_GID) && !gid_eq(attr->ia_gid, inode->i_gid)) {
+		expected |= 1U << GRPQUOTA;
+		from[GRPQUOTA] = make_kqid_gid(inode->i_gid);
+		to[GRPQUOTA] = make_kqid_gid(attr->ia_gid);
+	}
+	if (!expected || mask != expected)
+		return -EINVAL;
+	return __dquot_transfer_common(inode, prepared, from, to, mask);
+}
+EXPORT_SYMBOL_GPL(dquot_transfer_owner_prepared);
+
 
 
 /*

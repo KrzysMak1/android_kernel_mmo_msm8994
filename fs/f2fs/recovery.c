@@ -226,7 +226,7 @@ static int recover_inode(struct inode *inode, struct page *page)
 		if (!gid_eq(attr.ia_gid, inode->i_gid))
 			attr.ia_valid |= ATTR_GID;
 		if (attr.ia_valid) {
-			err = f2fs_transfer_hidden_quota(inode, &attr);
+			err = f2fs_transfer_hidden_quota_por(inode, &attr);
 			if (err) {
 				f2fs_hidden_quota_mark_repair(F2FS_I_SB(inode));
 				return err;
