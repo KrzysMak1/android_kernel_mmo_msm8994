@@ -971,6 +971,47 @@ restore_opts:
 }
 
 #ifdef CONFIG_QUOTA
+/*
+ * Pin the active quota inode, not a new iget of the on-disk system inode.
+ * The caller holds s_umount until writeback completes and must not hold
+ * dqonoff_mutex. NULL means the selected type is inactive; the caller
+ * owns an ordinary iput() reference on success.
+ */
+struct inode *f2fs_grab_active_hidden_quota_inode(struct f2fs_sb_info *sbi,
+						int type)
+{
+	struct super_block *sb = sbi->sb;
+	struct quota_info *dqopt = sb_dqopt(sb);
+	struct inode *inode, *ret = NULL;
+
+	if (type != USRQUOTA && type != GRPQUOTA)
+		return ERR_PTR(-EINVAL);
+
+	lockdep_assert_held(&sb->s_umount);
+	mutex_lock(&dqopt->dqonoff_mutex);
+	if (!sb_has_quota_active(sb, type))
+		goto out;
+
+	inode = dqopt->files[type];
+	if (!(dqopt->flags & DQUOT_QUOTA_SYS_FILE) ||
+			!test_bit(DQF_SYS_FILE_B, &dqopt->info[type].dqi_flags) ||
+			dqopt->info[type].dqi_fmt_id != QFMT_VFS_V1 ||
+			!inode || inode->i_sb != sb ||
+			!sbi->hidden_quota_nid[type] ||
+			inode->i_ino != sbi->hidden_quota_nid[type] ||
+			!S_ISREG(inode->i_mode) || !IS_NOQUOTA(inode)) {
+		ret = ERR_PTR(-EIO);
+		goto out;
+	}
+
+	ret = igrab(inode);
+	if (!ret)
+		ret = ERR_PTR(-EIO);
+out:
+	mutex_unlock(&dqopt->dqonoff_mutex);
+	return ret;
+}
+
 /* Read data from quotafile */
 static ssize_t f2fs_quota_read(struct super_block *sb, int type, char *data,
 			       size_t len, loff_t off)
