@@ -1727,6 +1727,201 @@ unlock_out:
 	return ret;
 }
 
+#ifdef CONFIG_QUOTA
+/* Selection remains independent of the raw project geometry and feature bit. */
+static bool f2fs_project_ops_selected(struct f2fs_sb_info *sbi)
+{
+	return sbi->sb->dq_op == &f2fs_hidden_project_quota_operations &&
+		f2fs_extra_attr_profile_size(sbi,
+			le32_to_cpu(sbi->raw_super->feature)) ==
+		F2FS_EXTRA_ATTR_PROJECT_8B_SIZE &&
+		sbi->hidden_quota_nid[USRQUOTA] &&
+		sbi->hidden_quota_nid[GRPQUOTA] &&
+		sbi->hidden_quota_nid[PRJQUOTA];
+}
+
+#define F2FS_PROJECT_XFLAGS (FS_XFLAG_SYNC | FS_XFLAG_IMMUTABLE | \
+		FS_XFLAG_APPEND | FS_XFLAG_NODUMP | FS_XFLAG_NOATIME | \
+		FS_XFLAG_PROJINHERIT)
+
+static const struct {
+	u32 iflag;
+	u32 xflag;
+} f2fs_project_flag_map[] = {
+	{ FS_SYNC_FL, FS_XFLAG_SYNC },
+	{ FS_IMMUTABLE_FL, FS_XFLAG_IMMUTABLE },
+	{ FS_APPEND_FL, FS_XFLAG_APPEND },
+	{ FS_NODUMP_FL, FS_XFLAG_NODUMP },
+	{ FS_NOATIME_FL, FS_XFLAG_NOATIME },
+	{ F2FS_PROJINHERIT_FL, FS_XFLAG_PROJINHERIT },
+};
+
+static u32 f2fs_project_xflags(u32 iflags)
+{
+	u32 xflags = 0;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(f2fs_project_flag_map); i++)
+		if (iflags & f2fs_project_flag_map[i].iflag)
+			xflags |= f2fs_project_flag_map[i].xflag;
+	return xflags;
+}
+
+static u32 f2fs_project_iflags(u32 xflags)
+{
+	u32 iflags = 0;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(f2fs_project_flag_map); i++)
+		if (xflags & f2fs_project_flag_map[i].xflag)
+			iflags |= f2fs_project_flag_map[i].iflag;
+	return iflags;
+}
+
+static int f2fs_ioc_fsgetxattr(struct file *filp, unsigned long arg)
+{
+	struct inode *inode = file_inode(filp);
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	struct f2fs_inode_info *fi = F2FS_I(inode);
+	struct fsxattr fa = {};
+	int err = 0;
+
+	if (!f2fs_project_ops_selected(sbi))
+		return -ENOTTY;
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return -EAGAIN;
+	inode_lock(inode);
+	if (!f2fs_project_ops_selected(sbi)) {
+		err = -ENOTTY;
+		goto out;
+	}
+	if (fi->i_extra_isize != F2FS_EXTRA_ATTR_PROJECT_8B_SIZE ||
+	    !f2fs_valid_project_id(fi->i_projid)) {
+		err = -EINVAL;
+		goto out;
+	}
+	fa.fsx_xflags = f2fs_project_xflags(fi->i_flags);
+	fa.fsx_projid = from_kprojid(&init_user_ns, fi->i_projid);
+out:
+	inode_unlock(inode);
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	if (!err && copy_to_user((struct fsxattr __user *)arg, &fa, sizeof(fa)))
+		err = -EFAULT;
+	return err;
+}
+
+static int f2fs_ioc_fssetxattr(struct file *filp, unsigned long arg)
+{
+	struct inode *inode = file_inode(filp);
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	struct f2fs_inode_info *fi = F2FS_I(inode);
+	struct dquot *prepared = NULL;
+	struct fsxattr fa;
+	kprojid_t projid;
+	u32 flags, oldflags;
+	bool changed;
+	int err;
+
+	if (!f2fs_project_ops_selected(sbi))
+		return -ENOTTY;
+	if (!inode_owner_or_capable(inode))
+		return -EACCES;
+	if (copy_from_user(&fa, (struct fsxattr __user *)arg, sizeof(fa)))
+		return -EFAULT;
+	if ((fa.fsx_xflags & ~F2FS_PROJECT_XFLAGS) || fa.fsx_extsize ||
+	    fa.fsx_cowextsize || fa.fsx_nextents)
+		return -EOPNOTSUPP;
+	flags = f2fs_project_iflags(fa.fsx_xflags);
+	if ((flags & F2FS_PROJINHERIT_FL && !S_ISDIR(inode->i_mode)) ||
+	    f2fs_mask_flags(inode->i_mode, flags) != flags)
+		return -EOPNOTSUPP;
+	projid = make_kprojid(&init_user_ns, fa.fsx_projid);
+	if (!f2fs_valid_project_id(projid))
+		return -EINVAL;
+
+	err = mnt_want_write_file(filp);
+	if (err)
+		return err;
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi)) {
+		err = -EAGAIN;
+		goto out_mount;
+	}
+	inode_lock(inode);
+	down_write(&sbi->project_namespace_sem);
+	if (!inode_owner_or_capable(inode)) {
+		err = -EACCES;
+		goto out_inode;
+	}
+	if (!f2fs_project_ops_selected(sbi) ||
+	    fi->i_extra_isize != F2FS_EXTRA_ATTR_PROJECT_8B_SIZE ||
+	    !f2fs_valid_project_id(fi->i_projid) ||
+	    f2fs_hidden_quota_active_mask(inode->i_sb) !=
+		((1U << USRQUOTA) | (1U << GRPQUOTA) | (1U << PRJQUOTA)) ||
+	    !(sb_dqopt(inode->i_sb)->flags & DQUOT_QUOTA_SYS_FILE) ||
+	    is_sbi_flag_set(sbi, SBI_POR_DOING) ||
+	    is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) || f2fs_cp_error(sbi)) {
+		err = -EIO;
+		goto out_inode;
+	}
+	if (IS_NOQUOTA(inode)) {
+		err = -EPERM;
+		goto out_inode;
+	}
+	oldflags = fi->i_flags;
+	flags |= oldflags & ~f2fs_project_iflags(F2FS_PROJECT_XFLAGS);
+	changed = !projid_eq(projid, fi->i_projid);
+	if (((flags ^ oldflags) & (FS_APPEND_FL | FS_IMMUTABLE_FL)) &&
+	    !capable(CAP_LINUX_IMMUTABLE)) {
+		err = -EPERM;
+		goto out_inode;
+	}
+	if (current_user_ns() != &init_user_ns &&
+	    (changed || ((flags ^ oldflags) & F2FS_PROJINHERIT_FL))) {
+		err = -EINVAL;
+		goto out_inode;
+	}
+
+	/* Obtain all quota references before CP; dqput after CP unlock. */
+	if (changed) {
+		err = dquot_initialize_checked(inode);
+		if (err)
+			goto out_repair;
+		prepared = dquot_prepare_project_transfer(inode, projid);
+		if (IS_ERR(prepared)) {
+			err = PTR_ERR(prepared);
+			prepared = NULL;
+			goto out_repair;
+		}
+	}
+	f2fs_lock_op(sbi);
+	if (changed)
+		err = dquot_transfer_project_prepared(inode, fi->i_projid,
+						      projid, &prepared);
+	else
+		err = 0;
+	if (!err) {
+		fi->i_projid = projid;
+		fi->i_flags = flags;
+		inode->i_ctime = current_time(inode);
+		f2fs_set_inode_flags(inode);
+		f2fs_mark_inode_dirty_sync(inode, true);
+	}
+	f2fs_unlock_op(sbi);
+	if (prepared)
+		dqput(prepared);
+out_repair:
+	if (err && err != -EDQUOT)
+		f2fs_hidden_quota_mark_repair(sbi);
+out_inode:
+	up_write(&sbi->project_namespace_sem);
+	inode_unlock(inode);
+	f2fs_hidden_quota_lifecycle_put(sbi);
+out_mount:
+	mnt_drop_write_file(filp);
+	return err;
+}
+#endif
+
 static int f2fs_ioc_getversion(struct file *filp, unsigned long arg)
 {
 	struct inode *inode = file_inode(filp);
@@ -2659,6 +2854,12 @@ long f2fs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case FS_IOC_READ_VERITY_METADATA:
 		return fsverity_ioctl_read_metadata(filp, (const void __user *)arg);
 #endif
+#ifdef CONFIG_QUOTA
+	case FS_IOC_FSGETXATTR:
+		return f2fs_ioc_fsgetxattr(filp, arg);
+	case FS_IOC_FSSETXATTR:
+		return f2fs_ioc_fssetxattr(filp, arg);
+#endif
 	case F2FS_IOC_GETFLAGS:
 		return f2fs_ioc_getflags(filp, arg);
 	case F2FS_IOC_SETFLAGS:
@@ -2746,6 +2947,11 @@ static ssize_t f2fs_file_aio_write(struct kiocb *iocb, const struct iovec *iov,
 long f2fs_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	switch (cmd) {
+#ifdef CONFIG_QUOTA
+	case FS_IOC_FSGETXATTR:
+	case FS_IOC_FSSETXATTR:
+		break;
+#endif
 	case F2FS_IOC32_GETFLAGS:
 		cmd = F2FS_IOC_GETFLAGS;
 		break;

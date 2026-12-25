@@ -1213,6 +1213,8 @@ struct f2fs_sb_info {
 	struct rw_semaphore hidden_quota_sem;
 	/* Serialize ordinary nominally read-only paths which can dirty metadata. */
 	struct rw_semaphore hidden_quota_lifecycle_sem;
+	/* Project mutation writer; namespace readers follow VFS inode locks. */
+	struct rw_semaphore project_namespace_sem;
 #endif
 };
 
@@ -1459,6 +1461,7 @@ static inline void clear_ckpt_flags(struct f2fs_sb_info *sbi, unsigned int f)
 
 #ifdef CONFIG_QUOTA
 extern const struct dquot_operations f2fs_hidden_quota_operations;
+extern const struct dquot_operations f2fs_hidden_project_quota_operations;
 
 /* Selected owner types, independent of generic quota slot capacity. */
 #define F2FS_HIDDEN_QUOTA_TYPES	(GRPQUOTA + 1)
