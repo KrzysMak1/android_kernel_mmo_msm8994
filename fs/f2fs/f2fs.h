@@ -2597,6 +2597,22 @@ long f2fs_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
  */
 void f2fs_set_inode_flags(struct inode *inode);
 struct inode *f2fs_iget(struct super_block *sb, unsigned long ino);
+
+/*
+ * Namespace and export references must not acquire hidden quota files.
+ * Internal callers (GC, quota owner and recovery) use f2fs_iget instead.
+ * Identity remains reserved even when the quota provider is inactive.
+ */
+static inline struct inode *f2fs_iget_public(struct super_block *sb,
+						unsigned long ino)
+{
+#ifdef CONFIG_QUOTA
+	if (f2fs_is_hidden_quota_inode(F2FS_SB(sb), ino))
+		return ERR_PTR(-ESTALE);
+#endif
+	return f2fs_iget(sb, ino);
+}
+
 #ifdef CONFIG_QUOTA
 int f2fs_prepare_hidden_quota_identity(struct f2fs_sb_info *sbi);
 struct inode *f2fs_get_hidden_quota_inode(struct f2fs_sb_info *sbi, int type);

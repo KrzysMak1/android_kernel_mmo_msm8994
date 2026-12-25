@@ -2228,7 +2228,7 @@ static struct inode *f2fs_nfs_get_inode(struct super_block *sb,
 	 * However f2fs_iget currently does appropriate checks to handle stale
 	 * inodes so everything is OK.
 	 */
-	inode = f2fs_iget(sb, ino);
+	inode = f2fs_iget_public(sb, ino);
 	if (IS_ERR(inode))
 		return ERR_CAST(inode);
 	if (unlikely(generation && inode->i_generation != generation)) {
