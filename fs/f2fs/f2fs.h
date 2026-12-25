@@ -2114,9 +2114,14 @@ static inline bool IS_INODE(struct page *page)
 static inline __le32 *blkaddr_in_node(struct inode *inode,
 		struct f2fs_node *node)
 {
-	/* Keep legacy indexing until extra-attribute layout is validated. */
-	(void)inode;
-	return RAW_IS_INODE(node) ? node->i.i_addr : node->dn.addr;
+	if (!RAW_IS_INODE(node))
+		return node->dn.addr;
+
+	/* Only the inode owner supplies a qualified in-memory layout.
+	 * Raw GC has no inode owner and remains legacy until its on-disk
+	 * descriptor is validated separately. No feature admission here.
+	 */
+	return node->i.i_addr + (inode ? get_extra_isize(inode) : 0);
 }
 
 static inline block_t datablock_addr(struct inode *inode,
