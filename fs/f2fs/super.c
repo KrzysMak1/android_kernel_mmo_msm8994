@@ -2387,7 +2387,7 @@ static void f2fs_begin_hidden_terminal_locked(struct f2fs_sb_info *sbi)
  * Validate the actual initial POR load without clearing POR or exposing the
  * root.  All fallible mount preparation remains owned by the caller.
  */
-static int f2fs_check_hidden_initial_load_locked(struct f2fs_sb_info *sbi,
+static int f2fs_check_hidden_initial_slots_locked(struct f2fs_sb_info *sbi,
 			struct f2fs_hidden_quota_load_state *state,
 			unsigned int limits)
 {
@@ -2407,8 +2407,6 @@ static int f2fs_check_hidden_initial_load_locked(struct f2fs_sb_info *sbi,
 	    f2fs_hidden_quota_refs_mask(state->held) != required ||
 	    f2fs_hidden_quota_refs_mask(sbi->hidden_mount_quota_inode) ||
 	    sb->s_root || (sb->s_flags & (MS_BORN | MS_ACTIVE | MS_RDONLY)) ||
-	    !is_sbi_flag_set(sbi, SBI_POR_DOING) ||
-	    state->cp_version != cur_cp_version(F2FS_CKPT(sbi)) ||
 	    sb->s_qcop != &f2fs_hidden_quotactl_ops ||
 	    f2fs_cp_error(sbi) || is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
 	    is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) ||
@@ -2446,6 +2444,15 @@ static int f2fs_check_hidden_initial_load_locked(struct f2fs_sb_info *sbi,
 	mutex_unlock(&dqopt->dqonoff_mutex);
 	return ret;
 }
+static int f2fs_check_hidden_initial_load_locked(struct f2fs_sb_info *sbi,
+			struct f2fs_hidden_quota_load_state *state,
+			unsigned int limits)
+{
+	if (!state || !is_sbi_flag_set(sbi, SBI_POR_DOING) ||
+	    state->cp_version != cur_cp_version(F2FS_CKPT(sbi)))
+		return -EINVAL;
+	return f2fs_check_hidden_initial_slots_locked(sbi, state, limits);
+}
 #endif
 
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
@@ -2457,18 +2464,23 @@ struct f2fs_clean_mount_state {
 	bool writable;
 	unsigned int limits;
 	unsigned long long cp_version;
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+	enum f2fs_hidden_por_result por_result;
+	int cp_pack;
+	bool cp_attempted;
+	bool cp_committed;
+#endif
 };
 
-static bool f2fs_clean_mount_checkpoint_valid(struct f2fs_sb_info *sbi,
-				unsigned long long version)
+static bool f2fs_unpublished_checkpoint_valid(struct f2fs_sb_info *sbi,
+				unsigned long long version, bool por)
 {
 	struct super_block *sb = sbi->sb;
 
 	return !sb->s_root && !(sb->s_flags & (MS_BORN | MS_ACTIVE)) &&
 		f2fs_hidden_quota_required(sbi) &&
-		is_sbi_flag_set(sbi, SBI_POR_DOING) && sbi->ckpt &&
+		is_sbi_flag_set(sbi, SBI_POR_DOING) == por && sbi->ckpt &&
 		version == cur_cp_version(F2FS_CKPT(sbi)) &&
-		is_set_ckpt_flags(sbi, CP_UMOUNT_FLAG) &&
 		!is_set_ckpt_flags(sbi, CP_ORPHAN_PRESENT_FLAG) &&
 		!is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG) &&
 		!sbi->im[ORPHAN_INO].ino_num && !f2fs_cp_error(sbi) &&
@@ -2480,6 +2492,32 @@ static bool f2fs_clean_mount_checkpoint_valid(struct f2fs_sb_info *sbi,
 		!is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) &&
 		!is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) &&
 		f2fs_hidden_por_cache_clean(sbi);
+}
+
+static bool f2fs_clean_mount_checkpoint_valid(struct f2fs_sb_info *sbi,
+				unsigned long long version)
+{
+	return f2fs_unpublished_checkpoint_valid(sbi, version, true) &&
+		is_set_ckpt_flags(sbi, CP_UMOUNT_FLAG);
+}
+
+static bool f2fs_clean_mount_input_valid(struct f2fs_sb_info *sbi,
+				struct f2fs_clean_mount_state *state)
+{
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+	/* The scan result binds the exact checkpoint that was inspected,
+	 * before any media write or quota activation changes its owner. */
+	if (state->por_result == F2FS_HIDDEN_POR_CRC_NO_REPLAY)
+		return state->writable && !state->cp_attempted &&
+		       state->cp_pack == sbi->cur_cp_pack &&
+		       f2fs_unpublished_checkpoint_valid(sbi, state->cp_version, true) &&
+		       !is_set_ckpt_flags(sbi, CP_UMOUNT_FLAG) &&
+		       is_set_ckpt_flags(sbi, CP_CRC_RECOVERY_FLAG) &&
+		       !is_set_ckpt_flags(sbi, CP_NOCRC_RECOVERY_FLAG) &&
+		       !is_set_ckpt_flags(sbi, CP_FASTBOOT_FLAG) &&
+		       !is_set_ckpt_flags(sbi, CP_FSCK_FLAG);
+#endif
+	return f2fs_clean_mount_checkpoint_valid(sbi, state->cp_version);
 }
 
 static bool f2fs_clean_mount_producers_ready(struct f2fs_sb_info *sbi,
@@ -2498,6 +2536,55 @@ static bool f2fs_clean_mount_producers_ready(struct f2fs_sb_info *sbi,
 			F2FS_MOUNT_BG_GC)) &&
 		f2fs_discard_transition_idle(sbi);
 }
+
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+static int f2fs_commit_quiet_hidden_mount_locked(struct f2fs_sb_info *sbi,
+			struct f2fs_clean_mount_state *state,
+			unsigned long requested_opts)
+{
+	int ret;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (state->por_result != F2FS_HIDDEN_POR_CRC_NO_REPLAY ||
+	    !state->root || !state->sysfs || state->cp_attempted ||
+	    f2fs_hidden_quota_provider_mask(sbi) != F2FS_HIDDEN_QUOTA_MASK ||
+	    !f2fs_clean_mount_input_valid(sbi, state) ||
+	    !f2fs_clean_mount_producers_ready(sbi, requested_opts, true))
+		return -EINVAL;
+	ret = f2fs_check_hidden_initial_load_locked(sbi, &state->load,
+							state->limits);
+	if (ret)
+		return ret;
+
+	/* Only this actual, already verified unpublished quota owner can
+	 * permit a genuine checkpoint. No root, shrinker, sysfs writer or
+	 * independent worker can access it. The original CP and raw-load
+	 * epoch stay unchanged in the local transaction state. */
+	state->cp_attempted = true;
+	down_write(&sbi->hidden_terminal_write_sem);
+	sbi->hidden_mount_phase = F2FS_HIDDEN_MOUNT_INITIAL_CP;
+	clear_sbi_flag(sbi, SBI_POR_DOING);
+	up_write(&sbi->hidden_terminal_write_sem);
+	mutex_lock(&sbi->gc_mutex);
+	ret = f2fs_hidden_quota_checkpoint_locked(sbi, CP_UMOUNT);
+	if (!ret)
+		ret = f2fs_verify_quiet_checkpoint_locked(sbi, state->cp_version,
+							state->cp_pack);
+	mutex_unlock(&sbi->gc_mutex);
+	if (ret)
+		return ret;
+	state->cp_committed = true;
+
+	/* The new checkpoint was verified; the actual same typed quota
+	 * refs and generic slots must remain owned before publication. */
+	if (!f2fs_unpublished_checkpoint_valid(sbi, state->cp_version + 1, false) ||
+	    !f2fs_clean_mount_producers_ready(sbi, requested_opts, true))
+		return -EIO;
+	return f2fs_check_hidden_initial_slots_locked(sbi, &state->load,
+							state->limits);
+}
+#endif
 
 static int f2fs_prepare_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 			struct f2fs_clean_mount_state *state,
@@ -2526,9 +2613,17 @@ static int f2fs_prepare_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 	    sbi->mount_opt.opt != (requested_opts &
 			~(F2FS_MOUNT_DISCARD | F2FS_MOUNT_FLUSH_MERGE)))
 		return -EINVAL;
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+	if (state->por_result || state->cp_pack || state->cp_attempted ||
+	    state->cp_committed)
+		return -EINVAL;
+#endif
 	state->mode_known = true;
 	state->writable = !f2fs_readonly(sb);
 	state->cp_version = cur_cp_version(F2FS_CKPT(sbi));
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+	state->cp_pack = sbi->cur_cp_pack;
+#endif
 	if (requested_opts & F2FS_MOUNT_USRQUOTA)
 		limits |= 1U << USRQUOTA;
 	if (requested_opts & F2FS_MOUNT_GRPQUOTA)
@@ -2554,10 +2649,17 @@ static int f2fs_prepare_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 	ret = f2fs_check_hidden_clean_por_locked(sbi);
 	if (ret < 0)
 		return ret;
-	/* Quiet unclean CRC needs a separately checked real owner CP.
-	 * This selected initial path still publishes only clean unmounts. */
-	if (ret != F2FS_HIDDEN_POR_CLEAN)
+	if (ret != F2FS_HIDDEN_POR_CLEAN) {
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+		if (ret != F2FS_HIDDEN_POR_CRC_NO_REPLAY ||
+		    !state->writable || required != F2FS_HIDDEN_QUOTA_MASK ||
+		    test_opt(sbi, DISABLE_ROLL_FORWARD))
+			return -EOPNOTSUPP;
+		state->por_result = ret;
+#else
 		return -EOPNOTSUPP;
+#endif
+	}
 	if (state->cp_version != cur_cp_version(F2FS_CKPT(sbi)))
 		return -EINVAL;
 
@@ -2589,7 +2691,7 @@ static int f2fs_prepare_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 		 * a fallback to ordinary external quota operations. */
 		f2fs_wait_bio_lifetime(sbi);
 		if (!f2fs_readonly(sb) ||
-		    !f2fs_clean_mount_checkpoint_valid(sbi, state->cp_version) ||
+		    !f2fs_clean_mount_input_valid(sbi, state) ||
 		    !f2fs_clean_mount_producers_ready(sbi, requested_opts, false))
 			return -EBUSY;
 		mutex_lock(&dqopt->dqonoff_mutex);
@@ -2616,7 +2718,7 @@ static int f2fs_prepare_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 		if (ret)
 			return ret;
 	}
-	if (!f2fs_clean_mount_checkpoint_valid(sbi, state->cp_version) ||
+	if (!f2fs_clean_mount_input_valid(sbi, state) ||
 	    !f2fs_clean_mount_producers_ready(sbi, requested_opts, false))
 		return -EBUSY;
 	ret = f2fs_load_hidden_quotas_locked(sbi, limits, &state->load);
@@ -2631,9 +2733,14 @@ static int f2fs_prepare_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 	 * last access. No prepared worker has run yet. */
 	f2fs_wait_bio_lifetime(sbi);
 	if (f2fs_readonly(sb) ||
-	    !f2fs_clean_mount_checkpoint_valid(sbi, state->cp_version) ||
+	    !f2fs_clean_mount_input_valid(sbi, state) ||
 	    !f2fs_clean_mount_producers_ready(sbi, requested_opts, true))
 		return -EBUSY;
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+	if (state->por_result == F2FS_HIDDEN_POR_CRC_NO_REPLAY)
+		return f2fs_commit_quiet_hidden_mount_locked(sbi, state,
+							requested_opts);
+#endif
 	return f2fs_check_hidden_initial_load_locked(sbi, &state->load, limits);
 }
 
@@ -2720,9 +2827,17 @@ static int f2fs_cancel_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 	ret = f2fs_consume_validated_hidden_quota_refs_locked(sbi,
 							state->load.held);
 
-	/* No recovery CP. No independent producer remains, POR is still
-	 * unpublished and its real node/meta inodes remain owned. Consume
-	 * the dying page-cache charge through real invalidation. */
+	/* No new checkpoint during cancellation. An explicit quiet owner
+	 * may already have attempted a real pack; never restore its old
+	 * version or claim that disk changes were undone. */
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+	if (state->cp_attempted)
+		f2fs_msg(sb, KERN_ERR, "Unpublished quiet checkpoint %s",
+			state->cp_committed ? "verified before cancellation" :
+					      "attempted, not verified");
+#endif
+	/* The actual unpublished owner has no independent producers;
+	 * consume dying cache through real invalidation. */
 	f2fs_consume_terminal_metadata_cache_locked(sbi);
 	mutex_lock(&dqopt->dqonoff_mutex);
 	if (f2fs_hidden_quota_provider_mask(sbi)) {
@@ -5155,7 +5270,7 @@ try_onemore:
 					health);
 			goto free_hidden_stats;
 		}
-		/* No failure, replay or superblock repair after checked prepare. */
+		/* No failure, replay, checkpoint or superblock repair after checked prepare. */
 		f2fs_join_shrinker(sbi);
 		f2fs_publish_clean_hidden_mount_locked(sbi, &state,
 							requested_opts);

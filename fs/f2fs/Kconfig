@@ -111,6 +111,19 @@ config F2FS_HIDDEN_QUOTA_PROJECT_CLEAN
 	  Leave disabled until the project-specific device qualification
 	  is complete.
 
+config F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+	bool "Experimental quiet CRC checkpoint owner for Android hidden U/G quota"
+	depends on F2FS_HIDDEN_QUOTA_CLEAN
+	default n
+	help
+	  Qualify initial writable mounts of the selected U/G layout where
+	  the existing ordinary CRC checkpoint is not a clean unmount, but
+	  the complete read-only warm-node scan requires no replay. Load and
+	  verify the actual hidden quota owner, commit a real clean checkpoint
+	  and verify its persisted checkpoint blocks before publishing.
+	  No orphan, fsync replay, project quota or read-only unclean mount.
+	  Leave disabled until real device and image qualification.
+
 config F2FS_IO_TRACE
 	bool "F2FS IO tracer"
 	depends on F2FS_FS

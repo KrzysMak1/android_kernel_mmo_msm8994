@@ -1062,6 +1062,9 @@ enum {
  * its real raw pins. DRAINED is final-only: DCC ownership can remain. */
 enum f2fs_hidden_mount_phase {
 	F2FS_HIDDEN_MOUNT_UNPUBLISHED = 0,
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+	F2FS_HIDDEN_MOUNT_INITIAL_CP,
+#endif
 	F2FS_HIDDEN_MOUNT_RO_INACTIVE,
 	F2FS_HIDDEN_MOUNT_RO_OPENING,
 	F2FS_HIDDEN_MOUNT_RW_ACTIVE,
@@ -1498,7 +1501,11 @@ static inline bool f2fs_hidden_lookup_no_write(struct f2fs_sb_info *sbi)
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
 	return f2fs_hidden_selected_no_write(sbi) ||
 		(is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) &&
-		 ACCESS_ONCE(sbi->hidden_mount_phase) == F2FS_HIDDEN_MOUNT_RW_CLOSING);
+		 (ACCESS_ONCE(sbi->hidden_mount_phase) == F2FS_HIDDEN_MOUNT_RW_CLOSING
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+		  || ACCESS_ONCE(sbi->hidden_mount_phase) == F2FS_HIDDEN_MOUNT_INITIAL_CP
+#endif
+		  ));
 #else
 	return false;
 #endif
@@ -3481,6 +3488,10 @@ struct page *get_meta_page(struct f2fs_sb_info *sbi, pgoff_t index);
 struct page *get_tmp_page(struct f2fs_sb_info *sbi, pgoff_t index);
 struct page *f2fs_get_summary_page(struct f2fs_sb_info *sbi, pgoff_t index,
 						bool is_meta);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+int f2fs_verify_quiet_checkpoint_locked(struct f2fs_sb_info *sbi,
+					unsigned long long version, int old_pack);
+#endif
 bool is_valid_blkaddr(struct f2fs_sb_info *sbi, block_t blkaddr, int type);
 int ra_meta_pages(struct f2fs_sb_info *sbi, block_t start, int nrpages,
 			int type, bool sync);

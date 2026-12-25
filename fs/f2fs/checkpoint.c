@@ -697,6 +697,99 @@ static void write_orphan_inodes(struct f2fs_sb_info *sbi, block_t start_blk)
 	}
 }
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+/* This unpublished owner has no independent reader or writer. Require
+ * an actual cache eviction before the fresh checked metadata read.
+ * Neither dirty cache invalidation nor a cached CRC comparison proves
+ * that the new checkpoint reached its committed media address. */
+static int f2fs_verify_quiet_checkpoint_block(struct f2fs_sb_info *sbi,
+						block_t blkaddr, unsigned int offset)
+{
+	struct address_space *mapping = META_MAPPING(sbi);
+	struct f2fs_checkpoint *ckpt = F2FS_CKPT(sbi), *disk;
+	struct page *page;
+	int ret;
+
+	ret = invalidate_inode_pages2_range(mapping, blkaddr, blkaddr);
+	if (ret)
+		return ret;
+	page = find_get_page(mapping, blkaddr);
+	if (page) {
+		put_page(page);
+		return -EBUSY;
+	}
+
+	page = f2fs_get_summary_page(sbi, blkaddr, true);
+	if (IS_ERR(page))
+		return PTR_ERR(page);
+	disk = page_address(page);
+	ret = 0;
+	if (memcmp(disk, ckpt, F2FS_BLKSIZE) ||
+	    !f2fs_crc_valid(sbi, cur_cp_crc(ckpt), disk, offset))
+		ret = -EIO;
+	f2fs_put_page(page, 1);
+	return ret;
+}
+
+int f2fs_verify_quiet_checkpoint_locked(struct f2fs_sb_info *sbi,
+					unsigned long long version, int old_pack)
+{
+	struct super_block *sb = sbi->sb;
+	struct f2fs_checkpoint *ckpt = F2FS_CKPT(sbi);
+	unsigned int blocks, offset;
+	block_t start;
+	int ret;
+
+	lockdep_assert_held(&sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	lockdep_assert_held(&sbi->gc_mutex);
+
+	if (!is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) ||
+	    f2fs_hidden_quota_provider_mask(sbi) != F2FS_HIDDEN_QUOTA_MASK ||
+	    sbi->hidden_mount_phase != F2FS_HIDDEN_MOUNT_INITIAL_CP ||
+	    !f2fs_hidden_quota_owner_all_active(sbi) ||
+	    sb->s_root || (sb->s_flags & (MS_BORN | MS_ACTIVE | MS_RDONLY)) ||
+	    is_sbi_flag_set(sbi, SBI_POR_DOING) ||
+	    (old_pack != 1 && old_pack != 2) ||
+	    sbi->cur_cp_pack != 3 - old_pack ||
+	    cur_cp_version(ckpt) != version + 1 ||
+	    !is_set_ckpt_flags(sbi, CP_UMOUNT_FLAG) ||
+	    !is_set_ckpt_flags(sbi, CP_CRC_RECOVERY_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_NOCRC_RECOVERY_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_FASTBOOT_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_ORPHAN_PRESENT_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_FSCK_FLAG) || f2fs_cp_error(sbi) ||
+	    is_sbi_flag_set(sbi, SBI_NEED_FSCK) ||
+	    is_sbi_flag_set(sbi, SBI_IS_DIRTY) ||
+	    is_sbi_flag_set(sbi, SBI_NEED_CP) ||
+	    is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
+	    f2fs_hidden_quota_cp_pending(sbi))
+		return -EIO;
+
+	f2fs_wait_bio_lifetime(sbi);
+	if (f2fs_cp_error(sbi) || !f2fs_hidden_por_cache_clean(sbi))
+		return -EIO;
+	offset = le32_to_cpu(ckpt->checksum_offset);
+	blocks = le32_to_cpu(ckpt->cp_pack_total_block_count);
+	if (sbi->blocksize != F2FS_BLKSIZE ||
+	    offset < offsetof(struct f2fs_checkpoint, sit_nat_version_bitmap) ||
+	    offset > F2FS_BLKSIZE - sizeof(__le32) ||
+	    blocks < F2FS_CP_PACKS || blocks > sbi->blocks_per_seg)
+		return -EIO;
+
+	start = __start_cp_addr(sbi);
+	ret = f2fs_verify_quiet_checkpoint_block(sbi, start, offset);
+	if (!ret)
+		ret = f2fs_verify_quiet_checkpoint_block(sbi, start + blocks - 1,
+								offset);
+	f2fs_wait_bio_lifetime(sbi);
+	if (!ret && (f2fs_cp_error(sbi) || !f2fs_hidden_por_cache_clean(sbi)))
+		ret = -EIO;
+	return ret;
+}
+#endif
+
 static int get_checkpoint_version(struct f2fs_sb_info *sbi, block_t cp_addr,
 		struct f2fs_checkpoint **cp_block, struct page **cp_page,
 		unsigned long long *version)
