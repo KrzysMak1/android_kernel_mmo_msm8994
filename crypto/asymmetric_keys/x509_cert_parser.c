@@ -13,6 +13,7 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/err.h>
+#include <linux/export.h>
 #include <linux/oid_registry.h>
 #include "public_key.h"
 #include "x509_parser.h"
@@ -47,14 +48,17 @@ void x509_free_certificate(struct x509_certificate *cert)
 		kfree(cert->subject);
 		kfree(cert->fingerprint);
 		kfree(cert->authority);
+		kfree(cert->raw_key);
 		kfree(cert);
 	}
 }
+EXPORT_SYMBOL_GPL(x509_free_certificate);
 
 /*
- * Parse an X.509 certificate
+ * Parse an X.509 certificate, optionally retaining owned raw RSA key bytes.
  */
-struct x509_certificate *x509_cert_parse(const void *data, size_t datalen)
+static struct x509_certificate *x509_cert_parse_common(const void *data,
+					       size_t datalen, bool retain_raw)
 {
 	struct x509_certificate *cert;
 	struct x509_parse_context *ctx;
@@ -85,6 +89,19 @@ struct x509_certificate *x509_cert_parse(const void *data, size_t datalen)
 	if (ret < 0)
 		goto error_decode;
 
+	if (retain_raw) {
+		if (ctx->key_size > UINT_MAX) {
+			ret = -EOVERFLOW;
+			goto error_decode;
+		}
+		cert->raw_key = kmemdup(ctx->key, ctx->key_size, GFP_KERNEL);
+		if (!cert->raw_key) {
+			ret = -ENOMEM;
+			goto error_decode;
+		}
+		cert->raw_key_size = ctx->key_size;
+	}
+
 	kfree(ctx);
 	return cert;
 
@@ -95,6 +112,18 @@ error_no_ctx:
 error_no_cert:
 	return ERR_PTR(ret);
 }
+
+struct x509_certificate *x509_cert_parse(const void *data, size_t datalen)
+{
+	return x509_cert_parse_common(data, datalen, false);
+}
+
+struct x509_certificate *x509_cert_parse_with_raw(const void *data,
+						 size_t datalen)
+{
+	return x509_cert_parse_common(data, datalen, true);
+}
+EXPORT_SYMBOL_GPL(x509_cert_parse_with_raw);
 
 /*
  * Note an OID when we find one for later processing when we know how
