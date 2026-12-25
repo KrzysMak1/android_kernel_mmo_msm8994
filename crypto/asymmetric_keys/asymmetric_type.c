@@ -22,6 +22,52 @@ MODULE_LICENSE("GPL");
 static LIST_HEAD(asymmetric_key_parsers);
 static DECLARE_RWSEM(asymmetric_key_parsers_sem);
 
+/**
+ * asymmetric_key_generate_id - Construct a binary asymmetric key ID
+ * @val_1: First binary blob
+ * @len_1: Length of first binary blob
+ * @val_2: Second binary blob
+ * @len_2: Length of second binary blob
+ */
+struct asymmetric_key_id *asymmetric_key_generate_id(const void *val_1,
+					     size_t len_1,
+					     const void *val_2,
+					     size_t len_2)
+{
+	struct asymmetric_key_id *kid;
+
+	/* The public identifier stores its length in an unsigned short. */
+	if (len_1 > USHRT_MAX || len_2 > USHRT_MAX - len_1)
+		return ERR_PTR(-EOVERFLOW);
+	kid = kmalloc(sizeof(struct asymmetric_key_id) + len_1 + len_2,
+		      GFP_KERNEL);
+	if (!kid)
+		return ERR_PTR(-ENOMEM);
+	kid->len = len_1 + len_2;
+	if (len_1)
+		memcpy(kid->data, val_1, len_1);
+	if (len_2)
+		memcpy(kid->data + len_1, val_2, len_2);
+	return kid;
+}
+EXPORT_SYMBOL_GPL(asymmetric_key_generate_id);
+
+/**
+ * asymmetric_key_id_same - Return true if two asymmetric key IDs are the same
+ * @kid1: First key ID
+ * @kid2: Second key ID
+ */
+bool asymmetric_key_id_same(const struct asymmetric_key_id *kid1,
+			    const struct asymmetric_key_id *kid2)
+{
+	if (!kid1 || !kid2)
+		return false;
+	if (kid1->len != kid2->len)
+		return false;
+	return memcmp(kid1->data, kid2->data, kid1->len) == 0;
+}
+EXPORT_SYMBOL_GPL(asymmetric_key_id_same);
+
 /*
  * Match asymmetric keys on (part of) their name
  * We have some shorthand methods for matching keys.  We allow:
