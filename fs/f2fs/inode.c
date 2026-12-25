@@ -156,7 +156,10 @@ static bool f2fs_valid_hidden_quota_node(struct f2fs_sb_info *sbi,
 				le32_to_cpu(sbi->raw_super->feature));
 	int extra = f2fs_raw_extra_isize(ri, expected);
 
-	if (extra < 0)
+	if (extra < 0 ||
+	    (extra == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE &&
+	     (le32_to_cpu(ri->i_projid) != F2FS_DEF_PROJID ||
+	      (le32_to_cpu(ri->i_flags) & F2FS_PROJINHERIT_FL))))
 		return false;
 
 	return RAW_IS_INODE(node) && le32_to_cpu(node->footer.nid) == nid &&
@@ -243,6 +246,7 @@ static int do_read_inode(struct inode *inode)
 	struct f2fs_inode_info *fi = F2FS_I(inode);
 	struct page *node_page;
 	struct f2fs_inode *ri;
+	kprojid_t projid;
 	int extra;
 
 	/* Check if ino is within scope */
@@ -260,9 +264,9 @@ static int do_read_inode(struct inode *inode)
 	ri = F2FS_INODE(node_page);
 	extra = f2fs_raw_extra_isize(ri, f2fs_extra_attr_profile_size(sbi,
 					le32_to_cpu(sbi->raw_super->feature)));
-	if (extra < 0) {
+	if (extra < 0 || f2fs_project_id_from_raw(ri, extra, &projid)) {
 		f2fs_put_page(node_page, 1);
-		return extra;
+		return extra < 0 ? extra : -EINVAL;
 	}
 #ifdef CONFIG_QUOTA
 	if (f2fs_is_hidden_quota_inode(sbi, inode->i_ino) &&
@@ -273,6 +277,7 @@ static int do_read_inode(struct inode *inode)
 #endif
 	/* Immutable geometry before any extent or inline/rdev interpretation. */
 	fi->i_extra_isize = extra;
+	fi->i_projid = projid;
 
 	inode->i_mode = le16_to_cpu(ri->i_mode);
 	i_uid_write(inode, le32_to_cpu(ri->i_uid));
@@ -292,6 +297,8 @@ static int do_read_inode(struct inode *inode)
 	fi->i_current_depth = le32_to_cpu(ri->i_current_depth);
 	fi->i_xattr_nid = le32_to_cpu(ri->i_xattr_nid);
 	fi->i_flags = le32_to_cpu(ri->i_flags);
+	if (extra == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE && !S_ISDIR(inode->i_mode))
+		fi->i_flags &= ~F2FS_PROJINHERIT_FL;
 	fi->flags = 0;
 	fi->i_advise = ri->i_advise;
 	fi->i_pino = le32_to_cpu(ri->i_pino);
@@ -419,6 +426,9 @@ int update_inode(struct inode *inode, struct page *node_page)
 	struct f2fs_inode *ri;
 	struct extent_tree *et = F2FS_I(inode)->extent_tree;
 
+	if (F2FS_I(inode)->i_extra_isize == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE &&
+	    !f2fs_valid_project_id(F2FS_I(inode)->i_projid))
+		return -EINVAL;
 	f2fs_inode_synced(inode);
 
 	f2fs_wait_on_page_writeback(node_page, NODE, true);
@@ -441,6 +451,7 @@ int update_inode(struct inode *inode, struct page *node_page)
 		memset(&ri->i_ext, 0, sizeof(ri->i_ext));
 	}
 	set_raw_inline(inode, ri);
+	f2fs_project_id_to_raw(inode, ri);
 
 	ri->i_atime = cpu_to_le64(inode->i_atime.tv_sec);
 	ri->i_ctime = cpu_to_le64(inode->i_ctime.tv_sec);

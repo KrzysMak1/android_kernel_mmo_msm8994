@@ -445,6 +445,7 @@ static struct inode *f2fs_alloc_inode(struct super_block *sb)
 	fi->i_dir_level = F2FS_SB(sb)->dir_level;
 
 	fi->i_extra_isize = 0;
+	fi->i_projid = make_kprojid(&init_user_ns, F2FS_DEF_PROJID);
 
 	return &fi->vfs_inode;
 }

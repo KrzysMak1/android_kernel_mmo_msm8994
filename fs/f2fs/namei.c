@@ -50,10 +50,13 @@ static struct inode *f2fs_new_inode(struct inode *dir, umode_t mode)
 	f2fs_unlock_op(sbi);
 
 	nid_free = true;
+	inode->i_ino = ino;
 
 	inode_init_owner(inode, dir, mode);
+	err = f2fs_init_project_id(inode, dir);
+	if (err)
+		goto fail;
 
-	inode->i_ino = ino;
 	inode->i_blocks = 0;
 	inode->i_mtime = inode->i_atime = inode->i_ctime = current_time(inode);
 	inode->i_generation = sbi->s_next_generation++;
