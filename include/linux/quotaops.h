@@ -102,6 +102,9 @@ int dquot_set_dqblk(struct super_block *sb, struct kqid id,
 int __dquot_transfer(struct inode *inode, struct dquot **transfer_to);
 int dquot_transfer(struct inode *inode, struct iattr *iattr);
 int dquot_transfer_checked(struct inode *inode, struct iattr *iattr);
+struct dquot *dquot_prepare_project_transfer(struct inode *inode, kprojid_t projid);
+int dquot_transfer_project_prepared(struct inode *inode, kprojid_t old,
+				    kprojid_t new, struct dquot **prepared);
 
 static inline struct mem_dqinfo *sb_dqinfo(struct super_block *sb, int type)
 {
