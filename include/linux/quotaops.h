@@ -115,6 +115,9 @@ int dquot_transfer_owner_prepared(struct inode *inode, struct iattr *attr,
 struct dquot *dquot_prepare_project_transfer(struct inode *inode, kprojid_t projid);
 int dquot_transfer_project_prepared(struct inode *inode, kprojid_t old,
 				    kprojid_t new, struct dquot **prepared);
+int dquot_transfer_owner_project_prepared(struct inode *inode,
+		struct iattr *attr, kprojid_t old, kprojid_t new,
+		struct dquot **prepared, unsigned int mask);
 
 static inline struct mem_dqinfo *sb_dqinfo(struct super_block *sb, int type)
 {
