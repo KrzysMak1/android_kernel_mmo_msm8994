@@ -114,6 +114,7 @@ struct f2fs_mount_info {
 
 #define F2FS_FEATURE_ENCRYPT	0x0001
 #define F2FS_FEATURE_BLKZONED	0x0002
+#define F2FS_FEATURE_EXTRA_ATTR	0x0008
 #define F2FS_FEATURE_QUOTA_INO	0x0080
 
 #define F2FS_HAS_FEATURE(sb, mask)					\
@@ -1010,6 +1011,8 @@ enum {
 	SBI_QUOTA_NEED_REPAIR,			/* sticky hidden quota repair state */
 	SBI_QUOTA_SKIP_FLUSH,			/* deferred in this checkpoint */
 #endif
+	/* Reserved until complete immutable geometry mount owner exists. */
+	SBI_EXTRA_ATTR_4B_SELECTED,
 };
 
 enum {
@@ -2369,6 +2372,40 @@ static inline void f2fs_i_pino_write(struct inode *inode, nid_t pino)
 	f2fs_mark_inode_dirty_sync(inode, true);
 }
 
+#define F2FS_EXTRA_ATTR_4B_SIZE \
+	(offsetof(struct f2fs_inode, i_projid) - \
+	 offsetof(struct f2fs_inode, i_extra_isize))
+
+/* Geometry selection is separate from filesystem feature admission. */
+static inline int f2fs_extra_attr_profile_size(struct f2fs_sb_info *sbi,
+					       u32 feature)
+{
+	BUILD_BUG_ON(SBI_EXTRA_ATTR_4B_SELECTED >= BITS_PER_LONG);
+	if (!(feature & F2FS_FEATURE_EXTRA_ATTR))
+		return is_sbi_flag_set(sbi, SBI_EXTRA_ATTR_4B_SELECTED) ? -EINVAL : 0;
+	if (!is_sbi_flag_set(sbi, SBI_EXTRA_ATTR_4B_SELECTED) ||
+	    (feature & ~(F2FS_FEATURE_EXTRA_ATTR | F2FS_FEATURE_ENCRYPT |
+			 F2FS_FEATURE_QUOTA_INO)))
+		return -EOPNOTSUPP;
+	return F2FS_EXTRA_ATTR_4B_SIZE;
+}
+
+/* Disk units are bytes; existing address helpers consume whole words. */
+static inline int f2fs_raw_extra_isize(const struct f2fs_inode *ri,
+				      int expected)
+{
+	if (expected < 0)
+		return expected;
+	if (!expected)
+		return (ri->i_inline & F2FS_EXTRA_ATTR) ? -EINVAL : 0;
+	if (expected != F2FS_EXTRA_ATTR_4B_SIZE ||
+	    !(ri->i_inline & F2FS_EXTRA_ATTR) ||
+	    le16_to_cpu(ri->i_extra_isize) != expected ||
+	    le16_to_cpu(ri->i_inline_xattr_size))
+		return -EINVAL;
+	return expected;
+}
+
 static inline void get_inline_info(struct inode *inode, struct f2fs_inode *ri)
 {
 	struct f2fs_inode_info *fi = F2FS_I(inode);
@@ -2388,6 +2425,11 @@ static inline void get_inline_info(struct inode *inode, struct f2fs_inode *ri)
 static inline void set_raw_inline(struct inode *inode, struct f2fs_inode *ri)
 {
 	ri->i_inline = 0;
+	if (F2FS_I(inode)->i_extra_isize == F2FS_EXTRA_ATTR_4B_SIZE) {
+		ri->i_inline |= F2FS_EXTRA_ATTR;
+		ri->i_extra_isize = cpu_to_le16(F2FS_EXTRA_ATTR_4B_SIZE);
+		ri->i_inline_xattr_size = 0;
+	}
 
 	if (is_inode_flag_set(inode, FI_INLINE_XATTR))
 		ri->i_inline |= F2FS_INLINE_XATTR;
