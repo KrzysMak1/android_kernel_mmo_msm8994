@@ -38,7 +38,7 @@ clean-files += rsaprivkey-asn1.c rsaprivkey-asn1.h
 
 rsa_raw_generic-y := rsapubkey-asn1.o rsaprivkey-asn1.o rsa.o rsa_helper.o
 obj-$(CONFIG_CRYPTO_RSA_RAW) += rsa_raw_generic.o
-obj-$(CONFIG_CRYPTO_RSA_SIG) += rsassa-pkcs1.o
+obj-$(CONFIG_CRYPTO_RSA_SIG) += rsassa-pkcs1.o raw_public_key.o
 
 cryptomgr-y := algboss.o testmgr.o
 
