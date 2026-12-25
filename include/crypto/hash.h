@@ -15,6 +15,8 @@
 
 #include <linux/crypto.h>
 
+#define HASH_MAX_DIGESTSIZE	 64
+
 struct crypto_ahash;
 
 struct hash_alg_common {
