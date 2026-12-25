@@ -108,6 +108,12 @@ static void __recover_inline_status(struct inode *inode, struct page *ipage)
 
 	while (start < end) {
 		if (*start++) {
+			/* In-memory data-present interpretation is still required
+			 * for reads, but never dirty the raw inline flag on RO. */
+			if (f2fs_hidden_selected_no_write(F2FS_I_SB(inode))) {
+				set_bit(FI_DATA_EXIST, &F2FS_I(inode)->flags);
+				return;
+			}
 			f2fs_wait_on_page_writeback(ipage, NODE, true);
 
 			set_inode_flag(inode, FI_DATA_EXIST);
@@ -161,7 +167,7 @@ static bool f2fs_valid_hidden_quota_node(struct f2fs_sb_info *sbi,
 	const struct f2fs_inode *ri = &node->i;
 	int expected = f2fs_extra_attr_profile_size(sbi,
 				le32_to_cpu(sbi->raw_super->feature));
-	int extra = f2fs_raw_extra_isize(ri, expected);
+	int extra = f2fs_raw_extra_isize(sbi, ri, expected);
 
 	if (extra < 0 ||
 	    (extra == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE &&
@@ -175,6 +181,12 @@ static bool f2fs_valid_hidden_quota_node(struct f2fs_sb_info *sbi,
 		S_ISREG(le16_to_cpu(ri->i_mode)) && le32_to_cpu(ri->i_links) == 1 &&
 		(le32_to_cpu(ri->i_flags) & FS_IMMUTABLE_FL) &&
 		!(ri->i_advise & FADVISE_ENCRYPT_BIT) &&
+		(!(le32_to_cpu(sbi->raw_super->feature) & F2FS_FEATURE_VERITY) ||
+		 !(ri->i_advise & FADVISE_VERITY_BIT)) &&
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		(!is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) ||
+		 !(ri->i_advise & FADVISE_VERITY_BIT)) &&
+#endif
 		ri->i_inline == (extra ? F2FS_EXTRA_ATTR : 0) &&
 		le64_to_cpu(ri->i_size) && le64_to_cpu(ri->i_blocks) > 1;
 }
@@ -305,7 +317,7 @@ static int do_read_inode(struct inode *inode)
 		return PTR_ERR(node_page);
 
 	ri = F2FS_INODE(node_page);
-	extra = f2fs_raw_extra_isize(ri, f2fs_extra_attr_profile_size(sbi,
+	extra = f2fs_raw_extra_isize(sbi, ri, f2fs_extra_attr_profile_size(sbi,
 					le32_to_cpu(sbi->raw_super->feature)));
 	if (extra < 0 || f2fs_project_id_from_raw(ri, extra, &projid)) {
 		f2fs_put_page(node_page, 1);
@@ -347,8 +359,16 @@ static int do_read_inode(struct inode *inode)
 	fi->i_pino = le32_to_cpu(ri->i_pino);
 	fi->i_dir_level = ri->i_dir_level;
 
-	if (f2fs_init_extent_tree(inode, &ri->i_ext))
+	if (f2fs_hidden_selected_no_write(sbi)) {
+		struct f2fs_extent extent;
+
+		/* The extent cache can discard an unusable largest extent.
+		 * Interpret a local copy on RO, not the raw node page. */
+		memcpy(&extent, &ri->i_ext, sizeof(extent));
+		f2fs_init_extent_tree(inode, &extent);
+	} else if (f2fs_init_extent_tree(inode, &ri->i_ext)) {
 		set_page_dirty(node_page);
+	}
 
 	get_inline_info(inode, ri);
 
@@ -374,6 +394,19 @@ static int do_read_inode(struct inode *inode)
 	return 0;
 }
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+/* Real VFS inode contract for the explicitly selected system-file owner.
+ * The raw node was already validated before its fields were imported. */
+static bool f2fs_clean_hidden_iget_valid(struct inode *inode)
+{
+	return S_ISREG(inode->i_mode) && inode->i_nlink == 1 &&
+		IS_IMMUTABLE(inode) && IS_NOQUOTA(inode) &&
+		!is_bad_inode(inode) && !file_is_encrypt(inode) &&
+		!file_is_verity(inode) &&
+		!(mapping_gfp_mask(inode->i_mapping) & __GFP_FS);
+}
+#endif
+
 struct inode *f2fs_iget(struct super_block *sb, unsigned long ino)
 {
 	struct f2fs_sb_info *sbi = F2FS_SB(sb);
@@ -391,7 +424,12 @@ struct inode *f2fs_iget(struct super_block *sb, unsigned long ino)
 			mapping_set_gfp_mask(inode->i_mapping,
 				mapping_gfp_mask(inode->i_mapping) & ~__GFP_FS);
 		} else if (!IS_NOQUOTA(inode) ||
-			   (mapping_gfp_mask(inode->i_mapping) & __GFP_FS)) {
+			   (mapping_gfp_mask(inode->i_mapping) & __GFP_FS)
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+			   || (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) &&
+			       !f2fs_clean_hidden_iget_valid(inode))
+#endif
+			   ) {
 			iput(inode);
 			return ERR_PTR(-EINVAL);
 		}
@@ -440,6 +478,14 @@ make_now:
 		goto bad_inode;
 	}
 	f2fs_set_inode_flags(inode);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) &&
+	    f2fs_is_hidden_quota_inode(sbi, ino) &&
+	    !f2fs_clean_hidden_iget_valid(inode)) {
+		ret = -EINVAL;
+		goto bad_inode;
+	}
+#endif
 	unlock_new_inode(inode);
 	trace_f2fs_iget(inode);
 	return inode;
@@ -468,6 +514,12 @@ int update_inode(struct inode *inode, struct page *node_page)
 {
 	struct f2fs_inode *ri;
 	struct extent_tree *et = F2FS_I(inode)->extent_tree;
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+
+	/* Some internal callers bypass write_inode: do not clear actual
+	 * dirty bookkeeping or mutate the raw node after RO admission. */
+	if (unlikely(f2fs_hidden_selected_no_write(sbi)))
+		return f2fs_hidden_terminal_no_write(sbi) ? -EIO : -EROFS;
 
 	if (F2FS_I(inode)->i_extra_isize == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE &&
 	    !f2fs_valid_project_id(F2FS_I(inode)->i_projid))
@@ -525,6 +577,8 @@ int update_inode_page(struct inode *inode)
 	struct page *node_page;
 	int ret = 0;
 retry:
+	if (unlikely(f2fs_hidden_selected_no_write(sbi)))
+		return f2fs_hidden_terminal_no_write(sbi) ? -EIO : -EROFS;
 	node_page = get_node_page(sbi, inode->i_ino);
 	if (IS_ERR(node_page)) {
 		int err = PTR_ERR(node_page);
@@ -551,6 +605,8 @@ int f2fs_write_inode(struct inode *inode, struct writeback_control *wbc)
 
 	if (!is_inode_flag_set(inode, FI_DIRTY_INODE))
 		return 0;
+	if (unlikely(f2fs_hidden_selected_no_write(sbi)))
+		return f2fs_hidden_terminal_no_write(sbi) ? -EIO : -EROFS;
 
 	/*
 	 * We need to balance fs here to prevent from producing dirty node pages
@@ -620,6 +676,28 @@ int f2fs_transfer_hidden_quota_por(struct inode *inode, struct iattr *attr)
 }
 #endif
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+/* An inode being destroyed cannot retain a gdirty_list entry.
+ * Like the donor CP-error eviction cleanup, release only actual in-memory
+ * dirty-inode bookkeeping; this is not successful inode writeback. */
+static void f2fs_consume_dying_hidden_inode_metadata(struct inode *inode)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+
+	if (!is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) ||
+	    !is_inode_flag_set(inode, FI_DIRTY_INODE))
+		return;
+	/* Eviction really owns the dying inode, including while an original
+	 * RW mount is now read-only but has not reached final unmount. */
+	if (!f2fs_cp_error(sbi) && !f2fs_hidden_selected_no_write(sbi))
+		return;
+
+	set_sbi_flag(sbi, SBI_NEED_FSCK);
+	f2fs_hidden_quota_mark_repair(sbi);
+	f2fs_inode_synced(inode);
+}
+#endif
+
 /*
  * Called at the last iput() if i_nlink is zero
  */
@@ -647,6 +725,19 @@ void f2fs_evict_inode(struct inode *inode)
 
 	if (inode->i_nlink || is_bad_inode(inode))
 		goto no_delete;
+
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	if (f2fs_hidden_selected_no_write(sbi)) {
+		/* The real VFS cache is being evicted, not its stored inode.
+		 * Keep the existing orphan, node and quota charge; release
+		 * only the dying inode's in-memory references below. */
+		if (sbi->hidden_mount_writable) {
+			set_sbi_flag(sbi, SBI_NEED_FSCK);
+			f2fs_hidden_quota_mark_repair(sbi);
+		}
+		goto no_delete;
+	}
+#endif
 
 	/* Eviction cannot return an error. Checked initialization marks the
 	 * hidden quota metadata for repair; complete the existing cleanup.
@@ -701,6 +792,9 @@ no_delete:
 	stat_dec_inline_xattr(inode);
 	stat_dec_inline_dir(inode);
 	stat_dec_inline_inode(inode);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	f2fs_consume_dying_hidden_inode_metadata(inode);
+#endif
 
 	/* ino == 0, if f2fs_new_inode() was failed t*/
 	if (inode->i_ino)

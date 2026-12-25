@@ -243,7 +243,9 @@ static int f2fs_write_meta_page(struct page *page,
 		goto redirty_out;
 	if (wbc->for_reclaim && page->index < GET_SUM_BLOCK(sbi, 0))
 		goto redirty_out;
-	if (unlikely(f2fs_cp_error(sbi)))
+	if (unlikely(f2fs_cp_error(sbi) || f2fs_hidden_selected_no_write(sbi)))
+		goto redirty_out;
+	if (!f2fs_hidden_terminal_write_begin(sbi, wbc->for_reclaim))
 		goto redirty_out;
 
 	write_meta_page(sbi, page);
@@ -258,6 +260,7 @@ static int f2fs_write_meta_page(struct page *page,
 	if (unlikely(f2fs_cp_error(sbi)))
 		f2fs_submit_merged_write(sbi, META);
 
+	f2fs_hidden_terminal_write_end(sbi);
 	return 0;
 
 redirty_out:
@@ -271,7 +274,8 @@ static int f2fs_write_meta_pages(struct address_space *mapping,
 	struct f2fs_sb_info *sbi = F2FS_M_SB(mapping);
 	long diff, written;
 
-	if (unlikely(is_sbi_flag_set(sbi, SBI_POR_DOING)))
+	if (unlikely(is_sbi_flag_set(sbi, SBI_POR_DOING) ||
+			f2fs_hidden_selected_no_write(sbi)))
 		goto skip_write;
 
 	/* collect a number of dirty meta pages and write together */
@@ -1250,6 +1254,12 @@ static void update_ckpt_flags(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 
 	/* set this flag to activate crc|cp_ver for recovery */
 	__set_ckpt_flags(ckpt, CP_CRC_RECOVERY_FLAG);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	/* A real checkpoint from this selected owner now has CRC-tagged
+	 * node versions. Do not retain the formatter's NOCRC mode. */
+	if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED))
+		__clear_ckpt_flags(ckpt, CP_NOCRC_RECOVERY_FLAG);
+#endif
 
 	spin_unlock_irqrestore(&sbi->cp_lock, flags);
 }
@@ -1470,6 +1480,8 @@ int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 	bool quota_cp = false, quota_synced = false, quota_held = false;
 	bool had_quota_marker;
 
+	if (is_sbi_flag_set(sbi, SBI_QUOTA_TERMINAL_DETACH))
+		return -EIO;
 	if (f2fs_has_any_hidden_quota_identity(sbi) && !quota_locked)
 		return -EAGAIN;
 #endif

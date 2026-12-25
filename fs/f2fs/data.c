@@ -23,6 +23,7 @@
 #include <linux/mm.h>
 #include <linux/memcontrol.h>
 #include <linux/cleancache.h>
+
 #if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
 #include <linux/cpumask.h>
 #endif
@@ -61,6 +62,65 @@ static bool __is_cp_guaranteed(struct page *page)
 	return false;
 }
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+void f2fs_init_bio_lifetime(struct f2fs_sb_info *sbi)
+{
+	spin_lock_init(&sbi->bio_lifetime_lock);
+	init_waitqueue_head(&sbi->bio_lifetime_wait);
+}
+
+static bool f2fs_bio_lifetime_selected(struct f2fs_sb_info *sbi)
+{
+	return sbi && is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED);
+}
+
+static void f2fs_bio_lifetime_get(struct f2fs_sb_info *sbi)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&sbi->bio_lifetime_lock, flags);
+	sbi->bio_lifetime_count++;
+	spin_unlock_irqrestore(&sbi->bio_lifetime_lock, flags);
+}
+
+static void f2fs_bio_lifetime_put(struct f2fs_sb_info *sbi)
+{
+	unsigned long flags;
+
+	if (!f2fs_bio_lifetime_selected(sbi))
+		return;
+	spin_lock_irqsave(&sbi->bio_lifetime_lock, flags);
+	if (!--sbi->bio_lifetime_count)
+		wake_up_all(&sbi->bio_lifetime_wait);
+	/* The waiter must take this lock before observing zero. This is the
+	 * final access to sbi by the callback, including on the last put. */
+	spin_unlock_irqrestore(&sbi->bio_lifetime_lock, flags);
+}
+
+static bool f2fs_bio_lifetime_idle(struct f2fs_sb_info *sbi)
+{
+	unsigned long flags;
+	bool idle;
+
+	spin_lock_irqsave(&sbi->bio_lifetime_lock, flags);
+	idle = !sbi->bio_lifetime_count;
+	spin_unlock_irqrestore(&sbi->bio_lifetime_lock, flags);
+	return idle;
+}
+
+/* The mount owner has stopped independent submitters and flushed merged
+ * writes. Deferred verification may still issue a nested read while its
+ * outer BIO reference is held. Zero therefore means no completion owner
+ * can still use the mount. This is not a producer-stop operation. */
+void f2fs_wait_bio_lifetime(struct f2fs_sb_info *sbi)
+{
+	if (f2fs_bio_lifetime_selected(sbi))
+		wait_event(sbi->bio_lifetime_wait, f2fs_bio_lifetime_idle(sbi));
+}
+#else
+static inline void f2fs_bio_lifetime_put(struct f2fs_sb_info *sbi) { }
+#endif
+
 #if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
 #define NUM_PREALLOC_POST_READ_CTXS 128
 static struct kmem_cache *bio_post_read_ctx_cache;
@@ -74,6 +134,9 @@ enum bio_post_read_step {
 
 struct bio_post_read_ctx {
 	struct bio *bio;
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	struct f2fs_sb_info *lifetime_owner;
+#endif
 	struct work_struct work;
 	struct workqueue_struct *wq;
 #ifdef CONFIG_FS_VERITY
@@ -82,6 +145,16 @@ struct bio_post_read_ctx {
 	unsigned int cur_step;
 	unsigned int enabled_steps;
 };
+
+static struct f2fs_sb_info *f2fs_post_read_lifetime_owner(
+					struct bio_post_read_ctx *ctx)
+{
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	return ctx->lifetime_owner;
+#else
+	return NULL;
+#endif
+}
 
 /* Release the post-read context before publishing any page. */
 static void f2fs_release_read_ctx(struct bio *bio)
@@ -100,7 +173,8 @@ static void f2fs_free_read_bio(struct bio *bio)
 	bio_put(bio);
 }
 
-static void f2fs_finish_post_read_bio(struct bio *bio, int err)
+static void f2fs_finish_post_read_bio(struct bio *bio, int err,
+					struct f2fs_sb_info *owner)
 {
 	struct bio_vec *bv;
 	int i;
@@ -119,6 +193,7 @@ static void f2fs_finish_post_read_bio(struct bio *bio, int err)
 		unlock_page(page);
 	}
 	bio_put(bio);
+	f2fs_bio_lifetime_put(owner);
 }
 
 static void bio_post_read_processing(struct bio_post_read_ctx *ctx);
@@ -129,6 +204,7 @@ static void decrypt_work(struct work_struct *work)
 	struct bio_post_read_ctx *ctx =
 		container_of(work, struct bio_post_read_ctx, work);
 	struct bio *bio = ctx->bio;
+	struct f2fs_sb_info *owner = f2fs_post_read_lifetime_owner(ctx);
 	bool needs_verify = false;
 #ifndef CONFIG_FS_VERITY
 	struct bio_vec *bv;
@@ -150,7 +226,7 @@ static void decrypt_work(struct work_struct *work)
 	if (needs_verify)
 		bio_post_read_processing(ctx);
 	else
-		f2fs_finish_post_read_bio(bio, 0);
+		f2fs_finish_post_read_bio(bio, 0, owner);
 }
 #endif
 
@@ -160,13 +236,14 @@ static void verity_verify_work(struct work_struct *work)
 	struct bio_post_read_ctx *ctx =
 		container_of(work, struct bio_post_read_ctx, work);
 	struct bio *bio = ctx->bio;
+	struct f2fs_sb_info *owner = f2fs_post_read_lifetime_owner(ctx);
 
 	/* Verification can recursively need the decrypt queue and another
 	 * mempool context. Release ours before the first metadata read.
 	 */
 	f2fs_release_read_ctx(bio);
 	fsverity_verify_bio(bio);
-	f2fs_finish_post_read_bio(bio, 0);
+	f2fs_finish_post_read_bio(bio, 0, owner);
 }
 #endif
 
@@ -193,7 +270,8 @@ static void bio_post_read_processing(struct bio_post_read_ctx *ctx)
 #endif
 		/* fall through */
 	default:
-		f2fs_finish_post_read_bio(ctx->bio, 0);
+		f2fs_finish_post_read_bio(ctx->bio, 0,
+					f2fs_post_read_lifetime_owner(ctx));
 	}
 }
 
@@ -276,6 +354,7 @@ void f2fs_destroy_post_read_wq(struct f2fs_sb_info *sbi)
 static void f2fs_read_end_io(struct bio *bio, int err)
 {
 	struct bio_vec *bvec;
+	struct f2fs_sb_info *owner = NULL;
 	int i;
 
 #ifdef CONFIG_F2FS_FAULT_INJECTION
@@ -291,6 +370,7 @@ static void f2fs_read_end_io(struct bio *bio, int err)
 			f2fs_post_read_end_io(bio);
 			return;
 		}
+		owner = f2fs_post_read_lifetime_owner(bio->bi_private);
 		/* Preserve the legacy direct completion with no live new context. */
 		f2fs_release_read_ctx(bio);
 	}
@@ -309,7 +389,21 @@ static void f2fs_read_end_io(struct bio *bio, int err)
 		unlock_page(page);
 	}
 	bio_put(bio);
+	f2fs_bio_lifetime_put(owner);
 }
+
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+/* An ordinary read has no post-read context. The submitted BIO directly
+ * carries the retained mount owner, never a page-derived or bdev guess. */
+static void f2fs_read_owned_end_io(struct bio *bio, int err)
+{
+	struct f2fs_sb_info *owner = bio->bi_private;
+
+	bio->bi_private = NULL;
+	f2fs_read_end_io(bio, err);
+	f2fs_bio_lifetime_put(owner);
+}
+#endif
 
 static void f2fs_write_end_io(struct bio *bio, int err)
 {
@@ -347,6 +441,7 @@ static void f2fs_write_end_io(struct bio *bio, int err)
 		wake_up(&sbi->cp_wait);
 
 	bio_put(bio);
+	f2fs_bio_lifetime_put(sbi);
 }
 
 /*
@@ -450,6 +545,26 @@ submit_io:
 		trace_f2fs_submit_read_bio(sbi->sb, type, bio);
 	else
 		trace_f2fs_submit_write_bio(sbi->sb, type, bio);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	if (f2fs_bio_lifetime_selected(sbi)) {
+		if (is_read_io(bio_op(bio))) {
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
+			if (bio->bi_private) {
+				struct bio_post_read_ctx *ctx = bio->bi_private;
+
+				ctx->lifetime_owner = sbi;
+			} else
+#endif
+			{
+				bio->bi_private = sbi;
+				bio->bi_end_io = f2fs_read_owned_end_io;
+			}
+		}
+		/* Real acquisition only at submission, after all preparation.
+		 * Synchronous completion may run before submit_bio returns. */
+		f2fs_bio_lifetime_get(sbi);
+	}
+#endif
 	submit_bio(bio_op(bio), bio);
 }
 
@@ -605,10 +720,9 @@ int f2fs_submit_page_bio(struct f2fs_io_info *fio)
 	}
 	bio_set_op_attrs(bio, fio->op, fio->op_flags);
 
-	__submit_bio(fio->sbi, bio, fio->type);
-
 	if (!is_read_io(fio->op))
 		inc_page_count(fio->sbi, WB_DATA_TYPE(fio->page));
+	__submit_bio(fio->sbi, bio, fio->type);
 	return 0;
 }
 
@@ -1421,6 +1535,9 @@ static struct bio *f2fs_grab_bio(struct inode *inode, block_t blkaddr,
 			return ERR_PTR(-ENOMEM);
 		}
 		ctx->bio = bio;
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		ctx->lifetime_owner = NULL;
+#endif
 		ctx->wq = sbi->post_read_wq;
 		ctx->enabled_steps = encrypted ? 1 << STEP_DECRYPT : 0;
 #ifdef CONFIG_FS_VERITY
@@ -1861,6 +1978,17 @@ int do_write_data_page(struct f2fs_io_info *fio)
 	/* Deadlock due to between page->lock and f2fs_lock_op */
 	if (fio->need_lock == LOCK_REQ && !f2fs_trylock_op(fio->sbi))
 		return -EAGAIN;
+#ifdef CONFIG_QUOTA
+	/* Hidden quota OPU submission owns cp_rwsem. The terminal owner
+	 * publishes this one-way boundary while holding its writer. */
+	if (f2fs_is_hidden_quota_io(inode) &&
+	    (is_sbi_flag_set(fio->sbi, SBI_QUOTA_TERMINAL_DETACH) ||
+	     f2fs_hidden_selected_no_write(fio->sbi))) {
+		err = is_sbi_flag_set(fio->sbi, SBI_QUOTA_TERMINAL_DETACH) ?
+			-EIO : -EROFS;
+		goto out;
+	}
+#endif
 
 	err = get_dnode_of_data(&dn, page->index, LOOKUP_NODE);
 	if (err)
@@ -1973,6 +2101,20 @@ static int __write_data_page(struct page *page, bool *submitted,
 
 	if (unlikely(is_sbi_flag_set(sbi, SBI_POR_DOING)))
 		goto redirty_out;
+
+	/* Prior dirty regular data remains charged until actual eviction.
+	 * No new selected writeback admission after observing RO/terminal. */
+	if (unlikely(f2fs_hidden_selected_no_write(sbi))) {
+		err = (f2fs_cp_error(sbi) || f2fs_hidden_terminal_no_write(sbi)) ?
+			-EIO : -EROFS;
+		if (f2fs_cp_error(sbi))
+			mapping_set_error(page->mapping, -EIO);
+#ifdef CONFIG_QUOTA
+		if (hidden_quota)
+			f2fs_hidden_quota_mark_repair(sbi);
+#endif
+		goto redirty_out;
+	}
 
 	if (page->index < end_index)
 		goto write;
@@ -2281,7 +2423,8 @@ static int f2fs_write_data_pages(struct address_space *mapping,
 		return 0;
 
 	/* during POR, we don't need to trigger writepage at all. */
-	if (unlikely(is_sbi_flag_set(sbi, SBI_POR_DOING)))
+	if (unlikely(is_sbi_flag_set(sbi, SBI_POR_DOING) ||
+			f2fs_hidden_selected_no_write(sbi)))
 		goto skip_write;
 
 	if (S_ISDIR(inode->i_mode) && wbc->sync_mode == WB_SYNC_NONE &&
@@ -2436,6 +2579,8 @@ static int f2fs_write_begin(struct file *file, struct address_space *mapping,
 	int err = 0;
 
 	trace_f2fs_write_begin(inode, pos, len, flags);
+	if (unlikely(f2fs_hidden_selected_no_write(sbi)))
+		return f2fs_hidden_terminal_no_write(sbi) ? -EIO : -EROFS;
 #ifdef CONFIG_FS_VERITY
 	verity_metadata = !file && f2fs_verity_metadata_write(inode, pos, len);
 	if (IS_VERITY(inode) || (f2fs_verity_in_progress(inode) && !verity_metadata))

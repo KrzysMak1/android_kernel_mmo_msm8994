@@ -178,10 +178,21 @@ static ssize_t f2fs_attr_store(struct kobject *kobj, struct attribute *attr,
 #ifdef CONFIG_QUOTA
 	ssize_t ret;
 
-	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	if (!f2fs_clean_mount_worker_tryget(sbi))
 		return -EAGAIN;
+#endif
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi)) {
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		f2fs_clean_mount_worker_put(sbi);
+#endif
+		return -EAGAIN;
+	}
 	ret = a->store ? a->store(a, sbi, buf, len) : 0;
 	f2fs_hidden_quota_lifecycle_put(sbi);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	f2fs_clean_mount_worker_put(sbi);
+#endif
 	return ret;
 #else
 	return a->store ? a->store(a, sbi, buf, len) : 0;
@@ -390,6 +401,13 @@ err_out:
 		remove_proc_entry("segment_bits", sbi->s_proc);
 		remove_proc_entry(sb->s_id, f2fs_proc_root);
 	}
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED)) {
+		sbi->s_proc = NULL;
+		kobject_put(&sbi->s_kobj);
+		wait_for_completion(&sbi->s_kobj_unregister);
+	}
+#endif
 	return err;
 }
 

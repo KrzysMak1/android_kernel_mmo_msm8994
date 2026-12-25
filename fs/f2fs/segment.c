@@ -442,6 +442,9 @@ int commit_inmem_pages(struct inode *inode)
  */
 void f2fs_balance_fs(struct f2fs_sb_info *sbi, bool need)
 {
+	/* No foreground GC/checkpoint admission from a dying RO caller. */
+	if (unlikely(f2fs_hidden_selected_no_write(sbi)))
+		return;
 #ifdef CONFIG_F2FS_FAULT_INJECTION
 	if (time_to_inject(sbi, FAULT_CHECKPOINT)) {
 		f2fs_show_injection_info(FAULT_CHECKPOINT);
@@ -463,7 +466,8 @@ void f2fs_balance_fs(struct f2fs_sb_info *sbi, bool need)
 	}
 }
 
-void f2fs_balance_fs_bg(struct f2fs_sb_info *sbi)
+static void f2fs_balance_fs_bg_common(struct f2fs_sb_info *sbi,
+					bool umount_held)
 {
 	/* try to shrink extent cache when there is no enough memory */
 	if (!available_free_memory(sbi, EXTENT_CACHE))
@@ -481,6 +485,10 @@ void f2fs_balance_fs_bg(struct f2fs_sb_info *sbi)
 	if (!is_idle(sbi) && !excess_dirty_nats(sbi))
 		return;
 
+	/* Cache reclaim above is read-only. Do not start media work on RO. */
+	if (unlikely(f2fs_hidden_selected_no_write(sbi)))
+		return;
+
 	/* checkpoint is the only way to shrink partial cached entries */
 	if (!available_free_memory(sbi, NAT_ENTRIES) ||
 			!available_free_memory(sbi, INO_ENTRIES) ||
@@ -493,7 +501,8 @@ void f2fs_balance_fs_bg(struct f2fs_sb_info *sbi)
 		/* DATA_FLUSH is already checkpoint-related work. Serialize it
 		 * before any data writeback, including preselector transitions.
 		 */
-		if (owned && !down_read_trylock(&sbi->sb->s_umount))
+		if (owned && !umount_held &&
+		    !down_read_trylock(&sbi->sb->s_umount))
 			return;
 #endif
 		if (test_opt(sbi, DATA_FLUSH)) {
@@ -506,13 +515,27 @@ void f2fs_balance_fs_bg(struct f2fs_sb_info *sbi)
 #ifdef CONFIG_QUOTA
 		if (owned) {
 			f2fs_sync_fs_locked(sbi->sb, true);
-			up_read(&sbi->sb->s_umount);
+			if (!umount_held)
+				up_read(&sbi->sb->s_umount);
 		} else
 #endif
 			f2fs_sync_fs(sbi->sb, true);
 		stat_inc_bg_cp_count(sbi->stat_info);
 	}
 }
+
+void f2fs_balance_fs_bg(struct f2fs_sb_info *sbi)
+{
+	f2fs_balance_fs_bg_common(sbi, false);
+}
+
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+void f2fs_balance_fs_bg_locked(struct f2fs_sb_info *sbi)
+{
+	lockdep_assert_held(&sbi->sb->s_umount);
+	f2fs_balance_fs_bg_common(sbi, true);
+}
+#endif
 
 static int __submit_flush_wait(struct f2fs_sb_info *sbi,
 				struct block_device *bdev)
@@ -570,7 +593,11 @@ repeat:
 			cmd->ret = ret;
 			complete(&cmd->wait);
 		}
-		fcc->dispatch_list = NULL;
+		ACCESS_ONCE(fcc->dispatch_list) = NULL;
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED))
+			wake_up_all(q);
+#endif
 	}
 
 	wait_event_interruptible(*q,
@@ -597,6 +624,10 @@ int f2fs_issue_flush(struct f2fs_sb_info *sbi)
 		atomic_inc(&fcc->issing_flush);
 		ret = submit_flush_wait(sbi);
 		atomic_dec(&fcc->issing_flush);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED))
+			wake_up_all(&fcc->flush_wait_queue);
+#endif
 
 		atomic_inc(&fcc->issued_flush);
 		return ret;
@@ -613,6 +644,10 @@ int f2fs_issue_flush(struct f2fs_sb_info *sbi)
 	if (fcc->f2fs_issue_flush) {
 		wait_for_completion(&cmd.wait);
 		atomic_dec(&fcc->issing_flush);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED))
+			wake_up_all(&fcc->flush_wait_queue);
+#endif
 	} else {
 		llist_del_all(&fcc->issue_list);
 		atomic_set(&fcc->issing_flush, 0);
@@ -673,6 +708,38 @@ int create_flush_cmd_control(struct f2fs_sb_info *sbi)
 	fcc->f2fs_issue_flush = thread;
 	return 0;
 }
+
+#ifdef CONFIG_QUOTA
+int f2fs_prepare_flush_thread_locked(struct f2fs_sb_info *sbi)
+{
+	struct flush_cmd_control *fcc = SM_I(sbi)->fcc_info;
+	struct task_struct *task;
+	dev_t dev = sbi->sb->s_bdev->bd_dev;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (!f2fs_has_hidden_quota_identity(sbi) || !fcc ||
+	    fcc->f2fs_issue_flush || fcc->dispatch_list ||
+	    !llist_empty(&fcc->issue_list) || atomic_read(&fcc->issing_flush))
+		return -EINVAL;
+	task = kthread_create(issue_flush_thread, sbi,
+			     "f2fs_flush-%u:%u", MAJOR(dev), MINOR(dev));
+	if (IS_ERR(task))
+		return PTR_ERR(task);
+	fcc->f2fs_issue_flush = task;
+	return 0;
+}
+
+void f2fs_wake_flush_thread_locked(struct f2fs_sb_info *sbi)
+{
+	struct flush_cmd_control *fcc = SM_I(sbi)->fcc_info;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (test_opt(sbi, FLUSH_MERGE) && fcc && fcc->f2fs_issue_flush)
+		wake_up_process(fcc->f2fs_issue_flush);
+}
+#endif
 
 void destroy_flush_cmd_control(struct f2fs_sb_info *sbi, bool free)
 {
@@ -1286,6 +1353,10 @@ void f2fs_wait_discard_bios(struct f2fs_sb_info *sbi)
 static bool f2fs_discard_worker_can_issue(struct f2fs_sb_info *sbi,
 		struct discard_cmd_control *dcc)
 {
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	if (!f2fs_clean_mount_workers_ready(sbi))
+		return false;
+#endif
 	return !f2fs_has_any_hidden_quota_identity(sbi) ||
 		!ACCESS_ONCE(dcc->transition_paused);
 }
@@ -1385,6 +1456,12 @@ static int issue_discard_thread(void *data)
 			continue;
 		if (kthread_should_stop())
 			return 0;
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (!f2fs_clean_mount_worker_tryget(sbi)) {
+			congestion_wait(BLK_RW_SYNC, HZ/50);
+			continue;
+		}
+#endif
 
 #ifdef CONFIG_QUOTA
 		owned = f2fs_has_any_hidden_quota_identity(sbi);
@@ -1392,6 +1469,9 @@ static int issue_discard_thread(void *data)
 			mutex_lock(&dcc->transition_lock);
 			if (!f2fs_discard_worker_can_issue(sbi, dcc)) {
 				mutex_unlock(&dcc->transition_lock);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+				f2fs_clean_mount_worker_put(sbi);
+#endif
 				continue;
 			}
 		}
@@ -1401,6 +1481,9 @@ static int issue_discard_thread(void *data)
 #ifdef CONFIG_QUOTA
 		if (owned)
 			mutex_unlock(&dcc->transition_lock);
+#endif
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		f2fs_clean_mount_worker_put(sbi);
 #endif
 
 		congestion_wait(BLK_RW_SYNC, HZ/50);
@@ -1577,6 +1660,52 @@ void release_discard_addrs(struct f2fs_sb_info *sbi)
 		kmem_cache_free(discard_entry_slab, entry);
 	}
 }
+
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+
+/* Final checked owner, after real node/meta eviction and all completion
+ * owners. No allocation can take another discard ref. Initial RO has
+ * never produced a command; every original RW command is now either an
+ * actual prepared-list owner or an actual submitted wait-list owner. */
+void f2fs_drain_hidden_final_discards_locked(struct f2fs_sb_info *sbi)
+{
+	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
+	bool issue;
+	int i;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (!sbi->hidden_mount_writable)
+		return;
+
+	issue = !f2fs_readonly(sbi->sb) && !f2fs_cp_error(sbi) &&
+		!is_sbi_flag_set(sbi, SBI_QUOTA_TERMINAL_DETACH);
+	if (issue)
+		f2fs_wait_discard_bios(sbi);
+	else
+		/* Only already submitted requests can remain in the wait list.
+		 * Never issue pending commands on a dying/forced-RO owner. */
+		__wait_discard_cmd(sbi, false);
+
+	mutex_lock(&dcc->cmd_lock);
+	if (!issue) {
+		/* All remaining pending-list commands are actual D_PREP/ref0:
+		 * all allocation users and the discard task have been joined,
+		 * and submitted commands were consumed from the wait list. */
+		for (i = 0; i < MAX_PLIST_NUM; i++) {
+			struct discard_cmd *dc, *tmp;
+
+			list_for_each_entry_safe(dc, tmp, &dcc->pend_list[i], list)
+				__detach_discard_cmd(dcc, dc);
+		}
+	}
+	release_discard_addrs(sbi);
+	mutex_unlock(&dcc->cmd_lock);
+	/* nr_discards records uncommitted entry-cache work, not a live
+	 * command; do not zero it to manufacture an idle controller. */
+}
+
+#endif
 
 /*
  * Should call clear_prefree_segments after checkpoint is done.
@@ -3627,6 +3756,14 @@ int build_segment_manager(struct f2fs_sb_info *sbi)
 
 	INIT_LIST_HEAD(&sm_info->sit_entry_set);
 
+#ifdef CONFIG_QUOTA
+	if (defer_discard) {
+		/* The unpublished owner needs direct flush, not a worker. */
+		err = f2fs_prepare_flush_cmd_control(sbi);
+		if (err)
+			return err;
+	} else
+#endif
 	if (!f2fs_readonly(sbi->sb)) {
 		err = create_flush_cmd_control(sbi);
 		if (err)
