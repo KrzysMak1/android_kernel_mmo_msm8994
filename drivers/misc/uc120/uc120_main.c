@@ -38,6 +38,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
+#include <linux/spinlock.h>
 #include <linux/usb.h>
 #include <linux/usb/dwc3-msm.h>
 #include <linux/wait.h>
@@ -82,15 +83,20 @@ struct uc120 {
 };
 
 static struct uc120 *uc120_dev;
+static DEFINE_SPINLOCK(uc120_dev_lock);
 
 static void uc120_wake(void)
 {
-	struct uc120 *uc = ACCESS_ONCE(uc120_dev);
+	struct uc120 *uc;
+	unsigned long flags;
 
+	spin_lock_irqsave(&uc120_dev_lock, flags);
+	uc = uc120_dev;
 	if (uc) {
 		uc->kick = true;
 		wake_up(&uc->wq);
 	}
+	spin_unlock_irqrestore(&uc120_dev_lock, flags);
 }
 
 static int uc120_set_mode_param(const char *val, const struct kernel_param *kp)
@@ -677,6 +683,7 @@ static int uc120_probe(struct spi_device *spi)
 {
 	struct device_node *np = spi->dev.of_node;
 	struct uc120 *uc;
+	unsigned long flags;
 	int rc, gpio;
 
 	if (!np)
@@ -744,7 +751,9 @@ static int uc120_probe(struct spi_device *spi)
 		device_remove_file(&spi->dev, &dev_attr_status);
 		return PTR_ERR(uc->thread);
 	}
+	spin_lock_irqsave(&uc120_dev_lock, flags);
 	uc120_dev = uc;
+	spin_unlock_irqrestore(&uc120_dev_lock, flags);
 	usb_register_notify(&uc120_usb_nb);
 	uc->pm_nb.notifier_call = uc120_pm_notify;
 	register_pm_notifier(&uc->pm_nb);
@@ -755,7 +764,13 @@ static int uc120_probe(struct spi_device *spi)
 
 static void uc120_quiesce(struct uc120 *uc, const char *why)
 {
-	uc120_dev = NULL;
+	unsigned long flags;
+
+	/* Withdraw before existing worker and hardware teardown. */
+	spin_lock_irqsave(&uc120_dev_lock, flags);
+	if (uc120_dev == uc)
+		uc120_dev = NULL;
+	spin_unlock_irqrestore(&uc120_dev_lock, flags);
 	uc->core.abort = true;
 	kthread_stop(uc->thread);
 	mutex_lock(&uc->lock);
