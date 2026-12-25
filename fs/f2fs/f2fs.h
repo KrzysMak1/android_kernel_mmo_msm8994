@@ -1590,6 +1590,19 @@ static inline void f2fs_restore_hidden_quota_repair(struct f2fs_sb_info *sbi)
 		set_sbi_flag(sbi, SBI_QUOTA_NEED_REPAIR);
 }
 
+static inline bool f2fs_project_ops_selected(struct f2fs_sb_info *sbi);
+
+/* Internal I/O pairing only, not a checkpoint/quotactl/mount owner. */
+static inline unsigned int f2fs_hidden_quota_provider_mask(struct f2fs_sb_info *sbi)
+{
+	if (sbi->sb->dq_op == &f2fs_hidden_quota_operations &&
+	    f2fs_has_hidden_quota_identity(sbi))
+		return F2FS_HIDDEN_QUOTA_MASK;
+	if (f2fs_project_ops_selected(sbi))
+		return F2FS_HIDDEN_PROJECT_QUOTA_MASK;
+	return 0;
+}
+
 static inline bool f2fs_hidden_quota_cp_enabled(struct f2fs_sb_info *sbi)
 {
 	return sbi->sb->dq_op == &f2fs_hidden_quota_operations &&
@@ -1909,7 +1922,7 @@ static inline bool f2fs_is_hidden_quota_file(struct inode *inode)
 /* The hidden provider must remain selected until its last page is drained. */
 static inline bool f2fs_is_hidden_quota_io(struct inode *inode)
 {
-	return inode->i_sb->dq_op == &f2fs_hidden_quota_operations &&
+	return f2fs_hidden_quota_provider_mask(F2FS_I_SB(inode)) &&
 		f2fs_is_hidden_quota_file(inode);
 }
 #endif
@@ -3053,6 +3066,10 @@ struct f2fs_hidden_quota_load_state {
 };
 int f2fs_load_hidden_quotas_locked(struct f2fs_sb_info *sbi,
 			unsigned int limits, struct f2fs_hidden_quota_load_state *state);
+int f2fs_validate_project_quota_fresh_locked(struct f2fs_sb_info *sbi,
+			unsigned int limits, struct inode * const *held);
+int f2fs_validate_project_quota_active_locked(struct f2fs_sb_info *sbi,
+			struct inode * const *held);
 int f2fs_abort_hidden_quota_por_locked(struct f2fs_sb_info *sbi,
 				struct f2fs_hidden_quota_load_state *state);
 int f2fs_finish_hidden_quota_load_locked(struct f2fs_sb_info *sbi,
