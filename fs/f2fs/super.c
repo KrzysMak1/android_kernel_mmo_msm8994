@@ -2437,6 +2437,7 @@ struct f2fs_clean_mount_state {
 	bool sysfs;
 	bool mode_known;
 	bool writable;
+	unsigned int limits;
 	unsigned long long cp_version;
 };
 
@@ -2493,12 +2494,13 @@ static int f2fs_prepare_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 	lockdep_assert_held(&sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
 	if (!state || state->root || state->sysfs || state->mode_known ||
-	    state->writable || state->cp_version ||
+	    state->writable || state->limits || state->cp_version ||
 	    state->load.started || state->load.required ||
 	    state->load.loaded || state->load.por ||
 	    state->load.selected_here || state->load.cp_version ||
 	    f2fs_hidden_quota_refs_mask(state->load.held) ||
-	    sbi->hidden_mount_writable ||
+	    sbi->hidden_mount_phase != F2FS_HIDDEN_MOUNT_UNPUBLISHED ||
+	    sbi->hidden_mount_requested_opts || sbi->hidden_mount_limit_mask ||
 	    f2fs_hidden_quota_refs_mask(sbi->hidden_mount_quota_inode) ||
 	    !is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) ||
 	    !is_sbi_flag_set(sbi, SBI_POR_DOING) || sb->s_root ||
@@ -2509,6 +2511,11 @@ static int f2fs_prepare_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 	state->mode_known = true;
 	state->writable = !f2fs_readonly(sb);
 	state->cp_version = cur_cp_version(F2FS_CKPT(sbi));
+	if (requested_opts & F2FS_MOUNT_USRQUOTA)
+		limits |= 1U << USRQUOTA;
+	if (requested_opts & F2FS_MOUNT_GRPQUOTA)
+		limits |= 1U << GRPQUOTA;
+	state->limits = limits;
 
 	/* Establish immutable typed identities, then an actual read-only
 	 * POR scan while both generic quota tables and producers are idle. */
@@ -2563,10 +2570,6 @@ static int f2fs_prepare_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 		return ret;
 	}
 
-	if (requested_opts & F2FS_MOUNT_USRQUOTA)
-		limits |= 1U << USRQUOTA;
-	if (requested_opts & F2FS_MOUNT_GRPQUOTA)
-		limits |= 1U << GRPQUOTA;
 
 	/* Keep the initial mode immutable. A real error can change MS_RDONLY;
 	 * do not reinterpret a RW owner as an initially inactive RO owner. */
@@ -2612,7 +2615,12 @@ static void f2fs_publish_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 	lockdep_assert_held(&sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
 
-	sbi->hidden_mount_writable = state->writable;
+	/* RW limits were checked against actual active slots; RO retains
+	 * the explicit desired policy for its first future activation. */
+	sbi->hidden_mount_requested_opts = requested_opts;
+	sbi->hidden_mount_limit_mask = state->limits;
+	sbi->hidden_mount_phase = state->writable ? F2FS_HIDDEN_MOUNT_RW_ACTIVE :
+					 F2FS_HIDDEN_MOUNT_RO_INACTIVE;
 	sb->s_root = state->root;
 	state->root = NULL;
 	clear_sbi_flag(sbi, SBI_POR_DOING);
@@ -3251,7 +3259,8 @@ int f2fs_discard_hidden_terminal_por_metadata_locked(struct f2fs_sb_info *sbi,
 	lockdep_assert_held(&sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
 	if ((refs != 0 && refs != 1) || sb->s_root ||
-	    (sb->s_flags & (MS_BORN | MS_ACTIVE)) || sbi->hidden_mount_writable ||
+	    (sb->s_flags & (MS_BORN | MS_ACTIVE)) ||
+	    sbi->hidden_mount_phase != F2FS_HIDDEN_MOUNT_UNPUBLISHED ||
 	    !is_sbi_flag_set(sbi, SBI_POR_DOING) || !sbi->ckpt ||
 	    version != cur_cp_version(F2FS_CKPT(sbi)) ||
 	    !f2fs_hidden_terminal_por_pair(sbi))
@@ -3268,13 +3277,14 @@ int f2fs_finish_hidden_final_locked(struct f2fs_sb_info *sbi)
 	struct super_block *sb = sbi->sb;
 	struct inode **pins = sbi->hidden_mount_quota_inode;
 	struct inode *held[MAXQUOTAS] = { NULL };
-	unsigned int limits;
+	unsigned int limits, pins_mask;
 	int type, ret = 0, err;
 
 	lockdep_assert_held(&sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
-	if (!sbi->hidden_mount_writable) {
-		/* The initial RO owner has no quota slots or raw mount pins. */
+	pins_mask = f2fs_hidden_quota_refs_mask(pins);
+	if (sbi->hidden_mount_phase == F2FS_HIDDEN_MOUNT_RO_INACTIVE && !pins_mask) {
+		/* A real inactive RO epoch has no generic slots or raw pins. */
 		f2fs_wait_bio_lifetime(sbi);
 		if (!f2fs_readonly(sb) || f2fs_cp_error(sbi) ||
 		    is_sbi_flag_set(sbi, SBI_IS_DIRTY) ||
@@ -3286,7 +3296,10 @@ int f2fs_finish_hidden_final_locked(struct f2fs_sb_info *sbi)
 		return ret;
 	}
 
-	if (f2fs_cp_error(sbi))
+	/* A retained/failing owner is never treated as an inactive RO epoch.
+	 * Clean off requires the actual complete active U/G pin set. */
+	if (sbi->hidden_mount_phase != F2FS_HIDDEN_MOUNT_RW_ACTIVE ||
+	    pins_mask != F2FS_HIDDEN_QUOTA_MASK || f2fs_cp_error(sbi))
 		ret = -EIO;
 	else if (f2fs_readonly(sb))
 		ret = -EROFS;
@@ -3319,6 +3332,7 @@ int f2fs_finish_hidden_final_locked(struct f2fs_sb_info *sbi)
 		/* Original RW pins cannot be lost by a partial clean stop. Full
 		 * generic off consumes every still-active slot, then the actual
 		 * retained raw mappings and mount references. No clean CP. */
+		sbi->hidden_mount_phase = F2FS_HIDDEN_MOUNT_RW_RETAINED;
 		f2fs_begin_hidden_terminal_locked(sbi);
 		err = f2fs_consume_validated_hidden_quota_refs_locked(sbi, pins);
 		if (err)
@@ -3330,6 +3344,9 @@ int f2fs_finish_hidden_final_locked(struct f2fs_sb_info *sbi)
 				pins[type] = NULL;
 			}
 	}
+	/* Actual quota slots/pins were consumed above; late RW DCC and
+	 * BIO ownership still belong to this final epoch. */
+	sbi->hidden_mount_phase = F2FS_HIDDEN_MOUNT_RW_DRAINED;
 	return ret;
 }
 
@@ -3352,7 +3369,7 @@ static void f2fs_put_hidden_selected_super(struct f2fs_sb_info *sbi)
 	ret = f2fs_finish_hidden_final_locked(sbi);
 	if (f2fs_hidden_terminal_no_write(sbi))
 		f2fs_discard_hidden_terminal_metadata_locked(sbi);
-	else if (sbi->hidden_mount_writable)
+	else if (f2fs_hidden_mount_rw_owner(sbi))
 		f2fs_hidden_final_wait_writeback(sbi);
 	else {
 		/* Original RO has no write owner. Consume actual read-only
@@ -3370,7 +3387,7 @@ static void f2fs_put_hidden_selected_super(struct f2fs_sb_info *sbi)
 	sbi->node_inode = NULL;
 	iput(sbi->meta_inode);
 	sbi->meta_inode = NULL;
-	if (sbi->hidden_mount_writable)
+	if (f2fs_hidden_mount_rw_owner(sbi))
 		f2fs_flush_merged_writes(sbi);
 	f2fs_wait_bio_lifetime(sbi);
 	f2fs_drain_hidden_final_discards_locked(sbi);
@@ -3403,6 +3420,11 @@ static int f2fs_hidden_qcop_state(struct f2fs_sb_info *sbi, int type,
 		return -EAGAIN;
 	if (f2fs_cp_error(sbi) || is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR))
 		return -EIO;
+	#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) &&
+	    sbi->hidden_mount_phase == F2FS_HIDDEN_MOUNT_RW_RETAINED)
+		return -EIO;
+#endif
 	if (!f2fs_hidden_quota_owner_all_active(sbi))
 		return -ESRCH;
 	if (write && f2fs_readonly(sb))
@@ -3451,6 +3473,17 @@ static int f2fs_hidden_quota_limits(struct super_block *sb, int type,
 		f2fs_hidden_quota_mark_repair(sbi);
 		ret = -EIO;
 	}
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	/* Preserve the actual desired policy across a future clean RO/RW
+	 * owner transition, only after the real generic toggle was verified. */
+	if (!ret && is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) &&
+	    sbi->hidden_mount_phase == F2FS_HIDDEN_MOUNT_RW_ACTIVE) {
+		if (sb_has_quota_limits_enabled(sb, type))
+			sbi->hidden_mount_limit_mask |= 1U << type;
+		else
+			sbi->hidden_mount_limit_mask &= ~(1U << type);
+	}
+#endif
 	if (inode)
 		iput(inode);
 	if (!ret && (f2fs_cp_error(sbi) ||
