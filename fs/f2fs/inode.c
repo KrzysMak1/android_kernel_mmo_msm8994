@@ -121,10 +121,10 @@ static int f2fs_validate_quota_ino_array(const struct f2fs_super_block *raw,
 	/* In legacy filesystems these bytes are reserved, not quota IDs. */
 	if (!(le32_to_cpu(raw->feature) & F2FS_FEATURE_QUOTA_INO))
 		return -EOPNOTSUPP;
-	for (i = MAXQUOTAS; i < F2FS_MAX_QUOTAS; i++)
+	for (i = F2FS_HIDDEN_QUOTA_TYPES; i < F2FS_MAX_QUOTAS; i++)
 		if (le32_to_cpu(raw->qf_ino[i]))
 			return -EOPNOTSUPP;
-	for (i = 0; i < MAXQUOTAS; i++) {
+	for (i = 0; i < F2FS_HIDDEN_QUOTA_TYPES; i++) {
 		nid_t nid = le32_to_cpu(raw->qf_ino[i]);
 
 		if (nid <= root || nid == node || nid == meta || nid >= max_nid)
@@ -158,7 +158,7 @@ static bool f2fs_valid_hidden_quota_node(nid_t nid, const struct f2fs_node *node
  */
 int f2fs_prepare_hidden_quota_identity(struct f2fs_sb_info *sbi)
 {
-	nid_t nids[MAXQUOTAS];
+	nid_t nids[MAXQUOTAS] = { 0 };
 	int i, err;
 
 	if (!sbi->raw_super || !sbi->ckpt || !NM_I(sbi) || !SM_I(sbi) ||
@@ -173,7 +173,7 @@ int f2fs_prepare_hidden_quota_identity(struct f2fs_sb_info *sbi)
 					    nids);
 	if (err)
 		return err;
-	for (i = 0; i < MAXQUOTAS; i++) {
+	for (i = 0; i < F2FS_HIDDEN_QUOTA_TYPES; i++) {
 		struct node_info ni;
 		struct page *page;
 		bool valid;
@@ -203,7 +203,7 @@ bool f2fs_is_hidden_quota_inode(struct f2fs_sb_info *sbi, unsigned long ino)
 
 	if (!ino)
 		return false;
-	for (i = 0; i < MAXQUOTAS; i++)
+	for (i = 0; i < F2FS_HIDDEN_QUOTA_TYPES; i++)
 		if (sbi->hidden_quota_nid[i] == ino)
 			return true;
 	return false;
@@ -212,7 +212,7 @@ bool f2fs_is_hidden_quota_inode(struct f2fs_sb_info *sbi, unsigned long ino)
 /* The caller receives the ordinary iget reference; quota load is separate. */
 struct inode *f2fs_get_hidden_quota_inode(struct f2fs_sb_info *sbi, int type)
 {
-	if (type < 0 || type >= MAXQUOTAS || !sbi->hidden_quota_nid[type])
+	if (!f2fs_hidden_quota_type_supported(type) || !sbi->hidden_quota_nid[type])
 		return ERR_PTR(-EINVAL);
 	return f2fs_iget(sbi->sb, sbi->hidden_quota_nid[type]);
 }
