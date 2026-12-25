@@ -15,6 +15,7 @@
 #include <linux/err.h>
 #include <linux/export.h>
 #include <linux/oid_registry.h>
+#include <keys/asymmetric-type.h>
 #include "public_key.h"
 #include "x509_parser.h"
 #include "x509-asn1.h"
@@ -26,6 +27,13 @@ struct x509_parse_context {
 	const void	*cert_start;		/* Start of cert content */
 	const void	*key;			/* Key data */
 	size_t		key_size;		/* Size of key data */
+	bool		retain_raw;
+	const void	*raw_serial;
+	size_t		raw_serial_size;
+	const void	*raw_issuer;
+	size_t		raw_issuer_size;
+	const void	*raw_skid;
+	size_t		raw_skid_size;
 	enum OID	last_oid;		/* Last OID encountered */
 	enum OID	algo_oid;		/* Algorithm OID */
 	unsigned char	nr_mpi;			/* Number of MPIs stored */
@@ -48,6 +56,8 @@ void x509_free_certificate(struct x509_certificate *cert)
 		kfree(cert->subject);
 		kfree(cert->fingerprint);
 		kfree(cert->authority);
+		kfree(cert->raw_id);
+		kfree(cert->raw_skid);
 		kfree(cert->raw_key);
 		kfree(cert);
 	}
@@ -62,6 +72,7 @@ static struct x509_certificate *x509_cert_parse_common(const void *data,
 {
 	struct x509_certificate *cert;
 	struct x509_parse_context *ctx;
+	struct asymmetric_key_id *kid;
 	long ret;
 
 	ret = -ENOMEM;
@@ -76,6 +87,7 @@ static struct x509_certificate *x509_cert_parse_common(const void *data,
 		goto error_no_ctx;
 
 	ctx->cert = cert;
+	ctx->retain_raw = retain_raw;
 	ctx->data = (unsigned long)data;
 
 	/* Attempt to decode the certificate */
@@ -100,6 +112,28 @@ static struct x509_certificate *x509_cert_parse_common(const void *data,
 			goto error_decode;
 		}
 		cert->raw_key_size = ctx->key_size;
+
+		/* Match the canonical PKCS#7 issuerAndSerialNumber ID:
+		 * INTEGER value followed by Name value, without ASN.1 headers.
+		 */
+		kid = asymmetric_key_generate_id(ctx->raw_serial,
+						 ctx->raw_serial_size,
+						 ctx->raw_issuer,
+						 ctx->raw_issuer_size);
+		if (IS_ERR(kid)) {
+			ret = PTR_ERR(kid);
+			goto error_decode;
+		}
+		cert->raw_id = kid;
+		if (ctx->raw_skid) {
+			kid = asymmetric_key_generate_id(ctx->raw_skid,
+							 ctx->raw_skid_size, "", 0);
+			if (IS_ERR(kid)) {
+				ret = PTR_ERR(kid);
+				goto error_decode;
+			}
+			cert->raw_skid = kid;
+		}
 	}
 
 	kfree(ctx);
@@ -344,11 +378,29 @@ done:
 	return 0;
 }
 
+/* Save the serial INTEGER value for the optional binary identity. */
+int x509_note_serial(void *context, size_t hdrlen,
+		     unsigned char tag,
+		     const void *value, size_t vlen)
+{
+	struct x509_parse_context *ctx = context;
+
+	if (ctx->retain_raw) {
+		ctx->raw_serial = value;
+		ctx->raw_serial_size = vlen;
+	}
+	return 0;
+}
+
 int x509_note_issuer(void *context, size_t hdrlen,
 		     unsigned char tag,
 		     const void *value, size_t vlen)
 {
 	struct x509_parse_context *ctx = context;
+	if (ctx->retain_raw) {
+		ctx->raw_issuer = value;
+		ctx->raw_issuer_size = vlen;
+	}
 	return x509_fabricate_name(ctx, hdrlen, tag, &ctx->cert->issuer, vlen);
 }
 
@@ -421,12 +473,16 @@ int x509_process_extension(void *context, size_t hdrlen,
 
 	if (ctx->last_oid == OID_subjectKeyIdentifier) {
 		/* Get hold of the key fingerprint */
-		if (vlen < 3)
+		if (vlen < 3 || (ctx->retain_raw && ctx->raw_skid))
 			return -EBADMSG;
 		if (v[0] != ASN1_OTS || v[1] != vlen - 2)
 			return -EBADMSG;
 		v += 2;
 		vlen -= 2;
+		if (ctx->retain_raw) {
+			ctx->raw_skid = v;
+			ctx->raw_skid_size = vlen;
+		}
 
 		f = kmalloc(vlen * 2 + 1, GFP_KERNEL);
 		if (!f)
