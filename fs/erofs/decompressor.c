@@ -322,8 +322,8 @@ static int z_erofs_decompress_generic(struct z_erofs_decompress_req *rq,
 		 */
 		if (rq->outputsize <= PAGE_SIZE * 7 / 8) {
 			dst = erofs_get_pcpubuf(1);
-			if (IS_ERR(dst))
-				return PTR_ERR(dst);
+			if (!dst)
+				return -ENOMEM;
 
 			rq->inplace_io = false;
 			ret = alg->decompress(rq, dst);
