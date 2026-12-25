@@ -373,6 +373,9 @@ static int recover_inode(struct inode *inode, struct page *page)
 	return 0;
 }
 
+static struct page *get_recovery_node_page(struct f2fs_sb_info *sbi,
+						block_t blkaddr);
+
 #ifdef CONFIG_QUOTA
 /* Android12L tools' NOCRC checkpoint matches the low 32 bits of node
  * versions. This broader match is only for the selected read-only clean
@@ -406,15 +409,9 @@ static int f2fs_hidden_por_scan_chain(struct f2fs_sb_info *sbi,
 		if (blkaddr < first || blkaddr >= end ||
 				!is_valid_blkaddr(sbi, blkaddr, META_POR))
 			return -EAGAIN;
-		page = get_tmp_page(sbi, blkaddr);
-		if (IS_ERR_OR_NULL(page))
-			return -EIO;
-		if (page->mapping != META_MAPPING(sbi) ||
-				!PageUptodate(page) || PageError(page) ||
-				f2fs_cp_error(sbi)) {
-			f2fs_put_page(page, 1);
-			return -EIO;
-		}
+		page = get_recovery_node_page(sbi, blkaddr);
+		if (IS_ERR(page))
+			return PTR_ERR(page);
 		if (PageDirty(page) || PageWriteback(page)) {
 			f2fs_put_page(page, 1);
 			return -EBUSY;
@@ -425,7 +422,7 @@ static int f2fs_hidden_por_scan_chain(struct f2fs_sb_info *sbi,
 		}
 		if (is_fsync_dnode(page)) {
 			f2fs_put_page(page, 1);
-			return 1;
+			return F2FS_HIDDEN_POR_REPLAY_REQUIRED;
 		}
 		next = next_blkaddr_of_node(page);
 		f2fs_put_page(page, 1);
@@ -475,10 +472,30 @@ static bool f2fs_hidden_por_discard_idle(struct f2fs_sb_info *sbi)
 	return idle;
 }
 
-/* Only a future clean initial hidden owner may request this scan. This is
- * not recover_fsync_data(check_only): no replay inode references or POR
- * state change. A positive return means actual recovery is required.
- */
+/* Distinguish an ordinary CRC checkpoint needing a real owner commit
+ * from a previous clean unmount. CRC here is the existing validated
+ * checkpoint's recovery version format, not a second disk verifier.
+ * Only the selected U/G profile is an initial unclean scan candidate. */
+static int f2fs_hidden_por_checkpoint_class(struct f2fs_sb_info *sbi)
+{
+	if (is_set_ckpt_flags(sbi, CP_UMOUNT_FLAG))
+		return F2FS_HIDDEN_POR_CLEAN;
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) &&
+	    f2fs_hidden_quota_required(sbi) == F2FS_HIDDEN_QUOTA_MASK &&
+	    is_set_ckpt_flags(sbi, CP_CRC_RECOVERY_FLAG) &&
+	    !is_set_ckpt_flags(sbi, CP_NOCRC_RECOVERY_FLAG) &&
+	    !is_set_ckpt_flags(sbi, CP_FASTBOOT_FLAG) &&
+	    !is_set_ckpt_flags(sbi, CP_FSCK_FLAG))
+		return F2FS_HIDDEN_POR_CRC_NO_REPLAY;
+#endif
+	return -EINVAL;
+}
+
+/* This is not recover_fsync_data(check_only): no replay inode refs,
+ * POR flag change, checkpoint or permission to write. A completed
+ * quiet warm-node scan classifies the existing checkpoint; a real
+ * fsync marker always requires replay, not an ordinary owner commit. */
 int f2fs_check_hidden_clean_por_locked(struct f2fs_sb_info *sbi)
 {
 	struct super_block *sb = sbi->sb;
@@ -486,7 +503,7 @@ int f2fs_check_hidden_clean_por_locked(struct f2fs_sb_info *sbi)
 	struct flush_cmd_control *fcc;
 	struct curseg_info *curseg;
 	u64 first, end;
-	int i, ret = -EBUSY;
+	int i, result, ret = -EBUSY;
 
 	lockdep_assert_held(&sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
@@ -497,7 +514,6 @@ int f2fs_check_hidden_clean_por_locked(struct f2fs_sb_info *sbi)
 			IS_ERR_OR_NULL(sbi->meta_inode) || sb->s_root ||
 			(sb->s_flags & (MS_BORN | MS_ACTIVE)) ||
 			!is_sbi_flag_set(sbi, SBI_POR_DOING) ||
-			!is_set_ckpt_flags(sbi, CP_UMOUNT_FLAG) ||
 			is_set_ckpt_flags(sbi, CP_ORPHAN_PRESENT_FLAG) ||
 			is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG) ||
 			sbi->im[ORPHAN_INO].ino_num || f2fs_cp_error(sbi) ||
@@ -510,6 +526,9 @@ int f2fs_check_hidden_clean_por_locked(struct f2fs_sb_info *sbi)
 			is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) ||
 			sbi->gc_thread)
 		return -EINVAL;
+	result = f2fs_hidden_por_checkpoint_class(sbi);
+	if (result < 0)
+		return result;
 	fcc = SM_I(sbi)->fcc_info;
 	if (!fcc || fcc->f2fs_issue_flush || fcc->dispatch_list ||
 			!llist_empty(&fcc->issue_list) ||
@@ -550,6 +569,9 @@ int f2fs_check_hidden_clean_por_locked(struct f2fs_sb_info *sbi)
 			(loff_t)first << PAGE_SHIFT, -1);
 	else if (ret >= 0)
 		ret = -EBUSY;
+	/* A real marker or any read/ownership error takes precedence. */
+	if (!ret)
+		ret = result;
 unlock_cp:
 	mutex_unlock(&sbi->cp_mutex);
 	return ret;

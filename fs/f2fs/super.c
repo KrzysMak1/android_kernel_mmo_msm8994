@@ -2552,8 +2552,12 @@ static int f2fs_prepare_clean_hidden_mount_locked(struct f2fs_sb_info *sbi,
 	if (!required || (limits & ~required))
 		return -EINVAL;
 	ret = f2fs_check_hidden_clean_por_locked(sbi);
-	if (ret)
-		return ret > 0 ? -EOPNOTSUPP : ret;
+	if (ret < 0)
+		return ret;
+	/* Quiet unclean CRC needs a separately checked real owner CP.
+	 * This selected initial path still publishes only clean unmounts. */
+	if (ret != F2FS_HIDDEN_POR_CLEAN)
+		return -EOPNOTSUPP;
 	if (state->cp_version != cur_cp_version(F2FS_CKPT(sbi)))
 		return -EINVAL;
 
