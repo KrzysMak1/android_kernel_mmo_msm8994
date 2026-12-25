@@ -504,7 +504,7 @@ static void __mnt_unmake_readonly(struct mount *mnt)
 	br_write_unlock(&vfsmount_lock);
 }
 
-int sb_prepare_remount_readonly(struct super_block *sb)
+static __always_inline int sb_prepare_remount_writehold(struct super_block *sb, bool all_mounts)
 {
 	struct mount *mnt;
 	int err = 0;
@@ -515,7 +515,7 @@ int sb_prepare_remount_readonly(struct super_block *sb)
 
 	br_write_lock(&vfsmount_lock);
 	list_for_each_entry(mnt, &sb->s_mounts, mnt_instance) {
-		if (!(mnt->mnt.mnt_flags & MNT_READONLY)) {
+		if (all_mounts || !(mnt->mnt.mnt_flags & MNT_READONLY)) {
 			mnt->mnt.mnt_flags |= MNT_WRITE_HOLD;
 			smp_mb();
 			if (mnt_get_writers(mnt) > 0) {
@@ -539,6 +539,41 @@ int sb_prepare_remount_readonly(struct super_block *sb)
 
 	return err;
 }
+
+int sb_prepare_remount_readonly(struct super_block *sb)
+{
+	return sb_prepare_remount_writehold(sb, false);
+}
+
+/*
+ * A filesystem may need temporary RW internally during an ordinary RO->RW
+ * remount before it can accept userspace writes. Establish the same mount
+ * write-hold ordering as a readonly remount, but check every alias, even
+ * MNT_READONLY mounts: a prior forced RO may have left writer references.
+ *
+ * Caller is the ->remount_fs callback, with exclusive s_umount. This does
+ * not change MS_RDONLY. On success do_remount_sb2() owns clearing the
+ * transition flag on callback return. If the callback temporarily clears
+ * MS_RDONLY and then fails, it must first restore MS_RDONLY and order that
+ * store before returning. Not a freeze of internal filesystem operations;
+ * the filesystem must separately quiesce its own workers.
+ */
+int sb_prepare_remount_rw(struct super_block *sb)
+{
+	lockdep_assert_held(&sb->s_umount);
+	if (WARN_ON_ONCE(down_read_trylock(&sb->s_umount))) {
+		up_read(&sb->s_umount);
+		return -EINVAL;
+	}
+	if (!(sb->s_flags & MS_RDONLY) || !(sb->s_flags & MS_BORN) ||
+			!sb->s_root)
+		return -EINVAL;
+	if (sb->s_readonly_remount || sb->s_writers.frozen != SB_UNFROZEN)
+		return -EBUSY;
+
+	return sb_prepare_remount_writehold(sb, true);
+}
+EXPORT_SYMBOL_GPL(sb_prepare_remount_rw);
 
 static void free_vfsmnt(struct mount *mnt)
 {
