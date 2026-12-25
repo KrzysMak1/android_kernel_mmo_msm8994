@@ -2543,8 +2543,8 @@ static inline int f2fs_raw_extra_isize(const struct f2fs_inode *ri,
 }
 
 /* A logged inode must use the same immutable direct-address geometry. */
-static inline int f2fs_recover_extra_geometry(struct inode *inode,
-					      const struct f2fs_inode *ri)
+static inline int f2fs_recover_extra_layout(struct inode *inode,
+					    const struct f2fs_inode *ri)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
 	int extra = f2fs_raw_extra_isize(ri, f2fs_extra_attr_profile_size(sbi,
@@ -2558,7 +2558,18 @@ static inline int f2fs_recover_extra_geometry(struct inode *inode,
 		       !!(ri->i_inline & F2FS_INLINE_XATTR) !=
 		       !!is_inode_flag_set(inode, FI_INLINE_XATTR))))
 		return -EINVAL;
-	/* Project transfer and inheritance-flag mutation are separate stages. */
+	return 0;
+}
+
+/* Use before data recovery, once the logged owner has been accounted. */
+static inline int f2fs_recover_extra_geometry(struct inode *inode,
+					      const struct f2fs_inode *ri)
+{
+	int err = f2fs_recover_extra_layout(inode, ri);
+	int extra = F2FS_I(inode)->i_extra_isize;
+
+	if (err)
+		return err;
 	if (extra == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE) {
 		kprojid_t projid;
 
