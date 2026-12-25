@@ -699,7 +699,7 @@ int f2fs_sync_fs(struct super_block *sb, int sync)
 {
 	int err;
 
-	if (!sync || !f2fs_has_hidden_quota_identity(F2FS_SB(sb)))
+	if (!sync || !f2fs_has_any_hidden_quota_identity(F2FS_SB(sb)))
 		return f2fs_sync_fs_common(sb, sync, false);
 	/* Own the complete sync before acquiring gc_mutex. */
 	if (!down_read_trylock(&sb->s_umount))
@@ -1031,6 +1031,9 @@ restore_opts:
  * dqonoff_mutex. NULL means the selected type is inactive; the caller
  * owns an ordinary iput() reference on success.
  */
+static bool f2fs_project_quota_load_inode(struct f2fs_sb_info *sbi, int type,
+						struct inode *inode);
+
 struct inode *f2fs_grab_active_hidden_quota_inode(struct f2fs_sb_info *sbi,
 						int type)
 {
@@ -1038,7 +1041,7 @@ struct inode *f2fs_grab_active_hidden_quota_inode(struct f2fs_sb_info *sbi,
 	struct quota_info *dqopt = sb_dqopt(sb);
 	struct inode *inode, *ret = NULL;
 
-	if (!f2fs_hidden_quota_type_supported(type))
+	if (!f2fs_hidden_quota_provider_type(sbi, type))
 		return ERR_PTR(-EINVAL);
 
 	lockdep_assert_held(&sb->s_umount);
@@ -1058,6 +1061,15 @@ struct inode *f2fs_grab_active_hidden_quota_inode(struct f2fs_sb_info *sbi,
 		goto out;
 	}
 
+	if (f2fs_has_project_hidden_quota_identity(sbi) &&
+	    (!f2fs_project_quota_load_inode(sbi, type, inode) ||
+	     !dqopt->ops[type] || !dqopt->info[type].dqi_format ||
+	     dqopt->info[type].dqi_format->qf_ops != dqopt->ops[type] ||
+	     dqopt->info[type].dqi_format->qf_fmt_id != QFMT_VFS_V1 ||
+	     !dqopt->info[type].dqi_priv)) {
+		ret = ERR_PTR(-EIO);
+		goto out;
+	}
 	ret = igrab(inode);
 	if (!ret)
 		ret = ERR_PTR(-EIO);
@@ -1195,15 +1207,15 @@ static qsize_t *f2fs_get_reserved_space(struct inode *inode)
 int f2fs_sync_hidden_quota_locked(struct f2fs_sb_info *sbi, int type)
 {
 	struct super_block *sb = sbi->sb;
+	unsigned int mask = f2fs_hidden_quota_provider_mask(sbi);
 	bool active = false;
 	int cnt, ret;
 
-	if (type != -1 && !f2fs_hidden_quota_type_supported(type))
+	if (type != -1 && !f2fs_hidden_quota_provider_type(sbi, type))
 		return -EINVAL;
 
 	lockdep_assert_held(&sb->s_umount);
-	if (sb->dq_op != &f2fs_hidden_quota_operations ||
-			!f2fs_has_hidden_quota_identity(sbi))
+	if (!mask)
 		return -EINVAL;
 	if (f2fs_readonly(sb))
 		return -EROFS;
@@ -1212,10 +1224,10 @@ int f2fs_sync_hidden_quota_locked(struct f2fs_sb_info *sbi, int type)
 	if (is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) || f2fs_cp_error(sbi))
 		return -EIO;
 
-	for (cnt = 0; cnt < F2FS_HIDDEN_QUOTA_TYPES; cnt++) {
+	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
 		struct inode *inode;
 
-		if (type != -1 && cnt != type)
+		if (!(mask & (1U << cnt)) || (type != -1 && cnt != type))
 			continue;
 
 		inode = f2fs_grab_active_hidden_quota_inode(sbi, cnt);
@@ -1282,7 +1294,7 @@ static int f2fs_drain_hidden_quota_inode_common(struct f2fs_sb_info *sbi,
 	struct quota_info *dqopt = sb_dqopt(sb);
 	int ret = 0;
 
-	if ((!f2fs_hidden_quota_type_supported(type)) || !inode ||
+	if (!f2fs_hidden_quota_provider_type(sbi, type) || !inode ||
 			inode->i_sb != sb || !f2fs_is_hidden_quota_io(inode) ||
 			inode->i_ino != sbi->hidden_quota_nid[type] ||
 			!S_ISREG(inode->i_mode) || !IS_NOQUOTA(inode))
@@ -1292,7 +1304,8 @@ static int f2fs_drain_hidden_quota_inode_common(struct f2fs_sb_info *sbi,
 	mutex_lock(&dqopt->dqonoff_mutex);
 	if (!(dqopt->flags & DQUOT_QUOTA_SYS_FILE) ||
 			sb_has_quota_loaded(sb, type) ||
-			sb_has_quota_suspended(sb, type) || dqopt->files[type])
+			sb_has_quota_suspended(sb, type) || dqopt->files[type] ||
+			dqopt->ops[type])
 		ret = -EBUSY;
 	mutex_unlock(&dqopt->dqonoff_mutex);
 	if (ret)
@@ -1342,7 +1355,7 @@ int f2fs_off_hidden_quota_locked(struct f2fs_sb_info *sbi, int type,
 	struct inode *inode;
 	int ret;
 
-	if (!held || *held || (!f2fs_hidden_quota_type_supported(type)))
+	if (!held || *held || !f2fs_hidden_quota_provider_type(sbi, type))
 		return -EINVAL;
 
 	lockdep_assert_held(&sbi->sb->s_umount);
@@ -1406,30 +1419,33 @@ static int f2fs_hidden_quota_checkpoint_locked(struct f2fs_sb_info *sbi,
 }
 
 /*
- * Consume pending structure/page work only after both full quota-off calls
- * and both page drains succeeded. All ordinary quota users are quiesced and
- * the caller still owns both live system inode references.
+ * Consume pending structure/page work only after every selected quota-off
+ * and page drain succeeded. All ordinary quota users are quiesced and
+ * the caller still owns every selected live system inode reference.
  */
 static int f2fs_consume_hidden_quota_drained_locked(struct f2fs_sb_info *sbi,
 						struct inode **held)
 {
 	struct super_block *sb = sbi->sb;
 	struct quota_info *dqopt = sb_dqopt(sb);
+	unsigned int mask = f2fs_hidden_quota_provider_mask(sbi);
 	int cnt, ret = 0;
 
 	lockdep_assert_held(&sb->s_umount);
 	lockdep_assert_held(&sbi->gc_mutex);
-	if (!f2fs_hidden_quota_cp_enabled(sbi) ||
-			f2fs_hidden_quota_refs_mask(held) != F2FS_HIDDEN_QUOTA_MASK)
+	if (!mask || f2fs_hidden_quota_refs_mask(held) != mask)
 		return -EINVAL;
 
-	for (cnt = 0; cnt < F2FS_HIDDEN_QUOTA_TYPES; cnt++)
+	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+		if (!(mask & (1U << cnt)))
+			continue;
 		if (!held[cnt] || held[cnt]->i_sb != sb ||
 				held[cnt]->i_ino != sbi->hidden_quota_nid[cnt] ||
 				!f2fs_is_hidden_quota_io(held[cnt]) ||
 				!IS_NOQUOTA(held[cnt]) ||
 				!S_ISREG(held[cnt]->i_mode))
 			return -EINVAL;
+	}
 
 	mutex_lock(&dqopt->dqonoff_mutex);
 	if (!(dqopt->flags & DQUOT_QUOTA_SYS_FILE))
@@ -1437,7 +1453,7 @@ static int f2fs_consume_hidden_quota_drained_locked(struct f2fs_sb_info *sbi,
 	for (cnt = 0; cnt < MAXQUOTAS; cnt++)
 		if (sb_has_quota_loaded(sb, cnt) ||
 				sb_has_quota_suspended(sb, cnt) ||
-				dqopt->files[cnt])
+				dqopt->files[cnt] || dqopt->ops[cnt])
 			ret = -EBUSY;
 	mutex_unlock(&dqopt->dqonoff_mutex);
 	if (ret)
@@ -1459,9 +1475,11 @@ static int f2fs_consume_hidden_quota_drained_locked(struct f2fs_sb_info *sbi,
 		ret = -EAGAIN;
 		goto out_sem;
 	}
-	for (cnt = 0; cnt < F2FS_HIDDEN_QUOTA_TYPES; cnt++) {
+	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
 		struct inode *inode = held[cnt];
 
+		if (!(mask & (1U << cnt)))
+			continue;
 		if (get_dirty_pages(inode) ||
 				mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
 				mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK)) {
@@ -1480,7 +1498,7 @@ out_unlock:
 }
 
 /*
- * Clean two-type stop, with the GC thread stopped and ordinary quota users
+ * Clean selected-type stop, with the GC thread stopped and ordinary quota users
  * quiesced. This is not a quotactl limit toggle. Caller owns s_umount for
  * write, not gc_mutex/cp_rwsem/dqonoff_mutex. The caller retains every
  * transferred reference, including on partial failure, and the previous
@@ -1490,7 +1508,7 @@ int f2fs_off_hidden_quotas_locked(struct f2fs_sb_info *sbi,
 			struct inode **held, unsigned int *limits, int reason)
 {
 	struct super_block *sb = sbi->sb;
-	unsigned int saved = 0;
+	unsigned int mask = f2fs_hidden_quota_provider_mask(sbi), saved = 0;
 	int cnt, ret;
 
 	if (!held || !limits || f2fs_hidden_quota_refs_mask(held) ||
@@ -1507,10 +1525,16 @@ int f2fs_off_hidden_quotas_locked(struct f2fs_sb_info *sbi,
 	if (is_sbi_flag_set(sbi, SBI_POR_DOING))
 		return -EAGAIN;
 
-	/* Verify both owned active identities and save the actual policy. */
-	for (cnt = 0; cnt < F2FS_HIDDEN_QUOTA_TYPES; cnt++) {
-		struct inode *inode = f2fs_grab_active_hidden_quota_inode(sbi, cnt);
+	if (!f2fs_hidden_quota_owner_all_active(sbi))
+		return -EBUSY;
 
+	/* Verify every owned active identity and save the actual policy. */
+	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+		struct inode *inode;
+
+		if (!(mask & (1U << cnt)))
+			continue;
+		inode = f2fs_grab_active_hidden_quota_inode(sbi, cnt);
 		if (IS_ERR(inode)) {
 			f2fs_hidden_quota_mark_repair(sbi);
 			return PTR_ERR(inode);
@@ -1528,7 +1552,9 @@ int f2fs_off_hidden_quotas_locked(struct f2fs_sb_info *sbi,
 	if (ret)
 		goto out;
 
-	for (cnt = 0; cnt < F2FS_HIDDEN_QUOTA_TYPES; cnt++) {
+	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+		if (!(mask & (1U << cnt)))
+			continue;
 		ret = f2fs_off_hidden_quota_locked(sbi, cnt, &held[cnt]);
 		if (ret)
 			goto out;
@@ -1538,7 +1564,7 @@ int f2fs_off_hidden_quotas_locked(struct f2fs_sb_info *sbi,
 	if (ret)
 		goto out;
 
-	/* The table and both extra references survive the actual final pack. */
+	/* The table and all selected extra references survive the final pack. */
 	ret = f2fs_hidden_quota_checkpoint_locked(sbi, reason);
 	if (ret)
 		f2fs_hidden_quota_mark_pending(sbi);
@@ -2152,7 +2178,8 @@ int f2fs_finish_hidden_quota_load_locked(struct f2fs_sb_info *sbi,
 	lockdep_assert_held(&sb->s_umount);
 	if (!sb->s_root || state->por == !!(sb->s_flags & MS_BORN) ||
 			is_sbi_flag_set(sbi, SBI_POR_DOING) ||
-			f2fs_readonly(sb) || !f2fs_hidden_quota_cp_enabled(sbi) ||
+			f2fs_readonly(sb) ||
+			f2fs_hidden_quota_provider_mask(sbi) != F2FS_HIDDEN_QUOTA_MASK ||
 			sb->s_qcop != &f2fs_hidden_quotactl_ops)
 		return -EINVAL;
 	if (f2fs_cp_error(sbi) || is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
@@ -2211,7 +2238,7 @@ int f2fs_abort_hidden_quota_reopen_locked(struct f2fs_sb_info *sbi,
 		return -EINVAL;
 
 	mutex_lock(&dqopt->dqonoff_mutex);
-	hidden = f2fs_hidden_quota_cp_enabled(sbi);
+	hidden = f2fs_hidden_quota_provider_mask(sbi) == F2FS_HIDDEN_QUOTA_MASK;
 	if (hidden ? (!(dqopt->flags & DQUOT_QUOTA_SYS_FILE) ||
 			  sb->s_qcop != &f2fs_hidden_quotactl_ops) :
 			(state->selected_here || state->loaded ||
@@ -2363,7 +2390,7 @@ static int f2fs_hidden_qcop_state(struct f2fs_sb_info *sbi, int type,
 
 	if (type != -1 && !f2fs_hidden_quota_type_supported(type))
 		return -EINVAL;
-	if (!f2fs_hidden_quota_cp_enabled(sbi) ||
+	if (f2fs_hidden_quota_provider_mask(sbi) != F2FS_HIDDEN_QUOTA_MASK ||
 	    sb->s_qcop != &f2fs_hidden_quotactl_ops)
 		return -EINVAL;
 	if (is_sbi_flag_set(sbi, SBI_POR_DOING))
