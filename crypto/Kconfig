@@ -114,8 +114,16 @@ config CRYPTO_RSA_RAW
 # Dormant signature template; no selector until real self-tests are integrated.
 config CRYPTO_RSA_SIG
 	tristate
+	depends on CRYPTO_MANAGER
 	select CRYPTO_SIG
 	select CRYPTO_RSA_RAW
+
+# The real testmgr must be able to reach SIG even for a module provider.
+config CRYPTO_RSA_SIG_TEST
+	bool
+	depends on CRYPTO_MANAGER2 && !CRYPTO_MANAGER_DISABLE_TESTS
+	default y if CRYPTO_RSA_SIG != n
+	select CRYPTO_SIG2 if CRYPTO_MANAGER2 = y
 
 config CRYPTO_MANAGER
 	tristate "Cryptographic algorithm manager"

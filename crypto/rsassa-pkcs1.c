@@ -456,7 +456,12 @@ static struct crypto_template rsassa_pkcs1_tmpl = {
 
 static int __init rsassa_pkcs1_init(void)
 {
+#ifndef CONFIG_CRYPTO_RSA_SIG_TEST
+	/* Never publish this template without its real manager self-tests. */
+	return -ENOPKG;
+#else
 	return crypto_register_template(&rsassa_pkcs1_tmpl);
+#endif
 }
 
 static void __exit rsassa_pkcs1_exit(void)
