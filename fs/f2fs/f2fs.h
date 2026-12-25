@@ -2570,6 +2570,18 @@ int f2fs_off_hidden_quota_locked(struct f2fs_sb_info *sbi, int type,
 						struct inode **held);
 int f2fs_off_hidden_quotas_locked(struct f2fs_sb_info *sbi,
 			struct inode **held, unsigned int *limits, int reason);
+/* Caller-owned fresh-load transaction, retained through mount completion. */
+struct f2fs_hidden_quota_load_state {
+	struct inode *held[MAXQUOTAS];
+	unsigned int loaded;
+	bool selected_here;
+	bool por;
+	unsigned long long cp_version;
+};
+int f2fs_load_hidden_quotas_locked(struct f2fs_sb_info *sbi,
+			unsigned int limits, struct f2fs_hidden_quota_load_state *state);
+int f2fs_abort_hidden_quota_por_locked(struct f2fs_sb_info *sbi,
+				struct f2fs_hidden_quota_load_state *state);
 struct inode *f2fs_grab_active_hidden_quota_inode(struct f2fs_sb_info *sbi,
 						int type);
 #endif
