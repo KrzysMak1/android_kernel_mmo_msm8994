@@ -1627,6 +1627,30 @@ out:
 	return err;
 }
 
+#ifdef CONFIG_QUOTA
+/* Wait for checkpoint node writes without reacquiring cp_rwsem. */
+static int f2fs_write_hidden_quota_page(struct f2fs_io_info *fio,
+					struct writeback_control *wbc)
+{
+	struct f2fs_sb_info *sbi = fio->sbi;
+	int ret;
+
+	if (wbc->for_reclaim) {
+		if (!down_read_trylock(&sbi->node_write))
+			return AOP_WRITEPAGE_ACTIVATE;
+	} else {
+		down_read(&sbi->node_write);
+	}
+
+	fio->need_lock = LOCK_DONE;
+	ret = do_write_data_page(fio);
+	up_read(&sbi->node_write);
+	if (ret < 0 && ret != -EAGAIN)
+		f2fs_hidden_quota_mark_repair(sbi);
+	return ret;
+}
+#endif
+
 static int __write_data_page(struct page *page, bool *submitted,
 				struct writeback_control *wbc)
 {
@@ -1638,6 +1662,9 @@ static int __write_data_page(struct page *page, bool *submitted,
 	loff_t psize = (page->index + 1) << PAGE_SHIFT;
 	unsigned offset = 0;
 	bool need_balance_fs = false;
+#ifdef CONFIG_QUOTA
+	bool hidden_quota = f2fs_is_hidden_quota_io(inode);
+#endif
 	int err = 0;
 	struct f2fs_io_info fio = {
 		.sbi = sbi,
@@ -1682,6 +1709,21 @@ write:
 		mapping_set_error(page->mapping, -EIO);
 		goto out;
 	}
+
+#ifdef CONFIG_QUOTA
+	if (hidden_quota) {
+		err = f2fs_write_hidden_quota_page(&fio, wbc);
+		if (err == AOP_WRITEPAGE_ACTIVATE) {
+			err = 0;
+			goto redirty_out;
+		}
+		if (err)
+			goto redirty_out;
+		if (F2FS_I(inode)->last_disk_size < psize)
+			F2FS_I(inode)->last_disk_size = psize;
+		goto done;
+	}
+#endif
 
 	/* Dentry blocks are controlled by checkpoint */
 	if (S_ISDIR(inode->i_mode)) {
@@ -1731,7 +1773,11 @@ out:
 	}
 
 	unlock_page(page);
-	if (!S_ISDIR(inode->i_mode))
+	if (!S_ISDIR(inode->i_mode)
+#ifdef CONFIG_QUOTA
+			&& !hidden_quota
+#endif
+		)
 		f2fs_balance_fs(sbi, need_balance_fs);
 
 	if (unlikely(f2fs_cp_error(sbi))) {
@@ -1978,6 +2024,13 @@ static void f2fs_write_failed(struct address_space *mapping, loff_t to)
 	struct inode *inode = mapping->host;
 	loff_t i_size = i_size_read(inode);
 
+#ifdef CONFIG_QUOTA
+	/* The hidden quota write may already hold cp_rwsem for reading. */
+	if (f2fs_is_hidden_quota_io(inode)) {
+		f2fs_hidden_quota_mark_repair(F2FS_I_SB(inode));
+		return;
+	}
+#endif
 	if (to > i_size) {
 		down_write(&F2FS_I(inode)->i_mmap_sem);
 		truncate_pagecache(inode, 0, i_size);
@@ -2104,7 +2157,11 @@ repeat:
 	if (err)
 		goto fail;
 
-	if (need_balance && has_not_enough_free_secs(sbi, 0, 0)) {
+	if (need_balance &&
+#ifdef CONFIG_QUOTA
+			!f2fs_is_hidden_quota_io(inode) &&
+#endif
+			has_not_enough_free_secs(sbi, 0, 0)) {
 		unlock_page(page);
 		f2fs_balance_fs(sbi, true);
 		lock_page(page);

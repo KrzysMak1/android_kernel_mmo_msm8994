@@ -1653,6 +1653,15 @@ static inline bool f2fs_is_hidden_quota_file(struct inode *inode)
 {
 	return f2fs_is_hidden_quota_inode(F2FS_I_SB(inode), inode->i_ino);
 }
+
+extern const struct dquot_operations f2fs_hidden_quota_operations;
+
+/* The hidden provider must remain selected until its last page is drained. */
+static inline bool f2fs_is_hidden_quota_io(struct inode *inode)
+{
+	return inode->i_sb->dq_op == &f2fs_hidden_quota_operations &&
+		f2fs_is_hidden_quota_file(inode);
+}
 #endif
 
 static inline void inode_inc_dirty_pages(struct inode *inode)
@@ -2522,7 +2531,8 @@ void f2fs_inode_synced(struct inode *inode);
 int f2fs_commit_super(struct f2fs_sb_info *sbi, bool recover);
 int f2fs_sync_fs(struct super_block *sb, int sync);
 #ifdef CONFIG_QUOTA
-extern const struct dquot_operations f2fs_hidden_quota_operations;
+int f2fs_sync_hidden_quota_locked(struct f2fs_sb_info *sbi, int type);
+int f2fs_sync_hidden_quota_trylock(struct f2fs_sb_info *sbi, int type);
 struct inode *f2fs_grab_active_hidden_quota_inode(struct f2fs_sb_info *sbi,
 						int type);
 #endif
