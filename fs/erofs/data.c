@@ -5,6 +5,10 @@
  */
 #include "internal.h"
 #include <linux/prefetch.h>
+#ifdef CONFIG_EROFS_FS_DIO
+#include <linux/aio.h>
+#include <linux/buffer_head.h>
+#endif
 
 #include <trace/events/erofs.h>
 
@@ -332,3 +336,67 @@ const struct address_space_operations erofs_raw_access_aops = {
 	.readpages = erofs_raw_access_readpages,
 	.bmap = erofs_bmap,
 };
+
+#ifdef CONFIG_EROFS_FS_DIO
+/* This legacy block-DIO port deliberately exposes only full raw blocks of
+ * regular flat-plain files. The mounted bdev (including dm-verity when in
+ * use) remains the sole I/O target, never a separate backing partition.
+ */
+bool erofs_dio_supported(struct inode *inode)
+{
+	const struct erofs_inode *vi = EROFS_I(inode);
+	const u64 fsblocks = EROFS_I_SB(inode)->blocks;
+	const u64 first = vi->raw_blkaddr;
+	const loff_t size = i_size_read(inode);
+
+	return S_ISREG(inode->i_mode) &&
+		vi->datalayout == EROFS_INODE_FLAT_PLAIN &&
+		inode->i_blkbits == LOG_BLOCK_SIZE && size > 0 &&
+		!(size & (EROFS_BLKSIZ - 1)) && first > 0 && first < fsblocks &&
+		((u64)size >> LOG_BLOCK_SIZE) <= fsblocks - first;
+}
+
+static int erofs_dio_get_block(struct inode *inode, sector_t block,
+			       struct buffer_head *bh, int create)
+{
+	u64 blocks, requested;
+	sector_t physical;
+
+	if (create)
+		return -EROFS;
+	if (!erofs_dio_supported(inode))
+		return -EOPNOTSUPP;
+	blocks = (u64)i_size_read(inode) >> LOG_BLOCK_SIZE;
+	if (block >= blocks)
+		return 0; /* The block DIO core stops reading at EOF. */
+	requested = bh->b_size >> LOG_BLOCK_SIZE;
+	if (!requested)
+		return -EINVAL;
+	blocks = min_t(u64, blocks - block, requested);
+	physical = (sector_t)EROFS_I(inode)->raw_blkaddr + block;
+	map_bh(bh, inode->i_sb, physical);
+	bh->b_size = (size_t)blocks << LOG_BLOCK_SIZE;
+	return 0;
+}
+
+static ssize_t erofs_direct_IO(int rw, struct kiocb *iocb,
+			       const struct iovec *iov, loff_t offset,
+			       unsigned long nr_segs)
+{
+	struct inode *inode = iocb->ki_filp->f_mapping->host;
+
+	if (rw != READ)
+		return -EROFS;
+	if (!erofs_dio_supported(inode))
+		return -EOPNOTSUPP;
+	return blockdev_direct_IO(READ, iocb, inode, iov, offset, nr_segs,
+				  erofs_dio_get_block);
+}
+
+const struct address_space_operations erofs_direct_access_aops = {
+	.readpage = erofs_raw_access_readpage,
+	.readpages = erofs_raw_access_readpages,
+	.bmap = erofs_bmap,
+	.direct_IO = erofs_direct_IO,
+};
+#endif

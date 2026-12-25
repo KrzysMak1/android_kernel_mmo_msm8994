@@ -278,6 +278,10 @@ static int erofs_fill_inode(struct inode *inode, int isdir)
 		goto out_unlock;
 	}
 	inode->i_mapping->a_ops = &erofs_raw_access_aops;
+#ifdef CONFIG_EROFS_FS_DIO
+	if (erofs_dio_supported(inode))
+		inode->i_mapping->a_ops = &erofs_direct_access_aops;
+#endif
 
 out_unlock:
 	unlock_page(page);
