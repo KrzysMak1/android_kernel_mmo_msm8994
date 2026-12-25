@@ -73,6 +73,7 @@ static int erofs_fill_dentries(struct inode *dir, struct dir_context *ctx,
 			return 1;
 		++de;
 		*ofs += sizeof(struct erofs_dirent);
+		ctx->pos += sizeof(struct erofs_dirent);
 	}
 	*ofs = maxsize;
 	return 0;
@@ -126,8 +127,11 @@ static int erofs_readdir(struct file *f, struct dir_context *ctx)
 			initial = false;
 
 			ofs = roundup(ofs, sizeof(struct erofs_dirent));
-			if (ofs >= nameoff)
+			ctx->pos = blknr_to_addr(i) + ofs;
+			if (ofs >= nameoff) {
+				ofs = maxsize;
 				goto skip_this;
+			}
 		}
 
 		err = erofs_fill_dentries(dir, ctx, de, &ofs,
