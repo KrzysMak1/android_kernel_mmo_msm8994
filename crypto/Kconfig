@@ -95,6 +95,13 @@ config CRYPTO_AKCIPHER
 	select CRYPTO_AKCIPHER2
 	select CRYPTO_ALGAPI
 
+# Raw RSA primitive only. No selector until real padding and self-tests exist.
+config CRYPTO_RSA_RAW
+	tristate
+	select CRYPTO_AKCIPHER
+	select MPILIB
+	select ASN1
+
 config CRYPTO_MANAGER
 	tristate "Cryptographic algorithm manager"
 	select CRYPTO_MANAGER2
