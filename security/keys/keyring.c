@@ -520,6 +520,98 @@ key_ref_t keyring_search(key_ref_t keyring,
 				  type, description, type->match, false);
 }
 EXPORT_SYMBOL(keyring_search);
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+/*
+ * Direct lookup only for the filesystem's kernel-owned private master-key
+ * ring.  Unlike legacy search, a matching live but inaccessible member is
+ * not indistinguishable from an absent descriptor.  The caller owns the root
+ * reference; both permission checks use current credentials and the actual
+ * caller's possession.  No recursion, no exported/public entrypoint.
+ */
+key_ref_t keyring_search_fscrypt_master(key_ref_t keyring_ref,
+				struct key_type *type, const char *description,
+				bool adding)
+{
+	const struct cred *cred = current_cred();
+	struct key *keyring = key_ref_to_ptr(keyring_ref), *key, *found = NULL;
+	struct keyring_list *keylist;
+	key_ref_t ref, result = ERR_PTR(-ENOKEY);
+	int ret, i, nkeys;
+
+	if (!type || strcmp(type->name, "._fscrypt") || !description ||
+	    keyring->type != &key_type_keyring)
+		return ERR_PTR(-EINVAL);
+
+	/* Link storage and references remain live throughout this RCU read. */
+	rcu_read_lock();
+	ret = key_task_permission(keyring_ref, cred, KEY_SEARCH);
+	if (ret)
+		goto inaccessible;
+	ret = key_validate(keyring);
+	if (ret) {
+		if (ret == -ENOKEY)
+			ret = -EKEYREVOKED;
+		goto inaccessible;
+	}
+	if (!key_is_instantiated(keyring) ||
+	    !is_key_possessed(keyring_ref) ||
+	    keyring->perm != KEY_POS_SEARCH ||
+	    !test_bit(KEY_FLAG_KEEP, &keyring->flags)) {
+		ret = -EKEYREJECTED;
+		goto inaccessible;
+	}
+
+	keylist = rcu_dereference(keyring->payload.subscriptions);
+	if (!keylist)
+		goto out;
+	nkeys = ACCESS_ONCE(keylist->nkeys);
+	smp_rmb();
+	for (i = 0; i < nkeys; i++) {
+		key = rcu_dereference(keylist->keys[i]);
+		if (key->type != type || strcmp(key->description, description))
+			continue;
+		ret = key_validate(key);
+		if (ret == -ENOKEY)
+			continue; /* already invalidated, not a live key */
+		if (ret || !key_is_instantiated(key)) {
+			ret = ret ?: -EKEYREJECTED;
+			goto inaccessible;
+		}
+		ref = make_key_ref(key, is_key_possessed(keyring_ref));
+		ret = key_task_permission(ref, cred, KEY_SEARCH);
+		if (ret)
+			goto inaccessible;
+		if (found) {
+			ret = -EKEYREJECTED;
+			goto inaccessible;
+		}
+		found = key;
+	}
+	if (found) {
+		key_get(found);
+		found->last_used_at = keyring->last_used_at =
+			current_kernel_time().tv_sec;
+		result = make_key_ref(found, is_key_possessed(keyring_ref));
+	} else if (adding && nkeys >= MAX_KEYRING_LINKS) {
+		/*
+		 * Unlike newer keyrings, the legacy link primitive discards a
+		 * live link at its maximum size.  Only the owner may add and
+		 * serializes its additions; background GC can only decrease
+		 * occupancy.  Never enter that replacement path for a new key.
+		 */
+		result = ERR_PTR(-ENOSPC);
+	}
+	goto out;
+
+inaccessible:
+	/* Only true absence may reach the legacy fallback or a new add. */
+	result = ERR_PTR(ret == -ENOKEY ? -EACCES : ret);
+out:
+	rcu_read_unlock();
+	return result;
+}
+#endif
+
 
 #ifdef CONFIG_X509_RAW_KEY_PAYLOAD
 

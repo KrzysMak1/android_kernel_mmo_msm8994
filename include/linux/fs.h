@@ -48,6 +48,11 @@ struct swap_info_struct;
 struct seq_file;
 struct fscrypt_info;
 struct fscrypt_operations;
+struct key;
+struct super_block;
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+extern void fscrypt_sb_free(struct super_block *sb);
+#endif
 struct fsverity_info;
 struct fsverity_operations;
 
@@ -1308,6 +1313,9 @@ struct super_block {
 	struct list_head	s_inodes;	/* all inodes */
 
 	const struct fscrypt_operations	*s_cop;
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+	struct key			*s_master_keys;
+#endif
 #ifdef CONFIG_FS_VERITY
 	const struct fsverity_operations *s_vop;
 #endif

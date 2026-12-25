@@ -227,6 +227,10 @@ err_out:
 static inline void destroy_super(struct super_block *s)
 {
 	destroy_sb_writers(s);
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+	/* Final reference can be dropped under sb_lock. */
+	fscrypt_sb_free(s);
+#endif
 	security_sb_free(s);
 	WARN_ON(!list_empty(&s->s_mounts));
 	kfree(s->s_subtype);
