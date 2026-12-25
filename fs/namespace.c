@@ -504,6 +504,15 @@ static void __mnt_unmake_readonly(struct mount *mnt)
 	br_write_unlock(&vfsmount_lock);
 }
 
+/* s_readonly_remount is a boolean writer admission gate to its readers.
+ * A strict all-alias proof can survive within that same gate while the
+ * exclusive s_umount owner performs a bounded filesystem transition.
+ * Ordinary and forced remount gates do not imply this proof. */
+enum remount_writehold_state {
+	REMOUNT_WRITEHOLD_BLOCKED = 1,
+	REMOUNT_WRITEHOLD_STRICT = 2,
+};
+
 static __always_inline int sb_prepare_remount_writehold(struct super_block *sb, bool all_mounts)
 {
 	struct mount *mnt;
@@ -528,7 +537,8 @@ static __always_inline int sb_prepare_remount_writehold(struct super_block *sb, 
 		err = -EBUSY;
 
 	if (!err) {
-		sb->s_readonly_remount = 1;
+		sb->s_readonly_remount = all_mounts ? REMOUNT_WRITEHOLD_STRICT :
+					REMOUNT_WRITEHOLD_BLOCKED;
 		smp_wmb();
 	}
 	list_for_each_entry(mnt, &sb->s_mounts, mnt_instance) {
@@ -594,6 +604,13 @@ int sb_recheck_remount_ro(struct super_block *sb)
 		return -EINVAL;
 	if (!sb->s_readonly_remount || sb->s_writers.frozen != SB_UNFROZEN)
 		return -EBUSY;
+
+	/* A previous strict scan already excluded every admitted mount
+	 * writer, and the same superblock gate is still held by this
+	 * s_umount owner. A new alias cannot admit a writer either.
+	 * Do not count transient pre-admission writer references again. */
+	if (sb->s_readonly_remount == REMOUNT_WRITEHOLD_STRICT)
+		return atomic_long_read(&sb->s_remove_count) ? -EBUSY : 0;
 
 	return sb_prepare_remount_writehold(sb, true);
 }
