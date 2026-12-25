@@ -48,8 +48,11 @@ typedef u64 erofs_off_t;
 typedef u32 erofs_blk_t;
 
 /* Bound input reservations and admitted LZ4 physical clusters together. */
-#ifdef CONFIG_EROFS_FS_LZ4_64K_PCLUSTER
-#define EROFS_LZ4_MAX_PCLUSTER_BLOCKS	16U
+#define EROFS_LZ4_64K_PCLUSTER_BLOCKS	16U
+#ifdef CONFIG_EROFS_FS_LZ4_128K_PCLUSTER
+#define EROFS_LZ4_MAX_PCLUSTER_BLOCKS	32U
+#elif defined(CONFIG_EROFS_FS_LZ4_64K_PCLUSTER)
+#define EROFS_LZ4_MAX_PCLUSTER_BLOCKS	EROFS_LZ4_64K_PCLUSTER_BLOCKS
 #elif defined(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER)
 #define EROFS_LZ4_MAX_PCLUSTER_BLOCKS	2U
 #else

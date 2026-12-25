@@ -48,6 +48,11 @@ int z_erofs_load_lz4_config(struct super_block *sb,
 				  sbi->lz4.max_pclusterblks);
 			return -EINVAL;
 		}
+		/* The larger profile is qualified only without other format bits. */
+		if (sbi->lz4.max_pclusterblks > EROFS_LZ4_64K_PCLUSTER_BLOCKS &&
+		    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+					     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING))
+			return -EOPNOTSUPP;
 	} else {
 		distance = le16_to_cpu(dsb->u1.lz4_max_distance);
 		sbi->lz4.max_pclusterblks = 1;
