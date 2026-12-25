@@ -1459,6 +1459,14 @@ dont_render_tag:
 	/* Deal with compound types */
 	switch (e->compound) {
 	case TYPE_REF:
+		/* Preserve optional/conditional flags of an untagged reference.
+		 * The referenced element supplies its actual tag. */
+		if (!tag && e->class == ASN1_UNIV &&
+		    e->method == ASN1_PRIM && e->tag == 0 &&
+		    (e->flags & (ELEMENT_SKIPPABLE | ELEMENT_CONDITIONAL)) &&
+		    e->type->type->element->compound == NOT_COMPOUND &&
+		    e->type->type->element->method == ASN1_PRIM)
+			tag = e;
 		render_element(out, e->type->type->element, tag);
 		if (e->action)
 			render_opcode(out, "ASN1_OP_%sACT,\n",
