@@ -58,4 +58,12 @@ config PKCS7_RAW_MESSAGE_PARSER
 	  Parse detached RSA CMS SignedData into owned certificate and signer
 	  records. This does not verify signatures or establish key trust.
 
+config PKCS7_RAW_SIG_VERIFY
+	tristate
+	depends on PKCS7_RAW_MESSAGE_PARSER && CRYPTO_RSA_SIG && CRYPTO_RSA_SIG_TEST
+	depends on CRYPTO_SHA256 && CRYPTO_SHA512
+	help
+	  Compare detached CMS signatures against their embedded RSA keys.
+	  This does not establish certificate or keyring trust.
+
 endif # ASYMMETRIC_KEY_TYPE
