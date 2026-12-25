@@ -111,6 +111,12 @@ config CRYPTO_RSA_RAW
 	select MPILIB
 	select ASN1
 
+# Dormant signature template; no selector until real self-tests are integrated.
+config CRYPTO_RSA_SIG
+	tristate
+	select CRYPTO_SIG
+	select CRYPTO_RSA_RAW
+
 config CRYPTO_MANAGER
 	tristate "Cryptographic algorithm manager"
 	select CRYPTO_MANAGER2
