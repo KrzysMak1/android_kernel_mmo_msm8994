@@ -47,6 +47,10 @@ static bool __is_cp_guaranteed(struct page *page)
 			S_ISDIR(inode->i_mode) ||
 			is_cold_data(page))
 		return true;
+#ifdef CONFIG_QUOTA
+	if (f2fs_is_hidden_quota_file(inode))
+		return true;
+#endif
 	return false;
 }
 
@@ -1522,6 +1526,10 @@ static inline bool need_inplace_update(struct f2fs_io_info *fio)
 		return false;
 	if (IS_ATOMIC_WRITTEN_PAGE(fio->page))
 		return false;
+#ifdef CONFIG_QUOTA
+	if (f2fs_is_hidden_quota_file(inode))
+		return false;
+#endif
 
 	return need_inplace_update_policy(inode, fio);
 }
