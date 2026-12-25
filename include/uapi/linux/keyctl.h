@@ -56,5 +56,6 @@
 #define KEYCTL_REJECT			19	/* reject a partially constructed key */
 #define KEYCTL_INSTANTIATE_IOV		20	/* instantiate a partially constructed key */
 #define KEYCTL_INVALIDATE		21	/* invalidate a key */
+#define KEYCTL_RESTRICT_KEYRING		29	/* restrict links to a keyring */
 
 #endif /*  _LINUX_KEYCTL_H */

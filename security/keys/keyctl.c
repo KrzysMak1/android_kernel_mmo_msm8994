@@ -1566,6 +1566,27 @@ error_keyring:
 	return ret;
 }
 
+/* Restrict a keyring using the legacy seal-only (NULL/NULL) contract. */
+long keyctl_restrict_keyring(key_serial_t id, const char __user *type,
+			     const char __user *restriction)
+{
+	key_ref_t key_ref;
+	long ret;
+
+	key_ref = lookup_user_key(id, 0, KEY_SETATTR);
+	if (IS_ERR(key_ref))
+		return PTR_ERR(key_ref);
+
+	if (!!type != !!restriction)
+		ret = -EINVAL;
+	else if (type)
+		ret = -EOPNOTSUPP;
+	else
+		ret = keyring_restrict_links(key_ref_to_ptr(key_ref));
+	key_ref_put(key_ref);
+	return ret;
+}
+
 /*
  * The key control system call
  */
@@ -1668,6 +1689,11 @@ SYSCALL_DEFINE5(keyctl, int, option, unsigned long, arg2, unsigned long, arg3,
 
 	case KEYCTL_INVALIDATE:
 		return keyctl_invalidate_key((key_serial_t) arg2);
+
+	case KEYCTL_RESTRICT_KEYRING:
+		return keyctl_restrict_keyring((key_serial_t) arg2,
+					      (const char __user *) arg3,
+					      (const char __user *) arg4);
 
 	default:
 		return -EOPNOTSUPP;

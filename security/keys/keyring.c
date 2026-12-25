@@ -749,6 +749,28 @@ static void keyring_unlink_rcu_disposal(struct rcu_head *rcu)
 }
 
 /*
+ * Seal a keyring against further links.  Serialize with the native link
+ * preparation path, which holds this same semaphore until publication.
+ * Typed key restrictions require the full restriction callback API and are
+ * not provided by this legacy NULL/NULL implementation.
+ */
+int keyring_restrict_links(struct key *keyring)
+{
+	int ret = 0;
+
+	if (keyring->type != &key_type_keyring)
+		return -ENOTDIR;
+
+	down_write(&keyring->sem);
+	if (test_bit(KEY_FLAG_LINKS_RESTRICTED, &keyring->flags))
+		ret = -EEXIST;
+	else
+		set_bit(KEY_FLAG_LINKS_RESTRICTED, &keyring->flags);
+	up_write(&keyring->sem);
+	return ret;
+}
+
+/*
  * Preallocate memory so that a key can be linked into to a keyring.
  */
 int __key_link_begin(struct key *keyring, const struct key_type *type,
@@ -772,6 +794,10 @@ int __key_link_begin(struct key *keyring, const struct key_type *type,
 
 	ret = -EKEYREVOKED;
 	if (test_bit(KEY_FLAG_REVOKED, &keyring->flags))
+		goto error_krsem;
+
+	ret = -EPERM;
+	if (test_bit(KEY_FLAG_LINKS_RESTRICTED, &keyring->flags))
 		goto error_krsem;
 
 	/* serialise link/link calls to prevent parallel calls causing a cycle
