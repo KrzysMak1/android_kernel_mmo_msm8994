@@ -371,7 +371,12 @@ static struct akcipher_alg rsa = {
 
 static int rsa_init(void)
 {
+#ifndef CONFIG_CRYPTO_RSA_RAW_TEST
+	/* Never publish this primitive without its real manager self-tests. */
+	return -ENOPKG;
+#else
 	return crypto_register_akcipher(&rsa);
+#endif
 }
 
 static void rsa_exit(void)
