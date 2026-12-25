@@ -1210,6 +1210,7 @@ struct f2fs_sb_info {
 #ifdef CONFIG_QUOTA
 	/* Validated once before recovery; zero for legacy mounts. */
 	nid_t hidden_quota_nid[MAXQUOTAS];
+	unsigned int hidden_quota_identity_mask;
 	/* Additive dirty-page count for the validated hidden system files. */
 	atomic_t hidden_quota_dirty_pages;
 	/* Future checkpoint only takes the writer with a trylock. */
@@ -1469,6 +1470,13 @@ extern const struct dquot_operations f2fs_hidden_project_quota_operations;
 /* Selected owner types, independent of generic quota slot capacity. */
 #define F2FS_HIDDEN_QUOTA_TYPES	(GRPQUOTA + 1)
 #define F2FS_HIDDEN_QUOTA_MASK	((1U << USRQUOTA) | (1U << GRPQUOTA))
+#define F2FS_HIDDEN_PROJECT_QUOTA_MASK	(F2FS_HIDDEN_QUOTA_MASK | (1U << PRJQUOTA))
+
+/* Candidate identity is not a loaded quota owner or a mount selector. */
+struct f2fs_hidden_quota_identity {
+	unsigned int mask;
+	nid_t nids[MAXQUOTAS];
+};
 
 static inline bool f2fs_hidden_quota_type_supported(int type)
 {
@@ -1502,10 +1510,45 @@ static inline unsigned int f2fs_hidden_quota_refs_mask(struct inode * const *hel
 	return mask;
 }
 
+static inline bool f2fs_hidden_quota_identity_is(struct f2fs_sb_info *sbi,
+						unsigned int mask)
+{
+	int type;
+
+	if ((mask != F2FS_HIDDEN_QUOTA_MASK && mask != F2FS_HIDDEN_PROJECT_QUOTA_MASK) ||
+	    sbi->hidden_quota_identity_mask != mask ||
+	    (mask & ~((1U << MAXQUOTAS) - 1)))
+		return false;
+	for (type = 0; type < MAXQUOTAS; type++)
+		if (!!sbi->hidden_quota_nid[type] != !!(mask & (1U << type)))
+			return false;
+	return true;
+}
+
+/* The existing checkpoint/load/active consumers still own U/G only. */
 static inline bool f2fs_has_hidden_quota_identity(struct f2fs_sb_info *sbi)
 {
-	return sbi->hidden_quota_nid[USRQUOTA] &&
-		sbi->hidden_quota_nid[GRPQUOTA];
+	return f2fs_hidden_quota_identity_is(sbi, F2FS_HIDDEN_QUOTA_MASK);
+}
+
+static inline bool f2fs_has_project_hidden_quota_identity(struct f2fs_sb_info *sbi)
+{
+	return f2fs_hidden_quota_identity_is(sbi, F2FS_HIDDEN_PROJECT_QUOTA_MASK);
+}
+
+static inline bool f2fs_has_any_hidden_quota_identity(struct f2fs_sb_info *sbi)
+{
+	return f2fs_has_hidden_quota_identity(sbi) ||
+		f2fs_has_project_hidden_quota_identity(sbi);
+}
+
+/* Identity lookup alone does not select a quota provider or accounting. */
+static inline bool f2fs_hidden_quota_identity_type(struct f2fs_sb_info *sbi,
+						   int type)
+{
+	return type >= 0 && type < MAXQUOTAS &&
+		f2fs_has_any_hidden_quota_identity(sbi) &&
+		(sbi->hidden_quota_identity_mask & (1U << type));
 }
 
 /*
@@ -1516,14 +1559,14 @@ static inline bool f2fs_has_hidden_quota_identity(struct f2fs_sb_info *sbi)
  */
 static inline bool f2fs_hidden_quota_lifecycle_tryget(struct f2fs_sb_info *sbi)
 {
-	if (!f2fs_has_hidden_quota_identity(sbi))
+	if (!f2fs_has_any_hidden_quota_identity(sbi))
 		return true;
 	return down_read_trylock(&sbi->hidden_quota_lifecycle_sem);
 }
 
 static inline void f2fs_hidden_quota_lifecycle_put(struct f2fs_sb_info *sbi)
 {
-	if (f2fs_has_hidden_quota_identity(sbi))
+	if (f2fs_has_any_hidden_quota_identity(sbi))
 		up_read(&sbi->hidden_quota_lifecycle_sem);
 }
 
@@ -2450,9 +2493,7 @@ static inline bool f2fs_project_ops_selected(struct f2fs_sb_info *sbi)
 		f2fs_extra_attr_profile_size(sbi,
 			le32_to_cpu(sbi->raw_super->feature)) ==
 		F2FS_EXTRA_ATTR_PROJECT_8B_SIZE &&
-		sbi->hidden_quota_nid[USRQUOTA] &&
-		sbi->hidden_quota_nid[GRPQUOTA] &&
-		sbi->hidden_quota_nid[PRJQUOTA];
+		f2fs_has_project_hidden_quota_identity(sbi);
 }
 
 #endif
@@ -2915,6 +2956,8 @@ static inline struct inode *f2fs_iget_public(struct super_block *sb,
 
 #ifdef CONFIG_QUOTA
 int f2fs_prepare_hidden_quota_identity(struct f2fs_sb_info *sbi);
+int f2fs_validate_hidden_project_quota_identity(struct f2fs_sb_info *sbi,
+					struct f2fs_hidden_quota_identity *identity);
 struct inode *f2fs_get_hidden_quota_inode(struct f2fs_sb_info *sbi, int type);
 #endif
 struct inode *f2fs_iget_retry(struct super_block *sb, unsigned long ino);

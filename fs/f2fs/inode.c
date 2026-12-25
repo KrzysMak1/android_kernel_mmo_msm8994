@@ -120,9 +120,10 @@ static void __recover_inline_status(struct inode *inode, struct page *ipage)
 }
 
 #ifdef CONFIG_QUOTA
-/* Only the legacy-layout UID/GID quota profile is supported here. */
+/* A raw quota array is typed by its exact expected owner mask. */
 static int f2fs_validate_quota_ino_array(const struct f2fs_super_block *raw,
-					nid_t max_nid, nid_t *nids)
+					nid_t max_nid, nid_t *nids,
+					unsigned int mask)
 {
 	nid_t root = le32_to_cpu(raw->root_ino);
 	nid_t node = le32_to_cpu(raw->node_ino);
@@ -130,14 +131,20 @@ static int f2fs_validate_quota_ino_array(const struct f2fs_super_block *raw,
 	int i, j;
 
 	/* In legacy filesystems these bytes are reserved, not quota IDs. */
-	if (!(le32_to_cpu(raw->feature) & F2FS_FEATURE_QUOTA_INO))
+	if (!(le32_to_cpu(raw->feature) & F2FS_FEATURE_QUOTA_INO) ||
+	    (mask != F2FS_HIDDEN_QUOTA_MASK && mask != F2FS_HIDDEN_PROJECT_QUOTA_MASK) ||
+	    (mask & ~((1U << MAXQUOTAS) - 1)) ||
+	    !!(le32_to_cpu(raw->feature) & F2FS_FEATURE_PRJQUOTA) !=
+	    !!(mask & (1U << PRJQUOTA)))
 		return -EOPNOTSUPP;
-	for (i = F2FS_HIDDEN_QUOTA_TYPES; i < F2FS_MAX_QUOTAS; i++)
-		if (le32_to_cpu(raw->qf_ino[i]))
-			return -EOPNOTSUPP;
-	for (i = 0; i < F2FS_HIDDEN_QUOTA_TYPES; i++) {
+	for (i = 0; i < F2FS_MAX_QUOTAS; i++) {
 		nid_t nid = le32_to_cpu(raw->qf_ino[i]);
 
+		if (!(mask & (1U << i))) {
+			if (nid)
+				return -EOPNOTSUPP;
+			continue;
+		}
 		if (nid <= root || nid == node || nid == meta || nid >= max_nid)
 			return -EINVAL;
 		for (j = 0; j < i; j++)
@@ -159,7 +166,8 @@ static bool f2fs_valid_hidden_quota_node(struct f2fs_sb_info *sbi,
 	if (extra < 0 ||
 	    (extra == F2FS_EXTRA_ATTR_PROJECT_8B_SIZE &&
 	     (le32_to_cpu(ri->i_projid) != F2FS_DEF_PROJID ||
-	      (le32_to_cpu(ri->i_flags) & F2FS_PROJINHERIT_FL))))
+	      (le32_to_cpu(ri->i_flags) & F2FS_PROJINHERIT_FL) ||
+	      (ri->i_advise & FADVISE_VERITY_BIT))))
 		return false;
 
 	return RAW_IS_INODE(node) && le32_to_cpu(node->footer.nid) == nid &&
@@ -178,45 +186,79 @@ static bool f2fs_valid_hidden_quota_node(struct f2fs_sb_info *sbi,
  * immutable for this mount, including later suspend/resume and inode eviction.
  * This function does not enable any filesystem feature or quota accounting.
  */
-int f2fs_prepare_hidden_quota_identity(struct f2fs_sb_info *sbi)
+static int f2fs_validate_hidden_quota_identity(struct f2fs_sb_info *sbi,
+		unsigned int mask, struct f2fs_hidden_quota_identity *identity)
 {
-	nid_t nids[MAXQUOTAS] = { 0 };
+	struct f2fs_hidden_quota_identity candidate = { .mask = mask };
 	int i, err;
 
-	if (!sbi->raw_super || !sbi->ckpt || !NM_I(sbi) || !SM_I(sbi) ||
+	if (!identity || !sbi->raw_super || !sbi->ckpt || !NM_I(sbi) || !SM_I(sbi) ||
 	    IS_ERR_OR_NULL(sbi->node_inode) || IS_ERR_OR_NULL(sbi->meta_inode) ||
 	    sbi->sb->s_root || !is_sbi_flag_set(sbi, SBI_POR_DOING))
 		return -EINVAL;
+	if (sbi->hidden_quota_identity_mask)
+		return -EBUSY;
 	for (i = 0; i < MAXQUOTAS; i++)
 		if (sbi->hidden_quota_nid[i])
 			return -EBUSY;
+	if (mask == F2FS_HIDDEN_PROJECT_QUOTA_MASK &&
+	    f2fs_extra_attr_profile_size(sbi,
+			le32_to_cpu(sbi->raw_super->feature)) !=
+		F2FS_EXTRA_ATTR_PROJECT_8B_SIZE)
+		return -EOPNOTSUPP;
 
 	err = f2fs_validate_quota_ino_array(sbi->raw_super, NM_I(sbi)->max_nid,
-					    nids);
+					    candidate.nids, mask);
 	if (err)
 		return err;
-	for (i = 0; i < F2FS_HIDDEN_QUOTA_TYPES; i++) {
+	for (i = 0; i < MAXQUOTAS; i++) {
 		struct node_info ni;
 		struct page *page;
 		bool valid;
 
+		if (!(mask & (1U << i)))
+			continue;
 		/* Validate the actual allocated NAT owner before reading the node. */
-		get_node_info(sbi, nids[i], &ni);
-		if (ni.ino != nids[i] || !is_valid_blkaddr(sbi, ni.blk_addr, META_POR))
+		get_node_info(sbi, candidate.nids[i], &ni);
+		if (ni.ino != candidate.nids[i] ||
+		    !is_valid_blkaddr(sbi, ni.blk_addr, META_POR))
 			return -EINVAL;
-		page = get_node_page(sbi, nids[i]);
+		page = get_node_page(sbi, candidate.nids[i]);
 		if (IS_ERR(page))
 			return PTR_ERR(page);
-		valid = f2fs_valid_hidden_quota_node(sbi, nids[i], F2FS_NODE(page));
+		valid = f2fs_valid_hidden_quota_node(sbi, candidate.nids[i], F2FS_NODE(page));
 		f2fs_put_page(page, 1);
 		if (!valid)
 			return -EINVAL;
 	}
 
-	/* No ordinary inode is visible until the mount caller returns. */
-	memcpy(sbi->hidden_quota_nid, nids, sizeof(nids));
+	/* The caller receives a complete candidate, never a partial owner. */
+	*identity = candidate;
+	return 0;
+}
+
+int f2fs_prepare_hidden_quota_identity(struct f2fs_sb_info *sbi)
+{
+	struct f2fs_hidden_quota_identity identity;
+	int err;
+
+	err = f2fs_validate_hidden_quota_identity(sbi, F2FS_HIDDEN_QUOTA_MASK,
+						 &identity);
+	if (err)
+		return err;
+	/* Only the existing U/G owner may install its immutable identity. */
+	memcpy(sbi->hidden_quota_nid, identity.nids, sizeof(identity.nids));
+	sbi->hidden_quota_identity_mask = identity.mask;
 	f2fs_restore_hidden_quota_repair(sbi);
 	return 0;
+}
+
+/* This only validates the project candidate; no project identity installer. */
+int f2fs_validate_hidden_project_quota_identity(struct f2fs_sb_info *sbi,
+					struct f2fs_hidden_quota_identity *identity)
+{
+	return f2fs_validate_hidden_quota_identity(sbi, F2FS_HIDDEN_PROJECT_QUOTA_MASK,
+						    identity);
 }
 
 bool f2fs_is_hidden_quota_inode(struct f2fs_sb_info *sbi, unsigned long ino)
@@ -225,8 +267,9 @@ bool f2fs_is_hidden_quota_inode(struct f2fs_sb_info *sbi, unsigned long ino)
 
 	if (!ino)
 		return false;
-	for (i = 0; i < F2FS_HIDDEN_QUOTA_TYPES; i++)
-		if (sbi->hidden_quota_nid[i] == ino)
+	for (i = 0; i < MAXQUOTAS; i++)
+		if (f2fs_hidden_quota_identity_type(sbi, i) &&
+		    sbi->hidden_quota_nid[i] == ino)
 			return true;
 	return false;
 }
@@ -234,7 +277,7 @@ bool f2fs_is_hidden_quota_inode(struct f2fs_sb_info *sbi, unsigned long ino)
 /* The caller receives the ordinary iget reference; quota load is separate. */
 struct inode *f2fs_get_hidden_quota_inode(struct f2fs_sb_info *sbi, int type)
 {
-	if (!f2fs_hidden_quota_type_supported(type) || !sbi->hidden_quota_nid[type])
+	if (!f2fs_hidden_quota_identity_type(sbi, type))
 		return ERR_PTR(-EINVAL);
 	return f2fs_iget(sbi->sb, sbi->hidden_quota_nid[type]);
 }
