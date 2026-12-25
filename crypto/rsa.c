@@ -11,6 +11,7 @@
 
 #include <linux/module.h>
 #include <linux/mpi.h>
+#include <linux/fips.h>
 #include <crypto/internal/rsa.h>
 #include <crypto/internal/akcipher.h>
 #include <crypto/akcipher.h>
@@ -20,6 +21,7 @@ struct rsa_mpi_key {
 	MPI n;
 	MPI e;
 	MPI d;
+	unsigned int keysize;
 };
 
 /*
@@ -59,17 +61,20 @@ static int rsa_enc(struct akcipher_request *req)
 {
 	struct crypto_akcipher *tfm = crypto_akcipher_reqtfm(req);
 	const struct rsa_mpi_key *pkey = rsa_get_key(tfm);
-	MPI m, c = mpi_alloc(0);
+	MPI m, c;
 	int ret = 0;
 	int sign;
 
+	if (unlikely(!pkey->n || !pkey->e || !pkey->keysize))
+		return -EINVAL;
+	if (req->dst_len < pkey->keysize) {
+		req->dst_len = pkey->keysize;
+		return -EOVERFLOW;
+	}
+
+	c = mpi_alloc(0);
 	if (!c)
 		return -ENOMEM;
-
-	if (unlikely(!pkey->n || !pkey->e)) {
-		ret = -EINVAL;
-		goto err_free_c;
-	}
 
 	ret = -ENOMEM;
 	m = mpi_read_raw_from_sgl(req->src, req->src_len);
@@ -80,12 +85,14 @@ static int rsa_enc(struct akcipher_request *req)
 	if (ret)
 		goto err_free_m;
 
-	ret = mpi_write_to_sgl(c, req->dst, req->dst_len, &sign);
+	ret = mpi_write_to_sgl(c, req->dst, pkey->keysize, &sign);
 	if (ret)
 		goto err_free_m;
 
 	if (sign < 0)
 		ret = -EBADMSG;
+	else
+		req->dst_len = pkey->keysize;
 
 err_free_m:
 	mpi_free(m);
@@ -98,17 +105,20 @@ static int rsa_dec(struct akcipher_request *req)
 {
 	struct crypto_akcipher *tfm = crypto_akcipher_reqtfm(req);
 	const struct rsa_mpi_key *pkey = rsa_get_key(tfm);
-	MPI c, m = mpi_alloc(0);
+	MPI c, m;
 	int ret = 0;
 	int sign;
 
+	if (unlikely(!pkey->n || !pkey->d || !pkey->keysize))
+		return -EINVAL;
+	if (req->dst_len < pkey->keysize) {
+		req->dst_len = pkey->keysize;
+		return -EOVERFLOW;
+	}
+
+	m = mpi_alloc(0);
 	if (!m)
 		return -ENOMEM;
-
-	if (unlikely(!pkey->n || !pkey->d)) {
-		ret = -EINVAL;
-		goto err_free_m;
-	}
 
 	ret = -ENOMEM;
 	c = mpi_read_raw_from_sgl(req->src, req->src_len);
@@ -119,12 +129,14 @@ static int rsa_dec(struct akcipher_request *req)
 	if (ret)
 		goto err_free_c;
 
-	ret = mpi_write_to_sgl(m, req->dst, req->dst_len, &sign);
+	ret = mpi_write_to_sgl(m, req->dst, pkey->keysize, &sign);
 	if (ret)
 		goto err_free_c;
 
 	if (sign < 0)
 		ret = -EBADMSG;
+	else
+		req->dst_len = pkey->keysize;
 err_free_c:
 	mpi_free(c);
 err_free_m:
@@ -140,6 +152,7 @@ static void rsa_free_mpi_key(struct rsa_mpi_key *key)
 	key->d = NULL;
 	key->e = NULL;
 	key->n = NULL;
+	key->keysize = 0;
 }
 
 static int rsa_check_key_length(unsigned int len)
@@ -155,6 +168,35 @@ static int rsa_check_key_length(unsigned int len)
 	}
 
 	return -EINVAL;
+}
+
+/*
+ * Check the basic numeric domain of RFC 8017 section 3, not just
+ * the rounded storage length. This is not a full RSA key-pair proof.
+ * Save the exact accepted modulus width for the request ABI.
+ */
+static int rsa_check_mpi_key(struct rsa_mpi_key *key, bool private)
+{
+	unsigned int bits = mpi_get_nbits(key->n);
+
+	if (rsa_check_key_length(bits) || !mpi_test_bit(key->n, 0) ||
+	    mpi_cmp_ui(key->e, 3) < 0 || !mpi_test_bit(key->e, 0) ||
+	    mpi_cmp(key->e, key->n) >= 0)
+		return -EINVAL;
+
+	/* Retain the legacy non-FIPS size set; in FIPS mode use the
+	 * mature provider's additional modulus and exponent bounds.
+	 */
+	if (fips_enabled && (bits < 2048 ||
+	    mpi_cmp_ui(key->e, 65536) <= 0 || mpi_get_nbits(key->e) > 256))
+		return -EINVAL;
+
+	if (private && (mpi_cmp_ui(key->d, 0) <= 0 ||
+			mpi_cmp(key->d, key->n) >= 0))
+		return -EINVAL;
+
+	key->keysize = DIV_ROUND_UP(bits, 8);
+	return 0;
 }
 
 static int rsa_set_pub_key(struct crypto_akcipher *tfm, const void *key,
@@ -179,9 +221,10 @@ static int rsa_set_pub_key(struct crypto_akcipher *tfm, const void *key,
 	if (!mpi_key->n)
 		goto err;
 
-	if (rsa_check_key_length(mpi_get_size(mpi_key->n) << 3)) {
+	ret = rsa_check_mpi_key(mpi_key, false);
+	if (ret) {
 		rsa_free_mpi_key(mpi_key);
-		return -EINVAL;
+		return ret;
 	}
 
 	return 0;
@@ -217,9 +260,10 @@ static int rsa_set_priv_key(struct crypto_akcipher *tfm, const void *key,
 	if (!mpi_key->n)
 		goto err;
 
-	if (rsa_check_key_length(mpi_get_size(mpi_key->n) << 3)) {
+	ret = rsa_check_mpi_key(mpi_key, true);
+	if (ret) {
 		rsa_free_mpi_key(mpi_key);
-		return -EINVAL;
+		return ret;
 	}
 
 	return 0;
@@ -233,7 +277,7 @@ static unsigned int rsa_max_size(struct crypto_akcipher *tfm)
 {
 	struct rsa_mpi_key *pkey = akcipher_tfm_ctx(tfm);
 
-	return mpi_get_size(pkey->n);
+	return pkey->keysize;
 }
 
 static void rsa_exit_tfm(struct crypto_akcipher *tfm)
