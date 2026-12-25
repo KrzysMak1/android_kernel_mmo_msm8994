@@ -3374,6 +3374,10 @@ int need_dentry_mark(struct f2fs_sb_info *sbi, nid_t nid);
 bool is_checkpointed_node(struct f2fs_sb_info *sbi, nid_t nid);
 bool need_inode_block_update(struct f2fs_sb_info *sbi, nid_t ino);
 void get_node_info(struct f2fs_sb_info *sbi, nid_t nid, struct node_info *ni);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+int f2fs_get_por_checkpoint_node_info(struct f2fs_sb_info *sbi, nid_t nid,
+					struct node_info *ni);
+#endif
 pgoff_t get_next_page_offset(struct dnode_of_data *dn, pgoff_t pgofs);
 int get_dnode_of_data(struct dnode_of_data *dn, pgoff_t index, int mode);
 int truncate_inode_blocks(struct inode *inode, pgoff_t from);
@@ -3594,6 +3598,8 @@ enum f2fs_hidden_por_result {
 	F2FS_HIDDEN_POR_CLEAN = 0,
 	F2FS_HIDDEN_POR_REPLAY_REQUIRED,
 	F2FS_HIDDEN_POR_CRC_NO_REPLAY,
+	/* Read-only evidence only; not a replay admission. */
+	F2FS_HIDDEN_POR_EXISTING_INODE_METADATA,
 };
 int f2fs_check_hidden_clean_por_locked(struct f2fs_sb_info *sbi);
 #endif

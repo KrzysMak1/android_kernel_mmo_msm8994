@@ -434,6 +434,240 @@ static int f2fs_hidden_por_scan_chain(struct f2fs_sb_info *sbi,
 	return -EAGAIN;
 }
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+/* Existing allocation evidence only, from the unchanged checkpoint SIT. */
+static bool f2fs_por_checkpoint_block(struct f2fs_sb_info *sbi,
+				block_t addr, bool node, bool allocated)
+{
+	struct seg_entry *se;
+	bool valid;
+
+	if (!is_valid_blkaddr(sbi, addr, META_POR))
+		return false;
+	mutex_lock(&SIT_I(sbi)->sentry_lock);
+	se = get_seg_entry(sbi, GET_SEGNO(sbi, addr));
+	valid = se->type < NR_CURSEG_TYPE &&
+		(!!IS_NODESEG(se->type) == node) &&
+		(!!f2fs_test_bit(GET_BLKOFF_FROM_SEG0(sbi, addr),
+					se->cur_valid_map) == allocated);
+	mutex_unlock(&SIT_I(sbi)->sentry_lock);
+	return valid;
+}
+
+/* Read an existing data owner from the actual current summary or SSA.
+ * The ordinary previous-index replay helper may change another owner;
+ * this read-only classifier instead requires its existing exact index.
+ */
+static int f2fs_por_existing_data_owner(struct f2fs_sb_info *sbi,
+				block_t addr, const struct node_info *ni,
+				unsigned int ofs)
+{
+	unsigned int segno, off;
+	block_t summary_addr;
+	struct f2fs_summary_block *sum;
+	struct f2fs_summary entry;
+	struct page *page;
+	int i;
+
+	if (!f2fs_por_checkpoint_block(sbi, addr, false, true))
+		return 0;
+	segno = GET_SEGNO(sbi, addr);
+	off = GET_BLKOFF_FROM_SEG0(sbi, addr);
+	for (i = CURSEG_HOT_DATA; i <= CURSEG_COLD_DATA; i++) {
+		struct curseg_info *curseg = CURSEG_I(sbi, i);
+
+		mutex_lock(&curseg->curseg_mutex);
+		if (curseg->segno != segno) {
+			mutex_unlock(&curseg->curseg_mutex);
+			continue;
+		}
+		sum = curseg->sum_blk;
+		if (!sum || GET_SUM_TYPE((&sum->footer)) != SUM_TYPE_DATA) {
+			mutex_unlock(&curseg->curseg_mutex);
+			return 0;
+		}
+		entry = sum->entries[off];
+		mutex_unlock(&curseg->curseg_mutex);
+		goto compare;
+	}
+	summary_addr = GET_SUM_BLOCK(sbi, segno);
+	if (!is_valid_blkaddr(sbi, summary_addr, META_SSA))
+		return 0;
+	page = f2fs_get_summary_page(sbi, summary_addr, true);
+	if (IS_ERR(page))
+		return PTR_ERR(page);
+	if (PageDirty(page) || PageWriteback(page)) {
+		f2fs_put_page(page, 1);
+		return -EBUSY;
+	}
+	sum = page_address(page);
+	if (GET_SUM_TYPE((&sum->footer)) != SUM_TYPE_DATA) {
+		f2fs_put_page(page, 1);
+		return 0;
+	}
+	entry = sum->entries[off];
+	f2fs_put_page(page, 1);
+compare:
+	return le32_to_cpu(entry.nid) == ni->nid &&
+	       entry.version == ni->version &&
+	       le16_to_cpu(entry.ofs_in_node) == ofs;
+}
+
+/* A deliberately narrow existing ordinary inode shape. An empty
+ * reserved inline-xattr area is permitted, not any actual attribute.
+ */
+static bool f2fs_por_plain_direct_inode(struct f2fs_sb_info *sbi,
+					const struct f2fs_inode *ri)
+{
+	unsigned int direct = DEF_ADDRS_PER_INODE;
+
+	if (!S_ISREG(le16_to_cpu(ri->i_mode)) || ri->i_advise ||
+	    (ri->i_inline & ~F2FS_INLINE_XATTR) || ri->i_xattr_nid ||
+	    le32_to_cpu(ri->i_links) != 1 || ri->i_flags ||
+	    f2fs_raw_extra_isize(sbi, ri, 0) ||
+	    memchr_inv(ri->i_nid, 0, sizeof(ri->i_nid)) ||
+	    le32_to_cpu(ri->i_namelen) >= F2FS_NAME_LEN ||
+	    ri->i_name[le32_to_cpu(ri->i_namelen)] != '\0')
+		return false;
+	if (ri->i_inline & F2FS_INLINE_XATTR) {
+		direct -= F2FS_INLINE_XATTR_ADDRS;
+		if (memchr_inv(&ri->i_addr[direct], 0,
+				F2FS_INLINE_XATTR_ADDRS * sizeof(__le32)))
+			return false;
+	}
+	return le64_to_cpu(ri->i_size) &&
+	       le64_to_cpu(ri->i_size) <= (u64)direct * F2FS_BLKSIZE &&
+	       le64_to_cpu(ri->i_blocks) > 1 &&
+	       le64_to_cpu(ri->i_atime) <= S64_MAX &&
+	       le64_to_cpu(ri->i_mtime) <= S64_MAX &&
+	       le64_to_cpu(ri->i_ctime) <= S64_MAX &&
+	       le32_to_cpu(ri->i_atime_nsec) < NSEC_PER_SEC &&
+	       le32_to_cpu(ri->i_mtime_nsec) < NSEC_PER_SEC &&
+	       le32_to_cpu(ri->i_ctime_nsec) < NSEC_PER_SEC;
+}
+
+/* Read-only evidence for one checkpointed ordinary inode whose
+ * existing mapping, owner and metadata except timestamps are unchanged.
+ * No generic replay list, writes, instantiation, quota activation or
+ * publication. The actual mount caller still refuses this disposition.
+ */
+static int f2fs_hidden_por_existing_inode(struct f2fs_sb_info *sbi,
+					block_t blkaddr, u64 first, u64 end)
+{
+	struct page *logged, *old, *tail;
+	const struct f2fs_inode *ri, *prior;
+	struct node_info ni;
+	block_t next;
+	nid_t nid;
+	unsigned int i, direct, blocks = 1;
+	int ret = 0;
+	const size_t before_times = offsetof(struct f2fs_inode, i_atime);
+	const size_t after_times = offsetof(struct f2fs_inode, i_generation);
+
+	if (f2fs_readonly(sbi->sb) || test_opt(sbi, DISABLE_ROLL_FORWARD) ||
+	    f2fs_hidden_quota_required(sbi) != F2FS_HIDDEN_QUOTA_MASK ||
+	    f2fs_extra_attr_profile_size(sbi,
+					le32_to_cpu(sbi->raw_super->feature)) ||
+	    !is_set_ckpt_flags(sbi, CP_CRC_RECOVERY_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_NOCRC_RECOVERY_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_UMOUNT_FLAG))
+		return 0;
+	if (blkaddr < first || blkaddr >= end)
+		return 0;
+	logged = get_recovery_node_page(sbi, blkaddr);
+	if (IS_ERR(logged))
+		return PTR_ERR(logged);
+	if (PageDirty(logged) || PageWriteback(logged)) {
+		ret = -EBUSY;
+		goto out_logged;
+	}
+	nid = nid_of_node(logged);
+	if (!is_recoverable_dnode(logged) || !IS_INODE(logged) ||
+	    ofs_of_node(logged) || !is_cold_node(logged) ||
+	    !is_fsync_dnode(logged) || is_dent_dnode(logged) ||
+	    nid != ino_of_node(logged) || nid <= F2FS_ROOT_INO(sbi) ||
+	    nid == F2FS_NODE_INO(sbi) || nid == F2FS_META_INO(sbi) ||
+	    check_nid_range(sbi, nid) ||
+	    f2fs_is_hidden_quota_inode(sbi, nid) ||
+	    !f2fs_por_checkpoint_block(sbi, blkaddr, true, false))
+		goto out_logged;
+	ri = F2FS_INODE(logged);
+	if (!f2fs_por_plain_direct_inode(sbi, ri))
+		goto out_logged;
+
+	/* The complete bounded continuation must end at the next record.
+	 * Every longer replay chain remains under the existing refusal.
+	 */
+	next = next_blkaddr_of_node(logged);
+	if (next == blkaddr || next < first || next >= end)
+		goto out_logged;
+	tail = get_recovery_node_page(sbi, next);
+	if (IS_ERR(tail)) {
+		ret = PTR_ERR(tail);
+		goto out_logged;
+	}
+	if (PageDirty(tail) || PageWriteback(tail))
+		ret = -EBUSY;
+	else if (is_recoverable_dnode(tail))
+		ret = 1;
+	f2fs_put_page(tail, 1);
+	if (ret) {
+		if (ret > 0)
+			ret = 0;
+		goto out_logged;
+	}
+
+	ret = f2fs_get_por_checkpoint_node_info(sbi, nid, &ni);
+	if (ret)
+		goto out_logged;
+	if (ni.ino != nid || ni.blk_addr == blkaddr || ni.blk_addr == next ||
+	    !f2fs_por_checkpoint_block(sbi, ni.blk_addr, true, true))
+		goto out_logged;
+	old = get_recovery_node_page(sbi, ni.blk_addr);
+	if (IS_ERR(old)) {
+		ret = PTR_ERR(old);
+		goto out_logged;
+	}
+	if (PageDirty(old) || PageWriteback(old)) {
+		ret = -EBUSY;
+		goto out_old;
+	}
+	prior = F2FS_INODE(old);
+	if (!IS_INODE(old) || ofs_of_node(old) ||
+	    nid_of_node(old) != nid || ino_of_node(old) != nid ||
+	    is_recoverable_dnode(old) ||
+	    !f2fs_por_plain_direct_inode(sbi, prior) ||
+	    memcmp(prior, ri, before_times) ||
+	    memcmp((const char *)prior + after_times,
+		   (const char *)ri + after_times, sizeof(*ri) - after_times))
+		goto out_old;
+
+	direct = DEF_ADDRS_PER_INODE;
+	if (ri->i_inline & F2FS_INLINE_XATTR)
+		direct -= F2FS_INLINE_XATTR_ADDRS;
+	for (i = 0; i < direct; i++) {
+		block_t addr = le32_to_cpu(ri->i_addr[i]);
+
+		if (addr == NULL_ADDR)
+			continue;
+		if (!is_valid_blkaddr(sbi, addr, META_POR))
+			goto out_old;
+		ret = f2fs_por_existing_data_owner(sbi, addr, &ni, i);
+		if (ret != 1)
+			goto out_old;
+		ret = 0;
+		blocks++;
+	}
+	if (blocks == le64_to_cpu(ri->i_blocks))
+		ret = F2FS_HIDDEN_POR_EXISTING_INODE_METADATA;
+out_old:
+	f2fs_put_page(old, 1);
+out_logged:
+	f2fs_put_page(logged, 1);
+	return ret;
+}
+#endif
+
 bool f2fs_hidden_por_cache_clean(struct f2fs_sb_info *sbi)
 {
 	int i;
@@ -560,6 +794,16 @@ int f2fs_check_hidden_clean_por_locked(struct f2fs_sb_info *sbi)
 	ret = f2fs_hidden_por_scan_chain(sbi,
 			NEXT_FREE_BLKADDR(sbi, curseg),
 			first, end);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+	if (ret == F2FS_HIDDEN_POR_REPLAY_REQUIRED &&
+	    result == F2FS_HIDDEN_POR_CRC_NO_REPLAY) {
+		int evidence = f2fs_hidden_por_existing_inode(sbi,
+				NEXT_FREE_BLKADDR(sbi, curseg), first, end);
+
+		if (evidence)
+			ret = evidence;
+	}
+#endif
 	/* Existing recovery removes MAIN physical read cache after its scan.
 	 * This owner has no writable MAIN cache or workers; recheck before
 	 * removing it, and never invalidate unexpected dirty work.
