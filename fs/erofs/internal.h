@@ -264,6 +264,7 @@ static inline bool erofs_sb_has_##name(struct erofs_sb_info *sbi) \
 EROFS_FEATURE_FUNCS(lz4_0padding, incompat, INCOMPAT_LZ4_0PADDING)
 EROFS_FEATURE_FUNCS(compr_cfgs, incompat, INCOMPAT_COMPR_CFGS)
 EROFS_FEATURE_FUNCS(big_pcluster, incompat, INCOMPAT_BIG_PCLUSTER)
+EROFS_FEATURE_FUNCS(chunked_file, incompat, INCOMPAT_CHUNKED_FILE)
 EROFS_FEATURE_FUNCS(sb_chksum, compat, COMPAT_SB_CHKSUM)
 
 #ifdef CONFIG_EROFS_FS_ZIP
@@ -302,6 +303,12 @@ struct erofs_inode {
 
 	union {
 		erofs_blk_t raw_blkaddr;
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+		struct {
+			unsigned short chunkformat;
+			unsigned char chunkbits;
+		};
+#endif
 #ifdef CONFIG_EROFS_FS_ZIP
 		struct {
 			unsigned short z_advise;
@@ -316,6 +323,47 @@ struct erofs_inode {
 
 #define EROFS_I(ptr)	\
 	container_of(ptr, struct erofs_inode, vfs_inode)
+
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+/* Validate the immutable inode slot before shifting its on-disk nid. */
+static inline bool erofs_chunk_inode_slot_valid(struct erofs_sb_info *sbi,
+					 erofs_nid_t nid)
+{
+	u64 end = blknr_to_addr(sbi->blocks);
+	u64 base = blknr_to_addr(sbi->meta_blkaddr);
+
+	return base < end && nid <= ((end - base - 1) >> sbi->islotbits);
+}
+
+/* Both raw mapping and inode import bind the complete chunk table to
+ * the declared filesystem (not the surrounding verified partition).
+ */
+static inline int erofs_chunk_table(struct inode *inode, erofs_off_t *start,
+				      unsigned int *unit)
+{
+	struct erofs_inode *vi = EROFS_I(inode);
+	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
+	u64 end = blknr_to_addr(sbi->blocks);
+	u64 pos, bytes, count, size = i_size_read(inode);
+	BUILD_BUG_ON(sizeof(struct erofs_inode_chunk_info) != 4);
+	BUILD_BUG_ON(sizeof(struct erofs_inode_chunk_index) != 8);
+
+	if (!erofs_chunk_inode_slot_valid(sbi, vi->nid))
+		return -EUCLEAN;
+	pos = iloc(sbi, vi->nid);
+	bytes = (u64)vi->inode_isize + vi->xattr_isize;
+	if (bytes > end - pos)
+		return -EUCLEAN;
+	*unit = vi->chunkformat & EROFS_CHUNK_FORMAT_INDEXES ?
+		sizeof(struct erofs_inode_chunk_index) : sizeof(__le32);
+	pos = ALIGN(pos + bytes, *unit);
+	count = (size >> vi->chunkbits) + !!(size & ((1ULL << vi->chunkbits) - 1));
+	if (pos > end || count > (end - pos) / *unit)
+		return -EUCLEAN;
+	*start = pos;
+	return 0;
+}
+#endif
 
 static inline unsigned long erofs_inode_datablocks(struct inode *inode)
 {
