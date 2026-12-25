@@ -110,6 +110,16 @@ config EROFS_FS_LZ4_64K_PCLUSTER
 	  multi-block inputs retain separate buffered I/O and decompression.
 	  Leave this disabled for the four- or eight-KiB profiles.
 
+config EROFS_FS_CHUNKED_FILE
+	bool "EROFS single-device chunk-based files"
+	depends on EROFS_FS
+	default n
+	help
+	  Read regular chunk-based files stored on the mounted block device
+	  using the standard block map or device-zero chunk indexes. The
+	  existing buffered read path handles chunk extents and holes.
+	  Multi-device images and further on-disk features are not supported.
+
 config EROFS_FS_LEGACY_DONTALLOC
 	bool
 	help

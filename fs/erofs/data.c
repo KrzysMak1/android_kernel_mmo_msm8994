@@ -25,8 +25,20 @@ static void erofs_readendio(struct bio *bio, int err)
 
 		if (err)
 			SetPageError(page);
-		else
+		else {
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+			struct inode *inode = page->mapping->host;
+
+			if (EROFS_I(inode)->datalayout == EROFS_INODE_CHUNK_BASED) {
+				u64 start = blknr_to_addr(page->index);
+				u64 size = i_size_read(inode);
+
+				if (size > start && size - start < PAGE_SIZE)
+					zero_user_segment(page, size - start, PAGE_SIZE);
+			}
+#endif
 			SetPageUptodate(page);
+		}
 
 		unlock_page(page);
 		/* page could be reclaimed now */
@@ -111,6 +123,81 @@ err_out:
 	return err;
 }
 
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+/* Adapt canonical chunk-map positions to the old raw BIO path, which
+ * expects m_pa and m_plen to start at the requested logical page.
+ */
+static int erofs_map_chunk(struct inode *inode, struct erofs_map_blocks *map)
+{
+	struct super_block *sb = inode->i_sb;
+	struct erofs_inode *vi = EROFS_I(inode);
+	struct erofs_sb_info *sbi = EROFS_SB(sb);
+	u64 offset = map->m_la, size = i_size_read(inode);
+	u64 chunklen = 1ULL << vi->chunkbits;
+	u64 chunknr, logical, length, delta;
+	erofs_off_t table, pos;
+	unsigned int unit;
+	struct page *page;
+	erofs_blk_t addr;
+	int err;
+
+	map->m_flags = 0;
+	map->m_pa = map->m_plen = map->m_llen = 0;
+	if (offset >= size)
+		return 0;
+	err = erofs_chunk_table(inode, &table, &unit);
+	if (err)
+		return err;
+	chunknr = offset >> vi->chunkbits;
+	logical = chunknr << vi->chunkbits;
+	delta = offset - logical;
+	length = min_t(u64, chunklen, round_up(size - logical, (u64)EROFS_BLKSIZ));
+	pos = table + unit * chunknr;
+
+	page = erofs_get_meta_page(sb, erofs_blknr(pos));
+	if (IS_ERR(page))
+		return PTR_ERR(page);
+	if (vi->chunkformat & EROFS_CHUNK_FORMAT_INDEXES) {
+		const struct erofs_inode_chunk_index *idx =
+			page_address(page) + erofs_blkoff(pos);
+
+		if (idx->advise || idx->device_id) {
+			err = -EOPNOTSUPP;
+			goto out;
+		}
+		addr = le32_to_cpu(idx->blkaddr);
+	} else {
+		const __le32 *blkaddr = page_address(page) + erofs_blkoff(pos);
+
+		addr = le32_to_cpu(*blkaddr);
+	}
+	if (addr != EROFS_NULL_ADDR) {
+		if (!addr || addr >= sbi->blocks ||
+		    erofs_blknr(length) > sbi->blocks - addr) {
+			err = -EFSCORRUPTED;
+			goto out;
+		}
+		map->m_pa = blknr_to_addr(addr) + delta;
+		map->m_flags = EROFS_MAP_MAPPED;
+	}
+	map->m_plen = map->m_llen = length - delta;
+out:
+	unlock_page(page);
+	put_page(page);
+	return err;
+}
+#endif
+
+static int erofs_map_raw(struct inode *inode, struct erofs_map_blocks *map,
+			 int flags)
+{
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+	if (EROFS_I(inode)->datalayout == EROFS_INODE_CHUNK_BASED)
+		return erofs_map_chunk(inode, map);
+#endif
+	return erofs_map_blocks_flatmode(inode, map, flags);
+}
+
 static inline struct bio *erofs_read_raw_page(struct bio *bio,
 					      struct address_space *mapping,
 					      struct page *page,
@@ -146,7 +233,7 @@ submit_bio_retry:
 		erofs_blk_t blknr;
 		unsigned int blkoff;
 
-		err = erofs_map_blocks_flatmode(inode, &map, EROFS_GET_BLOCKS_RAW);
+		err = erofs_map_raw(inode, &map, EROFS_GET_BLOCKS_RAW);
 		if (err)
 			goto err_out;
 
@@ -324,7 +411,7 @@ static sector_t erofs_bmap(struct address_space *mapping, sector_t block)
 			return 0;
 	}
 
-	if (!erofs_map_blocks_flatmode(inode, &map, EROFS_GET_BLOCKS_RAW))
+	if (!erofs_map_raw(inode, &map, EROFS_GET_BLOCKS_RAW))
 		return erofs_blknr(map.m_pa);
 
 	return 0;

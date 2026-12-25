@@ -122,6 +122,9 @@ static bool check_layout_compatibility(struct super_block *sb,
 			   feature & ~EROFS_ALL_FEATURE_INCOMPAT);
 		return false;
 	}
+	if ((feature & EROFS_FEATURE_INCOMPAT_CHUNKED_FILE) &&
+	    !IS_ENABLED(CONFIG_EROFS_FS_CHUNKED_FILE))
+		return false;
 	/*
 	 * The Android 12L profile stays single-block by default. The shared
 	 * COMPR_CFGS/BIG_PCLUSTER bit is supported only by the separately

@@ -19,7 +19,7 @@ static struct page *erofs_read_inode(struct inode *inode,
 	struct super_block *sb = inode->i_sb;
 	struct erofs_sb_info *sbi = EROFS_SB(sb);
 	struct erofs_inode *vi = EROFS_I(inode);
-	const erofs_off_t inode_loc = iloc(sbi, vi->nid);
+	erofs_off_t inode_loc;
 
 	erofs_blk_t blkaddr, nblks = 0;
 	struct page *page;
@@ -28,6 +28,12 @@ static struct page *erofs_read_inode(struct inode *inode,
 	unsigned int ifmt;
 	int err;
 
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+	if (erofs_sb_has_chunked_file(sbi) &&
+	    !erofs_chunk_inode_slot_valid(sbi, vi->nid))
+		return ERR_PTR(-EFSCORRUPTED);
+#endif
+	inode_loc = iloc(sbi, vi->nid);
 	blkaddr = erofs_blknr(inode_loc);
 	*ofs = erofs_blkoff(inode_loc);
 
@@ -52,7 +58,10 @@ static struct page *erofs_read_inode(struct inode *inode,
 	}
 
 	vi->datalayout = erofs_inode_datalayout(ifmt);
-	if (vi->datalayout >= EROFS_INODE_DATALAYOUT_MAX) {
+	if (vi->datalayout >= EROFS_INODE_DATALAYOUT_MAX ||
+	    (vi->datalayout == EROFS_INODE_CHUNK_BASED &&
+	     (!IS_ENABLED(CONFIG_EROFS_FS_CHUNKED_FILE) ||
+	      !erofs_sb_has_chunked_file(sbi)))) {
 		erofs_err(inode->i_sb, "unsupported datalayout %u of nid %llu",
 			  vi->datalayout, vi->nid);
 		err = -EOPNOTSUPP;
@@ -69,6 +78,13 @@ static struct page *erofs_read_inode(struct inode *inode,
 		} else {
 			const unsigned int gotten = PAGE_SIZE - *ofs;
 
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+			if (erofs_sb_has_chunked_file(sbi) &&
+			    blkaddr + 1 >= sbi->blocks) {
+				err = -EFSCORRUPTED;
+				goto err_chunk;
+			}
+#endif
 			copied = kmalloc(vi->inode_isize, GFP_NOFS);
 			if (!copied) {
 				err = -ENOMEM;
@@ -127,6 +143,7 @@ static struct page *erofs_read_inode(struct inode *inode,
 			nblks = le32_to_cpu(die->i_u.compressed_blocks);
 
 		kfree(copied);
+		copied = NULL;
 		break;
 	case EROFS_INODE_LAYOUT_COMPACT:
 		vi->inode_isize = sizeof(struct erofs_inode_compact);
@@ -174,6 +191,29 @@ static struct page *erofs_read_inode(struct inode *inode,
 		goto err_out;
 	}
 
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+	if (vi->datalayout == EROFS_INODE_CHUNK_BASED) {
+		u32 summary;
+		erofs_off_t start;
+		unsigned int unit;
+
+		if (!S_ISREG(inode->i_mode)) {
+			err = -EOPNOTSUPP;
+			goto err_chunk;
+		}
+		summary = vi->raw_blkaddr;
+		if (summary & ~EROFS_CHUNK_FORMAT_ALL) {
+			err = -EOPNOTSUPP;
+			goto err_chunk;
+		}
+		vi->chunkformat = summary;
+		vi->chunkbits = LOG_BLOCK_SIZE +
+			(vi->chunkformat & EROFS_CHUNK_FORMAT_BLKBITS_MASK);
+		err = erofs_chunk_table(inode, &start, &unit);
+		if (err)
+			goto err_chunk;
+	}
+#endif
 	inode->i_mtime.tv_sec = inode->i_ctime.tv_sec;
 	inode->i_atime.tv_sec = inode->i_ctime.tv_sec;
 	inode->i_mtime.tv_nsec = inode->i_ctime.tv_nsec;
@@ -197,6 +237,9 @@ bogusimode:
 	err = -EFSCORRUPTED;
 err_out:
 	DBG_BUGON(1);
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+err_chunk:
+#endif
 	kfree(copied);
 	unlock_page(page);
 	put_page(page);
