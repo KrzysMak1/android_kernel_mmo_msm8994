@@ -243,6 +243,8 @@ static int z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq, u8 *out)
 		if (ret >= 0)
 			memset(out + ret, 0, rq->outputsize - ret);
 		ret = -EIO;
+	} else {
+		ret = 0;
 	}
 
 	if (maptype == 0) {
@@ -273,26 +275,21 @@ static void copy_from_pcpubuf(struct page **out, const char *dst,
 			      unsigned short pageofs_out,
 			      unsigned int outputsize)
 {
-	const char *end = dst + outputsize;
-	const unsigned int righthalf = PAGE_SIZE - pageofs_out;
-	const char *cur = dst - pageofs_out;
-
-	while (cur < end) {
+	/* Each requested page receives only its part of the decoded extent. */
+	while (outputsize) {
 		struct page *const page = *out++;
+		const unsigned int len = min_t(unsigned int, outputsize,
+						 PAGE_SIZE - pageofs_out);
 
 		if (page) {
 			char *buf = kmap_atomic(page);
 
-			if (cur >= dst) {
-				memcpy(buf, cur, min_t(uint, PAGE_SIZE,
-						       end - cur));
-			} else {
-				memcpy(buf + pageofs_out, cur + pageofs_out,
-				       min_t(uint, righthalf, end - cur));
-			}
+			memcpy(buf + pageofs_out, dst, len);
 			kunmap_atomic(buf);
 		}
-		cur += PAGE_SIZE;
+		dst += len;
+		outputsize -= len;
+		pageofs_out = 0;
 	}
 }
 
@@ -366,17 +363,19 @@ static int z_erofs_shifted_transform(const struct z_erofs_decompress_req *rq,
 {
 	const unsigned int nrpages_out =
 		PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
-	const unsigned int righthalf = PAGE_SIZE - rq->pageofs_out;
+	const unsigned int righthalf = min_t(unsigned int, rq->outputsize,
+					     PAGE_SIZE - rq->pageofs_out);
+	const unsigned int lefthalf = rq->outputsize - righthalf;
 	unsigned char *src, *dst;
 
-	if (nrpages_out > 2) {
+	if (rq->outputsize > PAGE_SIZE || nrpages_out > 2) {
 		DBG_BUGON(1);
 		return -EIO;
 	}
 
 	if (rq->out[0] == *rq->in) {
 		DBG_BUGON(nrpages_out != 1);
-		return 0;
+		return nrpages_out == 1 ? 0 : -EIO;
 	}
 
 	src = kmap_atomic(*rq->in);
@@ -386,13 +385,12 @@ static int z_erofs_shifted_transform(const struct z_erofs_decompress_req *rq,
 		kunmap_atomic(dst);
 	}
 
-	if (nrpages_out == 2) {
-		DBG_BUGON(!rq->out[1]);
+	if (nrpages_out == 2 && rq->out[1]) {
 		if (rq->out[1] == *rq->in) {
-			memmove(src, src + righthalf, rq->pageofs_out);
+			memmove(src, src + righthalf, lefthalf);
 		} else {
 			dst = kmap_atomic(rq->out[1]);
-			memcpy(dst, src + righthalf, rq->pageofs_out);
+			memcpy(dst, src + righthalf, lefthalf);
 			kunmap_atomic(dst);
 		}
 	}
