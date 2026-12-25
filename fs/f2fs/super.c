@@ -1747,7 +1747,9 @@ static bool f2fs_hidden_quota_load_inode(struct f2fs_sb_info *sbi, int type,
 	return inode && inode->i_sb == sbi->sb &&
 		inode->i_ino == sbi->hidden_quota_nid[type] &&
 		S_ISREG(inode->i_mode) && IS_NOQUOTA(inode) &&
-		IS_IMMUTABLE(inode);
+		IS_IMMUTABLE(inode) && inode->i_nlink == 1 &&
+		!is_bad_inode(inode) &&
+		!(mapping_gfp_mask(inode->i_mapping) & __GFP_FS);
 }
 
 /*
@@ -1809,11 +1811,19 @@ int f2fs_load_hidden_quotas_locked(struct f2fs_sb_info *sbi,
 
 		if (IS_ERR(inode))
 			return PTR_ERR(inode);
-		state->held[cnt] = inode;
 		if (!f2fs_hidden_quota_load_inode(sbi, cnt, inode)) {
 			f2fs_hidden_quota_mark_repair(sbi);
+			/* A linked typed inode is not an owned active quota. */
+			if (inode->i_sb == sb &&
+			    inode->i_ino == sbi->hidden_quota_nid[cnt] &&
+			    inode->i_nlink)
+				iput(inode);
+			else
+				/* Keep unexpected raw refs for terminal ownership. */
+				state->held[cnt] = inode;
 			return -EIO;
 		}
+		state->held[cnt] = inode;
 		if (get_dirty_pages(inode) ||
 				mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
 				mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK))
