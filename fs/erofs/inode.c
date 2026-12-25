@@ -301,6 +301,7 @@ static int erofs_iget_set_actor(struct inode *inode, void *opaque)
 	const erofs_nid_t nid = *(erofs_nid_t *)opaque;
 
 	inode->i_ino = erofs_inode_hash(nid);
+	EROFS_I(inode)->nid = nid;
 	return 0;
 }
 
@@ -324,9 +325,6 @@ struct inode *erofs_iget(struct super_block *sb,
 
 	if (inode->i_state & I_NEW) {
 		int err;
-		struct erofs_inode *vi = EROFS_I(inode);
-
-		vi->nid = nid;
 
 		err = erofs_fill_inode(inode, isdir);
 		if (!err)
