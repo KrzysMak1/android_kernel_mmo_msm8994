@@ -310,7 +310,10 @@ struct inode *f2fs_iget(struct super_block *sb, unsigned long ino)
 	if (f2fs_is_hidden_quota_inode(sbi, ino)) {
 		if (inode->i_state & I_NEW) {
 			inode->i_flags |= S_NOQUOTA;
-		} else if (!IS_NOQUOTA(inode)) {
+			mapping_set_gfp_mask(inode->i_mapping,
+				mapping_gfp_mask(inode->i_mapping) & ~__GFP_FS);
+		} else if (!IS_NOQUOTA(inode) ||
+			   (mapping_gfp_mask(inode->i_mapping) & __GFP_FS)) {
 			iput(inode);
 			return ERR_PTR(-EINVAL);
 		}
