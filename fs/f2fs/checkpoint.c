@@ -982,7 +982,7 @@ static void __prepare_cp_block(struct f2fs_sb_info *sbi)
 #ifdef CONFIG_QUOTA
 #define DEFAULT_RETRY_QUOTA_FLUSH_COUNT	8
 
-/* Only the checkpoint tries this writer; sync and providers take reads. */
+/* Only the checkpoint tries this writer; quota I/O callbacks take reads. */
 static bool need_flush_hidden_quota(struct f2fs_sb_info *sbi, bool consume)
 {
 	bool pending = false;
@@ -1014,7 +1014,8 @@ static bool need_flush_hidden_quota(struct f2fs_sb_info *sbi, bool consume)
  */
 #ifdef CONFIG_QUOTA
 static int block_operations(struct f2fs_sb_info *sbi, bool *quota_cp,
-						bool *quota_synced)
+						bool *quota_synced,
+						bool *quota_held)
 #else
 static int block_operations(struct f2fs_sb_info *sbi)
 #endif
@@ -1027,7 +1028,8 @@ static int block_operations(struct f2fs_sb_info *sbi)
 	struct blk_plug plug;
 	int err = 0;
 #ifdef CONFIG_QUOTA
-	int quota_retries = 0;
+	int quota_retries = 0, owner_retries = 0;
+	bool skip_set_here = false;
 #endif
 
 	blk_start_plug(&plug);
@@ -1041,11 +1043,13 @@ retry_flush_quotas:
 		*quota_cp = true;
 		if (++quota_retries > DEFAULT_RETRY_QUOTA_FLUSH_COUNT) {
 			set_sbi_flag(sbi, SBI_QUOTA_SKIP_FLUSH);
+			skip_set_here = true;
 			f2fs_hidden_quota_mark_pending(sbi);
 			goto retry_flush_dents;
 		}
 
 		f2fs_unlock_all(sbi);
+		*quota_synced = false;
 		ret = f2fs_sync_hidden_quota_locked(sbi, -1);
 		if (!ret)
 			*quota_synced = true;
@@ -1119,6 +1123,39 @@ retry_flush_nodes:
 		goto retry_flush_nodes;
 	}
 
+#ifdef CONFIG_QUOTA
+	/*
+	 * Keep the actual provider callbacks frozen until the checkpoint pack
+	 * completes. Never block on this writer while holding CP or node locks.
+	 */
+	if (f2fs_hidden_quota_cp_enabled(sbi)) {
+		if (!down_write_trylock(&sbi->hidden_quota_sem)) {
+			*quota_cp = true;
+			f2fs_hidden_quota_mark_pending(sbi);
+			up_write(&sbi->node_write);
+			up_write(&sbi->node_change);
+			f2fs_unlock_all(sbi);
+			if (++owner_retries > DEFAULT_RETRY_QUOTA_FLUSH_COUNT) {
+				err = -EAGAIN;
+				goto out;
+			}
+			cond_resched();
+			goto retry_flush_quotas;
+		}
+		if (!is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) &&
+				!is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) &&
+				(is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) ||
+				 atomic_read(&sbi->hidden_quota_dirty_pages))) {
+			*quota_cp = true;
+			up_write(&sbi->hidden_quota_sem);
+			up_write(&sbi->node_write);
+			up_write(&sbi->node_change);
+			f2fs_unlock_all(sbi);
+			goto retry_flush_quotas;
+		}
+		*quota_held = true;
+	}
+#endif
 	/*
 	 * sbi->node_change is used only for AIO write_begin path which produces
 	 * dirty node blocks and some checkpoint values by block allocation.
@@ -1126,12 +1163,26 @@ retry_flush_nodes:
 	__prepare_cp_block(sbi);
 	up_write(&sbi->node_change);
 out:
+#ifdef CONFIG_QUOTA
+	if (err && skip_set_here) {
+		clear_sbi_flag(sbi, SBI_QUOTA_SKIP_FLUSH);
+		f2fs_hidden_quota_mark_pending(sbi);
+	}
+#endif
 	blk_finish_plug(&plug);
 	return err;
 }
 
+#ifdef CONFIG_QUOTA
+static void unblock_operations(struct f2fs_sb_info *sbi, bool quota_held)
+#else
 static void unblock_operations(struct f2fs_sb_info *sbi)
+#endif
 {
+#ifdef CONFIG_QUOTA
+	if (quota_held)
+		up_write(&sbi->hidden_quota_sem);
+#endif
 	up_write(&sbi->node_write);
 	f2fs_unlock_all(sbi);
 }
@@ -1404,7 +1455,7 @@ int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 	unsigned long long ckpt_ver;
 	int err = 0;
 #ifdef CONFIG_QUOTA
-	bool quota_cp = false, quota_synced = false;
+	bool quota_cp = false, quota_synced = false, quota_held = false;
 	bool had_quota_marker;
 
 	if (f2fs_has_hidden_quota_identity(sbi) && !quota_locked)
@@ -1438,7 +1489,7 @@ int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 	trace_f2fs_write_checkpoint(sbi->sb, cpc->reason, "start block_ops");
 
 #ifdef CONFIG_QUOTA
-	err = block_operations(sbi, &quota_cp, &quota_synced);
+	err = block_operations(sbi, &quota_cp, &quota_synced, &quota_held);
 #else
 	err = block_operations(sbi);
 #endif
@@ -1465,7 +1516,11 @@ int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 #endif
 		) {
 		if (!exist_trim_candidates(sbi, cpc)) {
+#ifdef CONFIG_QUOTA
+			unblock_operations(sbi, quota_held);
+#else
 			unblock_operations(sbi);
+#endif
 			goto out;
 		}
 
@@ -1474,7 +1529,11 @@ int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 				prefree_segments(sbi) == 0) {
 			flush_sit_entries(sbi, cpc);
 			clear_prefree_segments(sbi, cpc);
+#ifdef CONFIG_QUOTA
+			unblock_operations(sbi, quota_held);
+#else
 			unblock_operations(sbi);
+#endif
 			goto out;
 		}
 	}
@@ -1511,7 +1570,11 @@ int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 		clear_prefree_segments(sbi, cpc);
 	}
 
+#ifdef CONFIG_QUOTA
+	unblock_operations(sbi, quota_held);
+#else
 	unblock_operations(sbi);
+#endif
 	stat_inc_cp_count(sbi->stat_info);
 
 	if (cpc->reason & CP_RECOVERY)
