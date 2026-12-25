@@ -112,6 +112,7 @@ int vfs_lstat(const char __user *name, struct kstat *stat)
 EXPORT_SYMBOL(vfs_lstat);
 
 
+#ifdef CONFIG_TALKMAN_STATX_COMPAT
 /*
  * The 3.10 getattr ABI returns complete traditional metadata. Keep it intact
  * for existing callers and adapt only the statx request at the VFS boundary.
@@ -144,6 +145,16 @@ static void statx_fill_attributes(const struct inode *inode,
 #endif
 }
 
+/* These local getters do not issue a remote attribute refresh. */
+static bool statx_local_sync_hints(const struct super_block *sb)
+{
+	const char *name = sb->s_type->name;
+
+	return !strcmp(name, "ext2") || !strcmp(name, "ext3") ||
+	       !strcmp(name, "ext4") || !strcmp(name, "f2fs") ||
+	       !strcmp(name, "erofs") || !strcmp(name, "tmpfs");
+}
+
 static int vfs_statx_legacy(int dfd, const char __user *filename,
 			    unsigned int flags,
 			    struct legacy_statx_result *result)
@@ -155,9 +166,6 @@ static int vfs_statx_legacy(int dfd, const char __user *filename,
 	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT |
 		      AT_EMPTY_PATH | AT_STATX_SYNC_TYPE))
 		return -EINVAL;
-	/* Legacy getattr has no remote synchronisation-mode parameter. */
-	if (flags & AT_STATX_SYNC_TYPE)
-		return -EOPNOTSUPP;
 	if (flags & AT_SYMLINK_NOFOLLOW)
 		lookup_flags &= ~LOOKUP_FOLLOW;
 	if (flags & AT_NO_AUTOMOUNT)
@@ -169,6 +177,12 @@ retry:
 	error = user_path_at(dfd, filename, lookup_flags, &path);
 	if (error)
 		return error;
+	/* Legacy remote getattr has no synchronisation-mode parameter. */
+	if ((flags & AT_STATX_SYNC_TYPE) &&
+	    !statx_local_sync_hints(path.dentry->d_sb)) {
+		path_put(&path);
+		return -EOPNOTSUPP;
+	}
 	/* The existing VFS entry retains its inode getattr security check. */
 	error = vfs_getattr(&path, &result->basic);
 	if (!error)
@@ -230,6 +244,7 @@ SYSCALL_DEFINE5(statx, int, dfd, const char __user *, filename,
 		return error;
 	return cp_statx(&result, buffer);
 }
+#endif /* CONFIG_TALKMAN_STATX_COMPAT */
 
 #ifdef __ARCH_WANT_OLD_STAT
 

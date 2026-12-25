@@ -6,6 +6,7 @@ config FS_VERITY
 	depends on PKCS7_FS_VERITY_OWNER = y
 	default n
 	# The built-in owned CMS path already requires the real crypto providers.
+	select TALKMAN_STATX_COMPAT
 	help
 	  This option enables fs-verity.  fs-verity is the dm-verity
 	  mechanism implemented at the file level. This legacy target

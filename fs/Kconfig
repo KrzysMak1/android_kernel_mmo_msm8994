@@ -62,6 +62,16 @@ config FILE_LOCKING
           call. Disabling this option saves about 11k.
 
 source "fs/crypto/Kconfig"
+
+config TALKMAN_STATX_COMPAT
+	bool "Optional ARM64 statx compatibility"
+	depends on ARM64
+	default n
+	help
+	  Provide the legacy metadata adapter for the standard statx ABI.
+	  Keep stock configurations without this optional interface unchanged.
+	  The optional fs-verity profile selects it to report file attributes.
+
 source "fs/verity/Kconfig"
 
 source "fs/notify/Kconfig"
