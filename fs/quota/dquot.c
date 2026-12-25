@@ -953,7 +953,8 @@ EXPORT_SYMBOL(dqget);
 /* Old quota disk and hash identities use the initial user namespace. */
 static struct dquot *dqget_checked(struct super_block *sb, struct kqid qid)
 {
-	if ((qid.type != USRQUOTA && qid.type != GRPQUOTA) ||
+	if ((qid.type != USRQUOTA && qid.type != GRPQUOTA &&
+	     (qid.type != PRJQUOTA || !sb->dq_op || !sb->dq_op->get_projid)) ||
 	    from_kqid(&init_user_ns, qid) == (qid_t)-1)
 		return ERR_PTR(-EINVAL);
 	return __dqget(sb, qid);
@@ -1248,8 +1249,8 @@ static int need_print_warning(struct dquot_warn *warn)
 			return uid_eq(current_fsuid(), warn->w_dq_id.uid);
 		case GRPQUOTA:
 			return in_group_p(warn->w_dq_id.gid);
-		case PRJQUOTA:	/* Never taken... Just make gcc happy */
-			return 0;
+		case PRJQUOTA:
+			return 1;
 	}
 	return 0;
 }
@@ -1501,6 +1502,8 @@ static int __dquot_initialize_common(struct inode *inode, int type,
 		if (checked && (inode->i_dquot[cnt] ||
 				!sb_has_quota_active(sb, cnt)))
 			continue;
+		if (cnt == PRJQUOTA && !sb_has_quota_active(sb, cnt))
+			continue;
 		init_needed = true;
 		switch (cnt) {
 		case USRQUOTA:
@@ -1509,6 +1512,24 @@ static int __dquot_initialize_common(struct inode *inode, int type,
 		case GRPQUOTA:
 			qid = make_kqid_gid(inode->i_gid);
 			break;
+		case PRJQUOTA: {
+			kprojid_t projid;
+			int err;
+
+			if (!sb->dq_op || !sb->dq_op->get_projid)
+				err = -EINVAL;
+			else
+				err = sb->dq_op->get_projid(inode, &projid);
+			if (err) {
+				if (checked) {
+					ret = err;
+					goto out_put;
+				}
+				continue;
+			}
+			qid = make_kqid_projid(projid);
+			break;
+		}
 		}
 		if (checked) {
 			struct dquot *dquot = dqget_checked(sb, qid);
@@ -2354,6 +2375,12 @@ static int vfs_load_quota_inode_common(struct inode *inode, int type,
 
 	if (!fmt)
 		return -ESRCH;
+	/* Project quotas require an actual provider and the VFS V1 format. */
+	if (type == PRJQUOTA && (!sb->dq_op || !sb->dq_op->get_projid ||
+				format_id != QFMT_VFS_V1)) {
+		error = -EINVAL;
+		goto out_fmt;
+	}
 	if (!S_ISREG(inode->i_mode)) {
 		error = -EACCES;
 		goto out_fmt;
@@ -2509,7 +2536,9 @@ static int vfs_load_quota_inode(struct inode *inode, int type, int format_id,
 int dquot_enable_sysfile_checked(struct inode *inode, int type, int format_id,
 				unsigned int flags)
 {
-	if ((type != USRQUOTA && type != GRPQUOTA) ||
+	if ((type != USRQUOTA && type != GRPQUOTA &&
+	     (type != PRJQUOTA || !inode->i_sb->dq_op ||
+	      !inode->i_sb->dq_op->get_projid || format_id != QFMT_VFS_V1)) ||
 	    !(flags & DQUOT_USAGE_ENABLED) ||
 	    (flags & ~(DQUOT_USAGE_ENABLED | DQUOT_LIMITS_ENABLED)))
 		return -EINVAL;
@@ -2593,6 +2622,9 @@ int dquot_enable(struct inode *inode, int type, int format_id,
 	if (WARN_ON_ONCE(down_read_trylock(&sb->s_umount)))
 		up_read(&sb->s_umount);
 
+	if (type == PRJQUOTA && (!sb->dq_op || !sb->dq_op->get_projid ||
+				format_id != QFMT_VFS_V1))
+		return -EINVAL;
 	if (!flags)
 		return 0;
 	/* Just updating flags needed? */
@@ -2675,8 +2707,17 @@ static void do_get_dqblk(struct dquot *dquot, struct fs_disk_quota *di)
 
 	memset(di, 0, sizeof(*di));
 	di->d_version = FS_DQUOT_VERSION;
-	di->d_flags = dquot->dq_id.type == USRQUOTA ?
-			FS_USER_QUOTA : FS_GROUP_QUOTA;
+	switch (dquot->dq_id.type) {
+	case USRQUOTA:
+		di->d_flags = FS_USER_QUOTA;
+		break;
+	case PRJQUOTA:
+		di->d_flags = FS_PROJ_QUOTA;
+		break;
+	default:
+		di->d_flags = FS_GROUP_QUOTA;
+		break;
+	}
 	di->d_id = from_kqid_munged(current_user_ns(), dquot->dq_id);
 
 	spin_lock(&dq_data_lock);
