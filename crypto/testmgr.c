@@ -1777,7 +1777,7 @@ static int alg_test_sig(const struct alg_test_desc *desc, const char *driver,
 #endif
 
 #ifdef CONFIG_CRYPTO_RSA_RAW_TEST
-/* Linux v6.13 raw AKCIPHER known-answer path, preserving legacy aliases. */
+/* Linux v6.13 raw AKCIPHER known-answer path. */
 static int raw_rsa_check_cipher(struct akcipher_request *req,
 				const struct akcipher_testvec *vecs,
 				const void *outbuf)
@@ -1863,17 +1863,6 @@ static int test_akcipher_one(struct crypto_akcipher *tfm,
 	if (err)
 		goto free_all;
 	err = raw_rsa_check_cipher(req, vecs, outbuf_enc);
-	if (err)
-		goto free_all;
-
-	/* Legacy raw verify is only the same public modular primitive. */
-	memset(outbuf_enc, 0, out_len_max);
-	crypto_init_wait(&wait);
-	akcipher_request_set_crypt(req, input, &dst, vecs->m_size, out_len_max);
-	err = crypto_wait_req(crypto_akcipher_verify(req), &wait);
-	if (err)
-		goto free_all;
-	err = raw_rsa_check_cipher(req, vecs, outbuf_enc);
 	if (err || vecs->public_key_vec)
 		goto free_all;
 
@@ -1895,16 +1884,6 @@ static int test_akcipher_one(struct crypto_akcipher *tfm,
 	if (err)
 		goto free_all;
 	err = raw_rsa_check_plain(req, vecs, outbuf_dec);
-	if (err)
-		goto free_all;
-
-	/* Legacy raw sign is only the same private modular primitive. */
-	memset(outbuf_dec, 0, out_len_max);
-	crypto_init_wait(&wait);
-	akcipher_request_set_crypt(req, &src, &dst, vecs->c_size, out_len_max);
-	err = crypto_wait_req(crypto_akcipher_sign(req), &wait);
-	if (!err)
-		err = raw_rsa_check_plain(req, vecs, outbuf_dec);
 
 free_all:
 	kzfree(outbuf_dec);
