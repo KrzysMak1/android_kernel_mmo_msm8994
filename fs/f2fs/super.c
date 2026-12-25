@@ -1202,6 +1202,77 @@ static void f2fs_quota_off_umount(struct super_block *sb)
 		f2fs_quota_off(sb, type);
 }
 
+/*
+ * Hidden sysfile provider, not selected until checkpoint and quota load
+ * lifecycle are integrated. The ordinary external provider below is unchanged.
+ */
+static int f2fs_hidden_dquot_acquire(struct dquot *dquot)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(dquot->dq_sb);
+	int ret;
+
+	down_read(&sbi->hidden_quota_sem);
+	ret = dquot_acquire(dquot);
+	if (ret < 0)
+		f2fs_hidden_quota_mark_repair(sbi);
+	up_read(&sbi->hidden_quota_sem);
+	return ret;
+}
+
+static int f2fs_hidden_dquot_commit(struct dquot *dquot)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(dquot->dq_sb);
+	int ret;
+
+	down_read_nested(&sbi->hidden_quota_sem, SINGLE_DEPTH_NESTING);
+	ret = dquot_commit(dquot);
+	if (ret < 0)
+		f2fs_hidden_quota_mark_repair(sbi);
+	up_read(&sbi->hidden_quota_sem);
+	return ret;
+}
+
+static int f2fs_hidden_dquot_release(struct dquot *dquot)
+{
+	int ret = dquot_release(dquot);
+
+	if (ret < 0)
+		f2fs_hidden_quota_mark_repair(F2FS_SB(dquot->dq_sb));
+	return ret;
+}
+
+static int f2fs_hidden_dquot_mark_dirty(struct dquot *dquot)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(dquot->dq_sb);
+	int ret = dquot_mark_dquot_dirty(dquot);
+
+	if (ret < 0)
+		f2fs_hidden_quota_mark_repair(sbi);
+	else
+		f2fs_hidden_quota_mark_pending(sbi);
+	return ret;
+}
+
+static int f2fs_hidden_dquot_commit_info(struct super_block *sb, int type)
+{
+	int ret = dquot_commit_info(sb, type);
+
+	if (ret < 0)
+		f2fs_hidden_quota_mark_repair(F2FS_SB(sb));
+	return ret;
+}
+
+const struct dquot_operations f2fs_hidden_quota_operations = {
+	.get_reserved_space = f2fs_get_reserved_space,
+	.write_dquot	= f2fs_hidden_dquot_commit,
+	.acquire_dquot	= f2fs_hidden_dquot_acquire,
+	.release_dquot	= f2fs_hidden_dquot_release,
+	.mark_dirty	= f2fs_hidden_dquot_mark_dirty,
+	.write_info	= f2fs_hidden_dquot_commit_info,
+	.alloc_dquot	= dquot_alloc,
+	.destroy_dquot	= dquot_destroy,
+};
+
 static const struct dquot_operations f2fs_quota_operations = {
 	.get_reserved_space = f2fs_get_reserved_space,
 	.write_dquot	= dquot_commit,
@@ -1631,6 +1702,7 @@ static void init_sb_info(struct f2fs_sb_info *sbi)
 		atomic_set(&sbi->nr_pages[i], 0);
 #ifdef CONFIG_QUOTA
 	atomic_set(&sbi->hidden_quota_dirty_pages, 0);
+	init_rwsem(&sbi->hidden_quota_sem);
 #endif
 
 	atomic_set(&sbi->wb_sync_req, 0);

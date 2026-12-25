@@ -161,7 +161,7 @@ int f2fs_prepare_hidden_quota_identity(struct f2fs_sb_info *sbi)
 	nid_t nids[MAXQUOTAS];
 	int i, err;
 
-	if (!sbi->raw_super || !NM_I(sbi) || !SM_I(sbi) ||
+	if (!sbi->raw_super || !sbi->ckpt || !NM_I(sbi) || !SM_I(sbi) ||
 	    IS_ERR_OR_NULL(sbi->node_inode) || IS_ERR_OR_NULL(sbi->meta_inode) ||
 	    sbi->sb->s_root || !is_sbi_flag_set(sbi, SBI_POR_DOING))
 		return -EINVAL;
@@ -193,6 +193,7 @@ int f2fs_prepare_hidden_quota_identity(struct f2fs_sb_info *sbi)
 
 	/* No ordinary inode is visible until the mount caller returns. */
 	memcpy(sbi->hidden_quota_nid, nids, sizeof(nids));
+	f2fs_restore_hidden_quota_repair(sbi);
 	return 0;
 }
 
