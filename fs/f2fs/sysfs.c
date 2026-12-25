@@ -153,8 +153,20 @@ static ssize_t f2fs_attr_show(struct kobject *kobj,
 	struct f2fs_sb_info *sbi = container_of(kobj, struct f2fs_sb_info,
 								s_kobj);
 	struct f2fs_attr *a = container_of(attr, struct f2fs_attr, attr);
+#ifdef CONFIG_QUOTA
+	ssize_t ret;
 
+	/* Future hidden quota transitions may replace worker controllers.
+	 * Keep attribute dereferences inside the existing lifecycle gate.
+	 */
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return -EAGAIN;
+	ret = a->show ? a->show(a, sbi, buf) : 0;
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return ret;
+#else
 	return a->show ? a->show(a, sbi, buf) : 0;
+#endif
 }
 
 static ssize_t f2fs_attr_store(struct kobject *kobj, struct attribute *attr,
@@ -163,8 +175,17 @@ static ssize_t f2fs_attr_store(struct kobject *kobj, struct attribute *attr,
 	struct f2fs_sb_info *sbi = container_of(kobj, struct f2fs_sb_info,
 									s_kobj);
 	struct f2fs_attr *a = container_of(attr, struct f2fs_attr, attr);
+#ifdef CONFIG_QUOTA
+	ssize_t ret;
 
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return -EAGAIN;
+	ret = a->store ? a->store(a, sbi, buf, len) : 0;
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return ret;
+#else
 	return a->store ? a->store(a, sbi, buf, len) : 0;
+#endif
 }
 
 static void f2fs_sb_release(struct kobject *kobj)
