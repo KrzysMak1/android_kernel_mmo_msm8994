@@ -100,6 +100,16 @@ config EROFS_FS_LZ4_8K_PCLUSTER
 	  profile remains the default. Multi-block reads use separate input
 	  pages and the existing buffered decompression path.
 
+config EROFS_FS_LZ4_64K_PCLUSTER
+	bool "EROFS bounded LZ4 physical clusters up to 64 KiB"
+	depends on EROFS_FS_LZ4_8K_PCLUSTER
+	default n
+	help
+	  Extend the selected bounded LZ4 profile to at most sixteen 4 KiB
+	  physical input blocks. Reserve every slot before collection ownership;
+	  multi-block inputs retain separate buffered I/O and decompression.
+	  Leave this disabled for the four- or eight-KiB profiles.
+
 config EROFS_FS_LEGACY_DONTALLOC
 	bool
 	help
