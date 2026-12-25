@@ -251,6 +251,8 @@ EXPORT_SYMBOL(dqstats);
 
 static qsize_t inode_get_rsv_space(struct inode *inode);
 static void __dquot_initialize(struct inode *inode, int type);
+static int __dquot_initialize_common(struct inode *inode, int type,
+					bool checked);
 
 static inline unsigned int
 hashfn(const struct super_block *sb, struct kqid qid)
@@ -952,12 +954,14 @@ static int dqinit_needed(struct inode *inode, int type)
 }
 
 /* This routine is guarded by dqonoff_mutex mutex */
-static void add_dquot_ref(struct super_block *sb, int type)
+static int add_dquot_ref_common(struct super_block *sb, int type,
+				bool checked)
 {
 	struct inode *inode, *old_inode = NULL;
 #ifdef CONFIG_QUOTA_DEBUG
 	int reserved = 0;
 #endif
+	int err = 0;
 
 	spin_lock(&inode_sb_list_lock);
 	list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
@@ -977,7 +981,15 @@ static void add_dquot_ref(struct super_block *sb, int type)
 			reserved = 1;
 #endif
 		iput(old_inode);
-		__dquot_initialize(inode, type);
+		if (checked) {
+			err = __dquot_initialize_common(inode, type, true);
+			if (err) {
+				iput(inode);
+				goto out;
+			}
+		} else {
+			__dquot_initialize(inode, type);
+		}
 
 		/*
 		 * We hold a reference to 'inode' so it couldn't have been
@@ -992,7 +1004,7 @@ static void add_dquot_ref(struct super_block *sb, int type)
 	}
 	spin_unlock(&inode_sb_list_lock);
 	iput(old_inode);
-
+out:
 #ifdef CONFIG_QUOTA_DEBUG
 	if (reserved) {
 		quota_error(sb, "Writes happened before quota was turned on "
@@ -1000,6 +1012,12 @@ static void add_dquot_ref(struct super_block *sb, int type)
 			"Please run quotacheck(8)");
 	}
 #endif
+	return err;
+}
+
+static void add_dquot_ref(struct super_block *sb, int type)
+{
+	add_dquot_ref_common(sb, type, false);
 }
 
 /*
@@ -2141,23 +2159,15 @@ int dquot_file_open(struct inode *inode, struct file *file)
 EXPORT_SYMBOL(dquot_file_open);
 
 /*
- * Turn quota off on a device. type == -1 ==> quotaoff for all types (umount)
+ * Perform quota-off with dqonoff_mutex already held and valid flags.
+ * This function consumes the mutex: all return paths release it.
  */
-int dquot_disable(struct super_block *sb, int type, unsigned int flags)
+static int __dquot_disable_locked(struct super_block *sb, int type,
+				  unsigned int flags)
 {
 	int cnt, ret = 0;
 	struct quota_info *dqopt = sb_dqopt(sb);
 	struct inode *toputinode[MAXQUOTAS];
-
-	/* Cannot turn off usage accounting without turning off limits, or
-	 * suspend quotas and simultaneously turn quotas off. */
-	if ((flags & DQUOT_USAGE_ENABLED && !(flags & DQUOT_LIMITS_ENABLED))
-	    || (flags & DQUOT_SUSPENDED && flags & (DQUOT_LIMITS_ENABLED |
-	    DQUOT_USAGE_ENABLED)))
-		return -EINVAL;
-
-	/* We need to serialize quota_off() for device */
-	mutex_lock(&dqopt->dqonoff_mutex);
 
 	/*
 	 * Skip everything if there's nothing to do. We have to do this because
@@ -2272,6 +2282,26 @@ put_inodes:
 		}
 	return ret;
 }
+
+/*
+ * Turn quota off on a device. type == -1 ==> quotaoff for all types (umount)
+ */
+int dquot_disable(struct super_block *sb, int type, unsigned int flags)
+{
+	struct quota_info *dqopt = sb_dqopt(sb);
+
+	/* Cannot turn off usage accounting without turning off limits, or
+	 * suspend quotas and simultaneously turn quotas off. */
+	if ((flags & DQUOT_USAGE_ENABLED && !(flags & DQUOT_LIMITS_ENABLED))
+	    || (flags & DQUOT_SUSPENDED && flags & (DQUOT_LIMITS_ENABLED |
+	    DQUOT_USAGE_ENABLED)))
+		return -EINVAL;
+
+	/* We need to serialize quota_off() for device */
+	mutex_lock(&dqopt->dqonoff_mutex);
+
+	return __dquot_disable_locked(sb, type, flags);
+}
 EXPORT_SYMBOL(dquot_disable);
 
 int dquot_quota_off(struct super_block *sb, int type)
@@ -2289,8 +2319,8 @@ EXPORT_SYMBOL(dquot_quota_off);
  * Helper function to turn quotas on when we already have the inode of
  * quota file and no quota information is loaded.
  */
-static int vfs_load_quota_inode(struct inode *inode, int type, int format_id,
-	unsigned int flags)
+static int vfs_load_quota_inode_common(struct inode *inode, int type,
+		int format_id, unsigned int flags, bool checked)
 {
 	struct quota_format_type *fmt = find_quota_format(format_id);
 	struct super_block *sb = inode->i_sb;
@@ -2318,7 +2348,7 @@ static int vfs_load_quota_inode(struct inode *inode, int type, int format_id,
 		goto out_fmt;
 	}
 
-	if (!(dqopt->flags & DQUOT_QUOTA_SYS_FILE)) {
+	if (!checked && !(dqopt->flags & DQUOT_QUOTA_SYS_FILE)) {
 		/* As we bypass the pagecache we must now flush all the
 		 * dirty data and invalidate caches so that kernel sees
 		 * changes from userspace. It is not enough to just flush
@@ -2329,7 +2359,35 @@ static int vfs_load_quota_inode(struct inode *inode, int type, int format_id,
 		invalidate_bdev(sb->s_bdev);
 	}
 	mutex_lock(&dqopt->dqonoff_mutex);
-	if (sb_has_quota_loaded(sb, type)) {
+	if (checked) {
+		bool has_dquots = false;
+		int cnt;
+
+		down_read(&dqopt->dqptr_sem);
+		for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+			if (inode->i_dquot[cnt]) {
+				has_dquots = true;
+				break;
+			}
+		}
+		up_read(&dqopt->dqptr_sem);
+		if (!(dqopt->flags & DQUOT_QUOTA_SYS_FILE) ||
+		    !IS_NOQUOTA(inode) || has_dquots) {
+			error = -EINVAL;
+			goto out_lock;
+		}
+		/* Do not mix existing external or suspended quota files. */
+		for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+			if ((sb_has_quota_loaded(sb, cnt) || dqopt->files[cnt]) &&
+			    (!sb_has_quota_active(sb, cnt) || !dqopt->files[cnt] ||
+			     !(dqopt->info[cnt].dqi_flags & DQF_SYS_FILE))) {
+				error = -EBUSY;
+				goto out_lock;
+			}
+		}
+	}
+	if (sb_has_quota_loaded(sb, type) ||
+	    (checked && (sb_has_quota_suspended(sb, type) || dqopt->files[type]))) {
 		error = -EBUSY;
 		goto out_lock;
 	}
@@ -2375,7 +2433,20 @@ static int vfs_load_quota_inode(struct inode *inode, int type, int format_id,
 	dqopt->flags |= dquot_state_flag(flags, type);
 	spin_unlock(&dq_state_lock);
 
-	add_dquot_ref(sb, type);
+	if (checked) {
+		error = add_dquot_ref_common(sb, type, true);
+		if (error) {
+			/* Only the newly loaded type belongs to this operation.
+			 * Old quota-off requires both usage and limits flags.
+			 * The helper consumes our held dqonoff_mutex and refs.
+			 */
+			__dquot_disable_locked(sb, type,
+				DQUOT_USAGE_ENABLED | DQUOT_LIMITS_ENABLED);
+			return error;
+		}
+	} else {
+		add_dquot_ref(sb, type);
+	}
 	mutex_unlock(&dqopt->dqonoff_mutex);
 
 	return 0;
@@ -2398,6 +2469,29 @@ out_fmt:
 
 	return error; 
 }
+
+static int vfs_load_quota_inode(struct inode *inode, int type, int format_id,
+	unsigned int flags)
+{
+	return vfs_load_quota_inode_common(inode, type, format_id, flags, false);
+}
+
+/*
+ * Fresh hidden quota file only, called with sb->s_umount held for write.
+ * Caller establishes the live S_NOQUOTA system inode before quota init,
+ * with no dquot refs, and sets DQUOT_QUOTA_SYS_FILE without external types.
+ * Existing/suspended types and external quota files use their normal APIs.
+ */
+int dquot_enable_sysfile_checked(struct inode *inode, int type, int format_id,
+				unsigned int flags)
+{
+	if ((type != USRQUOTA && type != GRPQUOTA) ||
+	    !(flags & DQUOT_USAGE_ENABLED) ||
+	    (flags & ~(DQUOT_USAGE_ENABLED | DQUOT_LIMITS_ENABLED)))
+		return -EINVAL;
+	return vfs_load_quota_inode_common(inode, type, format_id, flags, true);
+}
+EXPORT_SYMBOL(dquot_enable_sysfile_checked);
 
 /* Reenable quotas on remount RW */
 int dquot_resume(struct super_block *sb, int type)
