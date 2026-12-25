@@ -1728,18 +1728,6 @@ unlock_out:
 }
 
 #ifdef CONFIG_QUOTA
-/* Selection remains independent of the raw project geometry and feature bit. */
-static bool f2fs_project_ops_selected(struct f2fs_sb_info *sbi)
-{
-	return sbi->sb->dq_op == &f2fs_hidden_project_quota_operations &&
-		f2fs_extra_attr_profile_size(sbi,
-			le32_to_cpu(sbi->raw_super->feature)) ==
-		F2FS_EXTRA_ATTR_PROJECT_8B_SIZE &&
-		sbi->hidden_quota_nid[USRQUOTA] &&
-		sbi->hidden_quota_nid[GRPQUOTA] &&
-		sbi->hidden_quota_nid[PRJQUOTA];
-}
-
 #define F2FS_PROJECT_XFLAGS (FS_XFLAG_SYNC | FS_XFLAG_IMMUTABLE | \
 		FS_XFLAG_APPEND | FS_XFLAG_NODUMP | FS_XFLAG_NOATIME | \
 		FS_XFLAG_PROJINHERIT)

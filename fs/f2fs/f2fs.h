@@ -2431,6 +2431,21 @@ static inline int f2fs_extra_attr_profile_size(struct f2fs_sb_info *sbi,
 	return F2FS_EXTRA_ATTR_4B_SIZE;
 }
 
+#ifdef CONFIG_QUOTA
+/* Selection remains independent of the raw project geometry and feature bit. */
+static inline bool f2fs_project_ops_selected(struct f2fs_sb_info *sbi)
+{
+	return sbi->sb->dq_op == &f2fs_hidden_project_quota_operations &&
+		f2fs_extra_attr_profile_size(sbi,
+			le32_to_cpu(sbi->raw_super->feature)) ==
+		F2FS_EXTRA_ATTR_PROJECT_8B_SIZE &&
+		sbi->hidden_quota_nid[USRQUOTA] &&
+		sbi->hidden_quota_nid[GRPQUOTA] &&
+		sbi->hidden_quota_nid[PRJQUOTA];
+}
+
+#endif
+
 static inline bool f2fs_valid_project_id(kprojid_t projid)
 {
 	return projid_valid(projid) &&
