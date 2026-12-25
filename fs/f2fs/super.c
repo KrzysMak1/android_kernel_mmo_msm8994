@@ -24,6 +24,7 @@
 #include <linux/blkdev.h>
 #include <linux/quotaops.h>
 #include <linux/f2fs_fs.h>
+#include <linux/fsverity.h>
 #include <linux/sysfs.h>
 
 #include "f2fs.h"
@@ -428,6 +429,14 @@ static struct inode *f2fs_alloc_inode(struct super_block *sb)
 	init_rwsem(&fi->dio_rwsem[READ]);
 	init_rwsem(&fi->dio_rwsem[WRITE]);
 	init_rwsem(&fi->i_mmap_sem);
+#ifdef CONFIG_FS_VERITY
+	spin_lock_init(&fi->verity_layout_lock);
+	init_rwsem(&fi->verity_sync_sem);
+	fi->verity_enabling = false;
+	fi->verity_read_layout_valid = false;
+	memset(&fi->verity_read_layout, 0, sizeof(fi->verity_read_layout));
+	memset(&fi->verity_enable_layout, 0, sizeof(fi->verity_enable_layout));
+#endif
 
 #ifdef CONFIG_QUOTA
 	fi->i_reserved_quota = 0;
@@ -624,7 +633,7 @@ static void f2fs_put_super(struct super_block *sb)
 	iput(sbi->node_inode);
 	iput(sbi->meta_inode);
 
-#ifdef CONFIG_F2FS_FS_ENCRYPTION
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
 	/* All file pages are evicted; drain callbacks before releasing mount state. */
 	f2fs_destroy_post_read_wq(sbi);
 #endif
@@ -2736,25 +2745,79 @@ static int init_blkz_info(struct f2fs_sb_info *sbi, int devi)
  * to get the first valid one. If any one of them is broken, we pass
  * them recovery flag back to the caller.
  */
+/* This target admits only formats backed by an actual enabled owner.  Do
+ * not infer mount support from a dormant geometry or quota helper. */
+static bool f2fs_raw_features_supported(const struct f2fs_super_block *raw)
+{
+	u32 supported = 0;
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+	supported |= F2FS_FEATURE_ENCRYPT;
+#endif
+#ifdef CONFIG_BLK_DEV_ZONED
+	supported |= F2FS_FEATURE_BLKZONED;
+#endif
+#ifdef CONFIG_FS_VERITY
+	if (fsverity_is_ready())
+		supported |= F2FS_FEATURE_VERITY;
+#endif
+	return !(le32_to_cpu(raw->feature) & ~supported);
+}
+
 static int read_raw_super_block(struct f2fs_sb_info *sbi,
 			struct f2fs_super_block **raw_super,
 			int *valid_super_block, int *recovery)
 {
 	struct super_block *sb = sbi->sb;
 	int block;
+	struct buffer_head *bhs[2] = { NULL, NULL };
 	struct buffer_head *bh;
 	struct f2fs_super_block *super;
+	u32 feature_word = 0;
+	bool have_feature_word = false;
 	int err = 0;
 
 	super = kzalloc(sizeof(struct f2fs_super_block), GFP_KERNEL);
 	if (!super)
 		return -ENOMEM;
 
+	/* Retain both readable copies before any sanity check, since the
+	 * existing sanity checker can repair segment alignment on disk. */
 	for (block = 0; block < 2; block++) {
+		struct f2fs_super_block *raw;
+		u32 features;
+
 		bh = sb_bread(sb, block);
 		if (!bh) {
 			f2fs_msg(sb, KERN_ERR, "Unable to read %dth superblock",
 				block + 1);
+			continue;
+		}
+		bhs[block] = bh;
+		raw = (void *)(bh->b_data + F2FS_SUPER_OFFSET);
+		if (le32_to_cpu(raw->magic) != F2FS_SUPER_MAGIC)
+			continue;
+		features = le32_to_cpu(raw->feature);
+		if (!f2fs_raw_features_supported(raw)) {
+			f2fs_msg(sb, KERN_ERR,
+				"Unsupported filesystem features (0x%x)", features);
+			err = -EOPNOTSUPP;
+			goto out_reject;
+		}
+		/* The immutable inode/layout owner must be identical in both
+		 * readable copies.  Do not choose or repair on disagreement. */
+		if (have_feature_word && feature_word != features) {
+			f2fs_msg(sb, KERN_ERR,
+				"Inconsistent filesystem feature words");
+			err = -EINVAL;
+			goto out_reject;
+		}
+		feature_word = features;
+		have_feature_word = true;
+	}
+
+	for (block = 0; block < 2; block++) {
+		bh = bhs[block];
+		if (!bh) {
 			err = -EIO;
 			continue;
 		}
@@ -2771,7 +2834,7 @@ static int read_raw_super_block(struct f2fs_sb_info *sbi,
 
 		if (!*raw_super) {
 			memcpy(super, bh->b_data + F2FS_SUPER_OFFSET,
-							sizeof(*super));
+						sizeof(*super));
 			*valid_super_block = block;
 			*raw_super = super;
 		}
@@ -2787,7 +2850,14 @@ static int read_raw_super_block(struct f2fs_sb_info *sbi,
 		kfree(super);
 	else
 		err = 0;
+	return err;
 
+out_reject:
+	for (block = 0; block < 2; block++)
+		if (bhs[block])
+			brelse(bhs[block]);
+	kfree(super);
+	*raw_super = NULL;
 	return err;
 }
 
@@ -2967,7 +3037,7 @@ try_onemore:
 	sb->s_fs_info = sbi;
 	sbi->raw_super = raw_super;
 
-#ifdef CONFIG_F2FS_FS_ENCRYPTION
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
 	err = f2fs_init_post_read_wq(sbi);
 	if (err)
 		goto free_sb_buf;
@@ -3010,6 +3080,11 @@ try_onemore:
 
 	sb->s_op = &f2fs_sops;
 	sb->s_cop = &f2fs_cryptops;
+#ifdef CONFIG_FS_VERITY
+	/* Feature and initialized owner were checked before mount setup. */
+	sb->s_vop = F2FS_HAS_FEATURE(sb, F2FS_FEATURE_VERITY) ?
+		&f2fs_verityops : NULL;
+#endif
 	sb->s_xattr = f2fs_xattr_handlers;
 	sb->s_export_op = &f2fs_export_ops;
 	sb->s_magic = F2FS_SUPER_MAGIC;
@@ -3262,7 +3337,7 @@ free_node_inode:
 	mutex_unlock(&sbi->umount_mutex);
 	f2fs_destroy_stats(sbi);
 free_nm:
-#ifdef CONFIG_F2FS_FS_ENCRYPTION
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
 	/* Recovery inodes have been released before disposing managers. */
 	f2fs_destroy_post_read_wq(sbi);
 #endif
@@ -3284,12 +3359,12 @@ free_options:
 	destroy_percpu_info(sbi);
 	kfree(options);
 free_sb_buf:
-#ifdef CONFIG_F2FS_FS_ENCRYPTION
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
 	f2fs_destroy_post_read_wq(sbi);
 #endif
 	kfree(raw_super);
 free_sbi:
-#ifdef CONFIG_F2FS_FS_ENCRYPTION
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
 	f2fs_destroy_post_read_wq(sbi);
 #endif
 	if (sbi->s_chksum_driver)
@@ -3374,7 +3449,7 @@ static int __init init_f2fs_fs(void)
 	if (err)
 		goto free_extent_cache;
 
-#ifdef CONFIG_F2FS_FS_ENCRYPTION
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
 	err = f2fs_init_post_read_processing();
 	if (err)
 		goto free_sysfs;
@@ -3394,7 +3469,7 @@ free_root_stats:
 	f2fs_destroy_root_stats();
 free_shrinker:
 	unregister_shrinker(&f2fs_shrinker_info);
-#ifdef CONFIG_F2FS_FS_ENCRYPTION
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
 	f2fs_destroy_post_read_processing();
 free_sysfs:
 #endif
@@ -3417,7 +3492,7 @@ static void __exit exit_f2fs_fs(void)
 {
 	unregister_filesystem(&f2fs_fs_type);
 	f2fs_destroy_root_stats();
-#ifdef CONFIG_F2FS_FS_ENCRYPTION
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
 	f2fs_destroy_post_read_processing();
 #endif
 	unregister_shrinker(&f2fs_shrinker_info);

@@ -151,6 +151,11 @@ static int f2fs_xattr_advise_set(struct dentry *dentry, const char *name,
 	if (value == NULL)
 		return -EINVAL;
 
+#ifdef CONFIG_FS_VERITY
+	/* The immutable inode marker belongs exclusively to the real owner. */
+	if (size != 1 || (*(const unsigned char *)value & FADVISE_VERITY_BIT))
+		return -EINVAL;
+#endif
 	F2FS_I(inode)->i_advise |= *(char *)value;
 	f2fs_mark_inode_dirty_sync(inode, true);
 	return 0;

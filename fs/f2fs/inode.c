@@ -15,6 +15,9 @@
 #include <linux/writeback.h>
 
 #include "f2fs.h"
+#ifdef CONFIG_FS_VERITY
+#include <linux/fsverity.h>
+#endif
 #include "node.h"
 #include "segment.h"
 
@@ -43,8 +46,16 @@ void f2fs_set_inode_flags(struct inode *inode)
 		new_fl |= S_NOATIME;
 	if (flags & FS_DIRSYNC_FL)
 		new_fl |= S_DIRSYNC;
+	#ifdef CONFIG_FS_VERITY
+	if (F2FS_HAS_FEATURE(inode->i_sb, F2FS_FEATURE_VERITY) &&
+			file_is_verity(inode))
+		new_fl |= S_VERITY;
+	set_mask_bits(&inode->i_flags,
+		S_SYNC|S_APPEND|S_IMMUTABLE|S_NOATIME|S_DIRSYNC|S_VERITY, new_fl);
+#else
 	set_mask_bits(&inode->i_flags,
 		S_SYNC|S_APPEND|S_IMMUTABLE|S_NOATIME|S_DIRSYNC, new_fl);
+#endif
 }
 
 static void __get_inode_rdev(struct inode *inode, struct f2fs_inode *ri)
@@ -657,6 +668,9 @@ no_delete:
 			!exist_written_data(sbi, inode->i_ino, ORPHAN_INO));
 	}
 out_clear:
+#ifdef CONFIG_FS_VERITY
+	fsverity_cleanup_inode(inode);
+#endif
 	fscrypt_put_encryption_info(inode, NULL);
 	clear_inode(inode);
 }

@@ -1418,6 +1418,14 @@ static int do_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 	/* wait for previous submitted meta pages writeback */
 	wait_on_all_pages_writeback(sbi);
 
+#ifdef CONFIG_FS_VERITY
+	/* Raw migration borrows main-area pages from the meta mapping. */
+	if (f2fs_sb_has_crypto(sbi->sb) ||
+			F2FS_HAS_FEATURE(sbi->sb, F2FS_FEATURE_VERITY))
+		invalidate_mapping_pages(META_MAPPING(sbi), MAIN_BLKADDR(sbi),
+					 MAX_BLKADDR(sbi) - 1);
+#endif
+
 	release_ino_entry(sbi, false);
 
 	if (unlikely(f2fs_cp_error(sbi)))

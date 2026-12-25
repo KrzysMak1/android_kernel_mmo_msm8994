@@ -116,6 +116,7 @@ struct f2fs_mount_info {
 #define F2FS_FEATURE_BLKZONED	0x0002
 #define F2FS_FEATURE_EXTRA_ATTR	0x0008
 #define F2FS_FEATURE_QUOTA_INO	0x0080
+#define F2FS_FEATURE_VERITY	0x0400
 
 #define F2FS_HAS_FEATURE(sb, mask)					\
 	((F2FS_SB(sb)->raw_super->feature & cpu_to_le32(mask)) != 0)
@@ -605,6 +606,7 @@ struct f2fs_map_blocks {
 #define FADVISE_ENCRYPT_BIT	0x04
 #define FADVISE_ENC_NAME_BIT	0x08
 #define FADVISE_KEEP_SIZE_BIT	0x10
+#define FADVISE_VERITY_BIT	0x40
 
 #define file_is_cold(inode)	is_file(inode, FADVISE_COLD_BIT)
 #define file_wrong_pino(inode)	is_file(inode, FADVISE_LOST_PINO_BIT)
@@ -619,8 +621,14 @@ struct f2fs_map_blocks {
 #define file_set_enc_name(inode) set_file(inode, FADVISE_ENC_NAME_BIT)
 #define file_keep_isize(inode)	is_file(inode, FADVISE_KEEP_SIZE_BIT)
 #define file_set_keep_isize(inode) set_file(inode, FADVISE_KEEP_SIZE_BIT)
+#define file_is_verity(inode) is_file(inode, FADVISE_VERITY_BIT)
+#define file_set_verity(inode) set_file(inode, FADVISE_VERITY_BIT)
 
 #define DEF_DIR_LEVEL		0
+
+#ifdef CONFIG_FS_VERITY
+#include "verity_layout_type.h"
+#endif
 
 struct f2fs_inode_info {
 	struct inode vfs_inode;		/* serve a vfs inode */
@@ -652,6 +660,15 @@ struct f2fs_inode_info {
 	struct extent_tree *extent_tree;	/* cached extent_tree entry */
 	struct rw_semaphore dio_rwsem[2];/* avoid racing between dio and gc */
 	struct rw_semaphore i_mmap_sem;
+#ifdef CONFIG_FS_VERITY
+	/* Immutable geometry while the actual enable transaction owns it. */
+	spinlock_t verity_layout_lock;
+	struct rw_semaphore verity_sync_sem; /* fsync vs complete enable */
+	bool verity_enabling;
+	struct f2fs_verity_layout verity_enable_layout;
+	bool verity_read_layout_valid;
+	struct f2fs_verity_layout verity_read_layout;
+#endif
 
 	int i_extra_isize;		/* size of extra space located in i_addr */
 };
@@ -1044,8 +1061,11 @@ struct f2fs_sb_info {
 						/* bio ordering for NODE/DATA */
 	int write_io_size_bits;			/* Write IO size bits */
 	mempool_t *write_io_dummy;		/* Dummy pages */
-#ifdef CONFIG_F2FS_FS_ENCRYPTION
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
 	struct workqueue_struct *post_read_wq;	/* owned by this mount */
+#ifdef CONFIG_FS_VERITY
+	struct workqueue_struct *verity_verify_wq;
+#endif
 #endif
 
 	/* for checkpoint */
@@ -3313,6 +3333,29 @@ void truncate_inline_inode(struct inode *inode, struct page *ipage, u64 from);
 int f2fs_read_inline_data(struct inode *inode, struct page *page);
 int f2fs_convert_inline_page(struct dnode_of_data *dn, struct page *page);
 int f2fs_convert_inline_inode(struct inode *inode);
+#ifdef CONFIG_FS_VERITY
+int f2fs_begin_enable_verity(struct file *filp, u64 merkle_tree_size,
+			    size_t desc_size);
+bool f2fs_verity_get_enable_layout(struct inode *inode,
+				   struct f2fs_verity_layout *layout);
+void f2fs_verity_release_enable_layout(struct inode *inode);
+bool f2fs_verity_in_progress(struct inode *inode);
+bool f2fs_verity_get_io_layout(struct inode *inode,
+			     struct f2fs_verity_layout *layout);
+int f2fs_verity_set_reopen_layout(struct inode *inode,
+				 const struct f2fs_verity_layout *layout);
+int f2fs_verity_validate_layout(struct inode *inode, u64 tree_size,
+			      size_t desc_size);
+void f2fs_verity_commit_layout(struct inode *inode);
+bool f2fs_verity_metadata_page(struct inode *inode, pgoff_t index);
+bool f2fs_verity_metadata_write(struct inode *inode, loff_t pos, size_t count);
+struct page *f2fs_read_verity_page(struct inode *inode,
+		const struct f2fs_verity_layout *layout, pgoff_t index);
+void f2fs_read_verity_prefetch(struct inode *inode,
+		const struct f2fs_verity_layout *layout, pgoff_t tree_index,
+		unsigned long requested);
+extern const struct fsverity_operations f2fs_verityops;
+#endif
 int f2fs_write_inline_data(struct inode *inode, struct page *page);
 bool recover_inline_data(struct inode *inode, struct page *npage);
 struct f2fs_dir_entry *find_in_inline_dir(struct inode *dir,
@@ -3393,7 +3436,7 @@ static inline void f2fs_set_encrypted_inode(struct inode *inode)
 #endif
 }
 
-#ifdef CONFIG_F2FS_FS_ENCRYPTION
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) || defined(CONFIG_FS_VERITY)
 int f2fs_init_post_read_processing(void);
 void f2fs_destroy_post_read_processing(void);
 int f2fs_init_post_read_wq(struct f2fs_sb_info *sbi);
@@ -3455,6 +3498,22 @@ static inline bool f2fs_may_encrypt(struct inode *inode)
 #else
 	return 0;
 #endif
+}
+
+/* Existing encrypted raw relocation also owns persisted/in-progress verity. */
+static inline bool f2fs_verity_raw_owner(struct inode *inode)
+{
+#ifdef CONFIG_FS_VERITY
+	return IS_VERITY(inode) || f2fs_verity_in_progress(inode);
+#else
+	return false;
+#endif
+}
+
+static inline bool f2fs_post_read_required(struct inode *inode)
+{
+	return S_ISREG(inode->i_mode) &&
+		(f2fs_encrypted_inode(inode) || f2fs_verity_raw_owner(inode));
 }
 
 #endif
