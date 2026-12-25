@@ -317,6 +317,7 @@ int fscrypt_get_encryption_info(struct inode *inode)
 	crypt_info->ci_master_key_owner = NULL;
 	INIT_LIST_HEAD(&crypt_info->ci_master_key_link);
 	crypt_info->ci_inode = inode;
+	crypt_info->ci_eviction_epoch = 0;
 #endif
 	memcpy(crypt_info->ci_master_key, ctx.master_key_descriptor,
 				sizeof(crypt_info->ci_master_key));
@@ -439,3 +440,22 @@ void fscrypt_put_encryption_info(struct inode *inode, struct fscrypt_info *ci)
 	put_crypt_info(ci);
 }
 EXPORT_SYMBOL(fscrypt_put_encryption_info);
+
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+/*
+ * Last-reference drop_inode query.  The caller holds inode->i_lock and
+ * must not be in a filesystem-specific early-detach/writeback path.
+ * This is advisory only: removal also explicitly visits the owner's
+ * decrypted inode list and reports anything still in use.
+ */
+int fscrypt_drop_inode(struct inode *inode)
+{
+	struct fscrypt_info *ci = READ_ONCE(inode->i_crypt_info);
+	struct fscrypt_master_key *mk;
+
+	if (!ci || !ci->ci_master_key_owner)
+		return 0;
+	mk = ci->ci_master_key_owner->payload.data;
+	return !READ_ONCE(mk->mk_secret.size);
+}
+#endif

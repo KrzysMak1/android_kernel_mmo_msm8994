@@ -113,7 +113,8 @@ struct key *fscrypt_find_master_key(struct super_block *sb, const u8 *desc)
 
 /*
  * Internal descriptor-add lower stage, not exported and not reachable from a
- * user opcode.  Caller owns a live SB.  Existing descriptor is never replaced.
+ * user opcode. Caller owns a live SB. Re-adding a present descriptor does
+ * not replace the secret. An incompletely removed key can regain its secret.
  * V1 arbitrary descriptors require CAP_SYS_ADMIN, as in the modern owner.
  * The caller still owns its input, including wiping any temporary copy.
  */
@@ -135,10 +136,32 @@ int fscrypt_add_master_key_v1(struct super_block *sb, const u8 *descriptor,
 	err = allocate_filesystem_keyring(sb);
 	if (err)
 		goto out;
+retry:
 	key = find_master_key(sb, descriptor, true);
 	if (!IS_ERR(key)) {
+		mk = key->payload.data;
+
+		mutex_lock(&mk->mk_lifecycle_mutex);
+		down_write(&mk->mk_secret_sem);
+		if (mk->mk_secret.size) {
+			/* V1 already-present descriptors cannot replace the key. */
+			err = 0;
+		} else if (refcount_inc_not_zero(&mk->mk_refcount)) {
+			memcpy(mk->mk_secret.raw, secret->raw, secret->size);
+			WRITE_ONCE(mk->mk_secret.size, secret->size);
+			err = 0;
+		} else {
+			/* The final inode released this removed key. */
+			err = -ENOKEY;
+		}
+		up_write(&mk->mk_secret_sem);
+		mutex_unlock(&mk->mk_lifecycle_mutex);
+		if (err == -ENOKEY) {
+			key_invalidate(key);
+			key_put(key);
+			goto retry;
+		}
 		key_put(key);
-		err = -EEXIST;
 		goto out;
 	}
 	err = PTR_ERR(key);
@@ -153,6 +176,7 @@ int fscrypt_add_master_key_v1(struct super_block *sb, const u8 *descriptor,
 	mk->mk_secret.size = secret->size;
 	memcpy(mk->mk_secret.raw, secret->raw, secret->size);
 	init_rwsem(&mk->mk_secret_sem);
+	mutex_init(&mk->mk_lifecycle_mutex);
 	refcount_set(&mk->mk_refcount, 1);
 	INIT_LIST_HEAD(&mk->mk_decrypted_inodes);
 	spin_lock_init(&mk->mk_decrypted_inodes_lock);
@@ -195,6 +219,8 @@ bool fscrypt_publish_master_key(struct inode *inode, struct fscrypt_info *ci,
 	refcount_inc(&mk->mk_refcount);
 	ci->ci_master_key_owner = key;
 	spin_lock(&mk->mk_decrypted_inodes_lock);
+	/* New entries start at the completed sweep's mark. */
+	ci->ci_eviction_epoch = mk->mk_eviction_epoch;
 	list_add(&ci->ci_master_key_link, &mk->mk_decrypted_inodes);
 	published = cmpxchg(&inode->i_crypt_info, NULL, ci) == NULL;
 	if (!published) {
@@ -225,6 +251,176 @@ void fscrypt_put_master_key(struct fscrypt_info *ci)
 	if (refcount_dec_and_test(&mk->mk_refcount))
 		key_invalidate(key);
 	key_put(key);
+}
+
+/*
+ * Evict only dentries belonging to this master key.  Older target F2FS can
+ * detach encryption info early during its I_SYNC drop path, unlike the
+ * donor's eviction-only detach.  Never retain a ci pointer across dropping
+ * mk_decrypted_inodes_lock, even if its inode has been pinned.
+ */
+static void shrink_dcache_inode(struct inode *inode)
+{
+	struct dentry *dentry;
+
+	if (S_ISDIR(inode->i_mode)) {
+		dentry = d_find_any_alias(inode);
+		if (dentry) {
+			shrink_dcache_parent(dentry);
+			dput(dentry);
+		}
+	}
+	d_prune_aliases(inode);
+}
+
+#define FSCRYPT_EVICT_BATCH 16
+
+/* Caller holds mk_lifecycle_mutex, secret absent.  No new ci can link. */
+static void evict_dentries_for_decrypted_inodes(struct fscrypt_master_key *mk)
+{
+	struct inode *batch[FSCRYPT_EVICT_BATCH];
+	struct fscrypt_info *ci;
+	struct inode *inode;
+	bool epoch;
+	unsigned int nr, scanned, i;
+
+	spin_lock(&mk->mk_decrypted_inodes_lock);
+	/*
+	 * Every previous sweep marks every remaining entry; publications
+	 * start with that completed mark.  A sweep finishes before re-add
+	 * can publish any new entries, so toggling is sufficient.
+	 */
+	epoch = mk->mk_eviction_epoch = !mk->mk_eviction_epoch;
+	spin_unlock(&mk->mk_decrypted_inodes_lock);
+
+	for (;;) {
+		nr = 0;
+		scanned = 0;
+		spin_lock(&mk->mk_decrypted_inodes_lock);
+		while (scanned < ARRAY_SIZE(batch) &&
+		       !list_empty(&mk->mk_decrypted_inodes)) {
+			ci = list_first_entry(&mk->mk_decrypted_inodes,
+					      struct fscrypt_info,
+					      ci_master_key_link);
+			if (ci->ci_eviction_epoch == epoch)
+				break;
+			scanned++;
+			/* Visited entries form a suffix; detach may remove any. */
+			ci->ci_eviction_epoch = epoch;
+			list_move_tail(&ci->ci_master_key_link,
+				       &mk->mk_decrypted_inodes);
+			inode = ci->ci_inode;
+			spin_lock(&inode->i_lock);
+			if (!(inode->i_state & (I_FREEING | I_WILL_FREE | I_NEW))) {
+				__iget(inode);
+				batch[nr++] = inode;
+			}
+			spin_unlock(&inode->i_lock);
+		}
+		spin_unlock(&mk->mk_decrypted_inodes_lock);
+		if (!scanned)
+			break;
+
+		for (i = 0; i < nr; i++) {
+			shrink_dcache_inode(batch[i]);
+			iput(batch[i]);
+		}
+		cond_resched();
+	}
+}
+
+static int try_to_lock_encrypted_files(struct super_block *sb,
+				       struct fscrypt_master_key *mk,
+				       bool *files_busy)
+{
+	int err;
+
+	/* Modern fscrypt first syncs dirty inodes, then drops their dentries. */
+	down_read(&sb->s_umount);
+	err = sync_filesystem(sb);
+	up_read(&sb->s_umount);
+	evict_dentries_for_decrypted_inodes(mk);
+
+	spin_lock(&mk->mk_decrypted_inodes_lock);
+	*files_busy = !list_empty(&mk->mk_decrypted_inodes);
+	spin_unlock(&mk->mk_decrypted_inodes_lock);
+	return err;
+}
+
+/*
+ * Internal remove for descriptor keys, privileged like the modern ioctl.
+ * A removed secret is cleared before reclaiming cached dentries.  If users
+ * still hold inode refs, keep the old owner object and report files_busy;
+ * a later call may retry.  A separate lifecycle mutex keeps re-add from
+ * repopulating the list during this sweep.  No key semaphore is held over
+ * sync or iput, since the final inode release may invalidate the key.
+ */
+int fscrypt_remove_master_key_v1(struct super_block *sb, const u8 *descriptor,
+				bool *files_busy)
+{
+	struct fscrypt_master_key *mk;
+	struct key *key;
+	bool dead;
+	int err = 0;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	*files_busy = false;
+	mutex_lock(&fscrypt_add_key_mutex);
+	key = fscrypt_find_master_key(sb, descriptor);
+	if (IS_ERR(key)) {
+		mutex_unlock(&fscrypt_add_key_mutex);
+		return PTR_ERR(key);
+	}
+	mk = key->payload.data;
+	mutex_lock(&mk->mk_lifecycle_mutex);
+	mutex_unlock(&fscrypt_add_key_mutex);
+
+	down_write(&mk->mk_secret_sem);
+	if (mk->mk_secret.size) {
+		memzero_explicit(mk->mk_secret.raw, sizeof(mk->mk_secret.raw));
+		mk->mk_secret.mode = 0;
+		WRITE_ONCE(mk->mk_secret.size, 0);
+		dead = refcount_dec_and_test(&mk->mk_refcount);
+	} else {
+		dead = !refcount_read(&mk->mk_refcount);
+	}
+	up_write(&mk->mk_secret_sem);
+
+	if (dead)
+		key_invalidate(key);
+	else
+		err = try_to_lock_encrypted_files(sb, mk, files_busy);
+
+	mutex_unlock(&mk->mk_lifecycle_mutex);
+	key_put(key);
+	return err;
+}
+
+int fscrypt_get_master_key_status_v1(struct super_block *sb, const u8 *descriptor,
+				    enum fscrypt_v1_key_status *status)
+{
+	struct fscrypt_master_key *mk;
+	struct key *key;
+
+	key = fscrypt_find_master_key(sb, descriptor);
+	if (IS_ERR(key)) {
+		if (key != ERR_PTR(-ENOKEY))
+			return PTR_ERR(key);
+		*status = FSCRYPT_V1_KEY_ABSENT;
+		return 0;
+	}
+	mk = key->payload.data;
+	down_read(&mk->mk_secret_sem);
+	if (mk->mk_secret.size)
+		*status = FSCRYPT_V1_KEY_PRESENT;
+	else if (refcount_read(&mk->mk_refcount))
+		*status = FSCRYPT_V1_KEY_INCOMPLETELY_REMOVED;
+	else
+		*status = FSCRYPT_V1_KEY_ABSENT;
+	up_read(&mk->mk_secret_sem);
+	key_put(key);
+	return 0;
 }
 
 /* This option is built in only, so the registered type outlives all keys. */

@@ -53,9 +53,11 @@ struct fscrypt_context {
 struct fscrypt_master_key {
 	struct fscrypt_key mk_secret;
 	struct rw_semaphore mk_secret_sem;
+	struct mutex mk_lifecycle_mutex; /* serialize add / remove / eviction */
 	refcount_t mk_refcount; /* one for the present secret, one per inode */
 	struct list_head mk_decrypted_inodes;
 	spinlock_t mk_decrypted_inodes_lock;
+	bool mk_eviction_epoch;
 };
 #endif
 
@@ -74,6 +76,7 @@ struct fscrypt_info {
 	struct key *ci_master_key_owner;
 	struct list_head ci_master_key_link;
 	struct inode *ci_inode;
+	bool ci_eviction_epoch;
 #endif
 };
 
@@ -85,6 +88,14 @@ int fscrypt_add_master_key_v1(struct super_block *, const u8 *,
 bool fscrypt_publish_master_key(struct inode *, struct fscrypt_info *,
 				struct key *);
 void fscrypt_put_master_key(struct fscrypt_info *);
+int fscrypt_remove_master_key_v1(struct super_block *, const u8 *, bool *);
+enum fscrypt_v1_key_status {
+	FSCRYPT_V1_KEY_ABSENT,
+	FSCRYPT_V1_KEY_PRESENT,
+	FSCRYPT_V1_KEY_INCOMPLETELY_REMOVED,
+};
+int fscrypt_get_master_key_status_v1(struct super_block *, const u8 *,
+				    enum fscrypt_v1_key_status *);
 #endif
 
 typedef enum {
