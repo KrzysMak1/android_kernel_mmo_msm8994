@@ -401,6 +401,9 @@ static int z_erofs_shifted_transform(const struct z_erofs_decompress_req *rq,
 int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 		       struct list_head *pagepool)
 {
+	/* The legacy Android12L profile admits one physical input block only. */
+	if (rq->inputsize > PAGE_SIZE)
+		return -EOPNOTSUPP;
 	if (rq->alg == Z_EROFS_COMPRESSION_SHIFTED)
 		return z_erofs_shifted_transform(rq, pagepool);
 	return z_erofs_decompress_generic(rq, pagepool);
