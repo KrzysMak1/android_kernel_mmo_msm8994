@@ -108,19 +108,19 @@ static struct x509_certificate *x509_cert_parse_common(const void *data,
 	ctx->data = (unsigned long)data;
 
 	/* Attempt to decode the certificate */
-	ret = asn1_ber_decoder(&x509_decoder, ctx, data, datalen);
+	ret = asn1_ber_decoder_exact(&x509_decoder, ctx, data, datalen);
 	if (ret < 0)
 		goto error_decode;
 
 	/* Decode the public key */
-	ret = asn1_ber_decoder(&x509_rsakey_decoder, ctx,
+	ret = asn1_ber_decoder_exact(&x509_rsakey_decoder, ctx,
 			       ctx->key, ctx->key_size);
 	if (ret < 0)
 		goto error_decode;
 
 	if (retain_raw) {
 		if (ctx->raw_akid) {
-			ret = asn1_ber_decoder(&x509_akid_decoder, ctx,
+			ret = asn1_ber_decoder_exact(&x509_akid_decoder, ctx,
 					       ctx->raw_akid, ctx->raw_akid_size);
 			if (ret < 0)
 				goto error_decode;

@@ -167,10 +167,10 @@ error:
  *  (3) The SET type (not the SET OF type) isn't really supported as tracking
  *	what members of the set have been seen is a pain.
  */
-int asn1_ber_decoder(const struct asn1_decoder *decoder,
-		     void *context,
-		     const unsigned char *data,
-		     size_t datalen)
+static int asn1_ber_decoder_common(const struct asn1_decoder *decoder,
+				    void *context,
+				    const unsigned char *data,
+				    size_t datalen, bool exact)
 {
 	const unsigned char *machine = decoder->machine;
 	const asn1_action_t *actions = decoder->actions;
@@ -246,7 +246,8 @@ next_op:
 
 			/* Determine whether the tag matched */
 			tmp = optag ^ tag;
-			tmp &= ~(optag & ASN1_CONS_BIT);
+			if (!exact)
+				tmp &= ~(optag & ASN1_CONS_BIT);
 			pr_debug("- match? %02x %02x %02x\n", tag, optag, tmp);
 			if (tmp != 0) {
 				/* All odd-numbered tags are MATCH_OR_SKIP. */
@@ -381,6 +382,8 @@ next_op:
 			       jsp, csp);
 			return -EBADMSG;
 		}
+		if (exact && unlikely(dp != datalen))
+			goto data_overrun_error;
 		return 0;
 
 	case ASN1_OP_END_SET:
@@ -518,4 +521,16 @@ error:
 		 errmsg, pc, dp, optag, tag, len);
 	return -EBADMSG;
 }
+int asn1_ber_decoder(const struct asn1_decoder *decoder, void *context,
+		     const unsigned char *data, size_t datalen)
+{
+	return asn1_ber_decoder_common(decoder, context, data, datalen, false);
+}
 EXPORT_SYMBOL_GPL(asn1_ber_decoder);
+
+int asn1_ber_decoder_exact(const struct asn1_decoder *decoder, void *context,
+			   const unsigned char *data, size_t datalen)
+{
+	return asn1_ber_decoder_common(decoder, context, data, datalen, true);
+}
+EXPORT_SYMBOL_GPL(asn1_ber_decoder_exact);

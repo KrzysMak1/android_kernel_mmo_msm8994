@@ -173,7 +173,7 @@ int rsa_get_qinv(void *context, size_t hdrlen, unsigned char tag,
 int rsa_parse_pub_key(struct rsa_key *rsa_key, const void *key,
 		      unsigned int key_len)
 {
-	return asn1_ber_decoder(&rsapubkey_decoder, rsa_key, key, key_len);
+	return asn1_ber_decoder_exact(&rsapubkey_decoder, rsa_key, key, key_len);
 }
 EXPORT_SYMBOL_GPL(rsa_parse_pub_key);
 
@@ -192,6 +192,6 @@ EXPORT_SYMBOL_GPL(rsa_parse_pub_key);
 int rsa_parse_priv_key(struct rsa_key *rsa_key, const void *key,
 		       unsigned int key_len)
 {
-	return asn1_ber_decoder(&rsaprivkey_decoder, rsa_key, key, key_len);
+	return asn1_ber_decoder_exact(&rsaprivkey_decoder, rsa_key, key, key_len);
 }
 EXPORT_SYMBOL_GPL(rsa_parse_priv_key);

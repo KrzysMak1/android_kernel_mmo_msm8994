@@ -116,7 +116,7 @@ struct pkcs7_raw_message *pkcs7_raw_parse_message(const void *data, size_t datal
 	ctx->ppcert = &ctx->msg->certs;
 	ctx->ppsinfo = &ctx->msg->signed_infos;
 
-	ret = asn1_ber_decoder(&pkcs7_raw_decoder, ctx, data, datalen);
+	ret = asn1_ber_decoder_exact(&pkcs7_raw_decoder, ctx, data, datalen);
 	if (ret < 0) {
 		msg = ERR_PTR(ret);
 		goto out;

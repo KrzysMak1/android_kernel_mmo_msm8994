@@ -21,4 +21,11 @@ extern int asn1_ber_decoder(const struct asn1_decoder *decoder,
 			    const unsigned char *data,
 			    size_t datalen);
 
+/* Decode one exact supplied object: require the expected tag form and
+ * consume the whole input, preserving the legacy generic decoder API. */
+extern int asn1_ber_decoder_exact(const struct asn1_decoder *decoder,
+				 void *context,
+				 const unsigned char *data,
+				 size_t datalen);
+
 #endif /* _LINUX_ASN1_DECODER_H */
