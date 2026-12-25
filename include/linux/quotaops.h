@@ -44,6 +44,7 @@ void inode_sub_rsv_space(struct inode *inode, qsize_t number);
 void inode_reclaim_rsv_space(struct inode *inode, qsize_t number);
 
 void dquot_initialize(struct inode *inode);
+bool dquot_initialize_needed(struct inode *inode);
 void dquot_drop(struct inode *inode);
 struct dquot *dqget(struct super_block *sb, struct kqid qid);
 void dqput(struct dquot *dquot);
@@ -199,6 +200,11 @@ static inline int sb_has_quota_active(struct super_block *sb, int type)
 
 static inline void dquot_initialize(struct inode *inode)
 {
+}
+
+static inline bool dquot_initialize_needed(struct inode *inode)
+{
+	return false;
 }
 
 static inline void dquot_drop(struct inode *inode)
