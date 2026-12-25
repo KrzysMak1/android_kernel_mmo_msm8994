@@ -273,6 +273,38 @@ int f2fs_validate_hidden_project_quota_identity(struct f2fs_sb_info *sbi,
 						    identity);
 }
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_PROJECT_CLEAN
+/* Only the separately selected, unpublished exact Android project owner
+ * may install the complete validated identity before generic quota load. */
+int f2fs_prepare_hidden_project_quota_identity(struct f2fs_sb_info *sbi)
+{
+	struct super_block *sb = sbi->sb;
+	struct f2fs_hidden_quota_identity identity;
+	int err;
+
+	lockdep_assert_held(&sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (!sbi->raw_super || sb->s_root || (sb->s_flags & (MS_BORN | MS_ACTIVE)) ||
+	    !is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) ||
+	    !is_sbi_flag_set(sbi, SBI_EXTRA_ATTR_PROJECT_8B_SELECTED) ||
+	    !is_sbi_flag_set(sbi, SBI_POR_DOING) ||
+	    le32_to_cpu(sbi->raw_super->feature) != F2FS_ANDROID12L_PROJECT_FEATURES ||
+	    f2fs_extra_attr_profile_size(sbi,
+		le32_to_cpu(sbi->raw_super->feature)) !=
+		F2FS_EXTRA_ATTR_PROJECT_8B_SIZE)
+		return -EINVAL;
+
+	err = f2fs_validate_hidden_project_quota_identity(sbi, &identity);
+	if (err)
+		return err;
+	/* All three NAT-linked raw candidates succeeded; publish once. */
+	memcpy(sbi->hidden_quota_nid, identity.nids, sizeof(identity.nids));
+	sbi->hidden_quota_identity_mask = identity.mask;
+	f2fs_restore_hidden_quota_repair(sbi);
+	return 0;
+}
+#endif
+
 bool f2fs_is_hidden_quota_inode(struct f2fs_sb_info *sbi, unsigned long ino)
 {
 	int i;

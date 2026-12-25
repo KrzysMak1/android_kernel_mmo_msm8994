@@ -174,9 +174,15 @@ int start_gc_thread(struct f2fs_sb_info *sbi)
 #ifdef CONFIG_QUOTA
 int f2fs_prepare_gc_thread_locked(struct f2fs_sb_info *sbi)
 {
+	unsigned int required;
+
 	lockdep_assert_held(&sbi->sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
-	if (!f2fs_has_hidden_quota_identity(sbi) || sbi->gc_thread ||
+	required = f2fs_hidden_quota_required(sbi);
+	if (!required || sbi->gc_thread ||
+	    (required == F2FS_HIDDEN_PROJECT_QUOTA_MASK &&
+	     (f2fs_hidden_quota_provider_mask(sbi) != required ||
+	      !f2fs_hidden_quota_owner_all_active(sbi))) ||
 	    !test_opt(sbi, BG_GC) || f2fs_readonly(sbi->sb))
 		return -EINVAL;
 	return start_gc_thread_common(sbi, true);

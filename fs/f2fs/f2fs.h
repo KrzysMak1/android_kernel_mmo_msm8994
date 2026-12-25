@@ -125,6 +125,10 @@ struct f2fs_mount_info {
 #define F2FS_DEF_PROJID		0
 #define F2FS_FEATURE_QUOTA_INO	0x0080
 #define F2FS_FEATURE_VERITY	0x0400
+#define F2FS_ANDROID12L_PROJECT_FEATURES \
+	(F2FS_FEATURE_ENCRYPT | F2FS_FEATURE_EXTRA_ATTR | \
+	 F2FS_FEATURE_PRJQUOTA | F2FS_FEATURE_QUOTA_INO | \
+	 F2FS_FEATURE_VERITY)
 
 #define F2FS_HAS_FEATURE(sb, mask)					\
 	((F2FS_SB(sb)->raw_super->feature & cpu_to_le32(mask)) != 0)
@@ -2664,6 +2668,19 @@ static inline int f2fs_extra_attr_profile_size(struct f2fs_sb_info *sbi,
 }
 
 #ifdef CONFIG_QUOTA
+/* Immutable typed raw owner, usable before provider selection. */
+static inline unsigned int f2fs_hidden_quota_required(struct f2fs_sb_info *sbi)
+{
+	if (f2fs_has_hidden_quota_identity(sbi))
+		return F2FS_HIDDEN_QUOTA_MASK;
+	if (f2fs_has_project_hidden_quota_identity(sbi) && sbi->raw_super &&
+	    f2fs_extra_attr_profile_size(sbi,
+		le32_to_cpu(sbi->raw_super->feature)) ==
+		F2FS_EXTRA_ATTR_PROJECT_8B_SIZE)
+		return F2FS_HIDDEN_PROJECT_QUOTA_MASK;
+	return 0;
+}
+
 /* Selection remains independent of the raw project geometry and feature bit. */
 static inline bool f2fs_project_ops_selected(struct f2fs_sb_info *sbi)
 {
@@ -3162,6 +3179,9 @@ static inline struct inode *f2fs_iget_public(struct super_block *sb,
 int f2fs_prepare_hidden_quota_identity(struct f2fs_sb_info *sbi);
 int f2fs_validate_hidden_project_quota_identity(struct f2fs_sb_info *sbi,
 					struct f2fs_hidden_quota_identity *identity);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_PROJECT_CLEAN
+int f2fs_prepare_hidden_project_quota_identity(struct f2fs_sb_info *sbi);
+#endif
 struct inode *f2fs_get_hidden_quota_inode(struct f2fs_sb_info *sbi, int type);
 #endif
 struct inode *f2fs_iget_retry(struct super_block *sb, unsigned long ino);

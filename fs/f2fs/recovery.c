@@ -490,7 +490,7 @@ int f2fs_check_hidden_clean_por_locked(struct f2fs_sb_info *sbi)
 
 	lockdep_assert_held(&sb->s_umount);
 	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
-	if (!f2fs_has_hidden_quota_identity(sbi) || !sbi->ckpt ||
+	if (!f2fs_hidden_quota_required(sbi) || !sbi->ckpt ||
 			!SM_I(sbi) || !NM_I(sbi) ||
 			!SM_I(sbi)->curseg_array || !FREE_I(sbi) ||
 			IS_ERR_OR_NULL(sbi->node_inode) ||
@@ -517,6 +517,7 @@ int f2fs_check_hidden_clean_por_locked(struct f2fs_sb_info *sbi)
 		return -EBUSY;
 	mutex_lock(&dqopt->dqonoff_mutex);
 	if (sb->dq_op == &f2fs_hidden_quota_operations ||
+			sb->dq_op == &f2fs_hidden_project_quota_operations ||
 			(dqopt->flags & DQUOT_QUOTA_SYS_FILE))
 		goto unlock_quota;
 	for (i = 0; i < MAXQUOTAS; i++)
