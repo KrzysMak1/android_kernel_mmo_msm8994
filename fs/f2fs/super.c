@@ -924,6 +924,24 @@ static void default_options(struct f2fs_sb_info *sbi)
 }
 
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+/* Identity is immutable under s_umount. Live mode changes are limited to
+ * the already selected clean owner and its exact typed provider. */
+static unsigned int f2fs_hidden_live_required(struct f2fs_sb_info *sbi)
+{
+	unsigned int required = f2fs_hidden_quota_required(sbi);
+
+	if (!is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) ||
+	    required != f2fs_hidden_quota_provider_mask(sbi))
+		return 0;
+	if (required == F2FS_HIDDEN_QUOTA_MASK)
+		return required;
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_PROJECT_CLEAN
+	if (required == F2FS_HIDDEN_PROJECT_QUOTA_MASK)
+		return required;
+#endif
+	return 0;
+}
+
 static int f2fs_remount_hidden_selected(struct super_block *sb, int *flags, char *data);
 #endif
 
@@ -950,9 +968,7 @@ static int f2fs_remount(struct super_block *sb, int *flags, char *data)
 
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
 	if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED)) {
-		/* Project-clean initial/final ownership remains separate.
-		 * This live owner supports only the exact U/G provider. */
-		if (f2fs_hidden_quota_provider_mask(sbi) != F2FS_HIDDEN_QUOTA_MASK)
+		if (!f2fs_hidden_live_required(sbi))
 			return -EOPNOTSUPP;
 		return f2fs_remount_hidden_selected(sb, flags, data);
 	}
@@ -1961,6 +1977,61 @@ int f2fs_validate_project_quota_fresh_locked(struct f2fs_sb_info *sbi,
 	return 0;
 }
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_PROJECT_CLEAN
+/* The project initial-POR preflight remains a separate owner. Here the
+ * VFS and lifecycle writers already exclude new mutating users and the
+ * published project provider remains reserved with all slots unloaded. */
+static int f2fs_validate_project_quota_live_locked(struct f2fs_sb_info *sbi,
+			unsigned int limits, struct inode * const *held)
+{
+	struct super_block *sb = sbi->sb;
+	struct quota_info *dqopt = sb_dqopt(sb);
+	int type;
+
+	lockdep_assert_held(&sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	lockdep_assert_held(&dqopt->dqonoff_mutex);
+	if (!held || (limits & ~F2FS_HIDDEN_PROJECT_QUOTA_MASK) ||
+	    f2fs_hidden_quota_refs_mask(held) != F2FS_HIDDEN_PROJECT_QUOTA_MASK ||
+	    f2fs_hidden_live_required(sbi) != F2FS_HIDDEN_PROJECT_QUOTA_MASK ||
+	    !sbi->raw_super || !sbi->ckpt || !NM_I(sbi) || !SM_I(sbi) ||
+	    IS_ERR_OR_NULL(sbi->node_inode) || IS_ERR_OR_NULL(sbi->meta_inode) ||
+	    is_sbi_flag_set(sbi, SBI_POR_DOING) ||
+	    is_sbi_flag_set(sbi, SBI_IS_CLOSE) ||
+	    !sb->s_root || (sb->s_flags & (MS_BORN | MS_ACTIVE)) !=
+			(MS_BORN | MS_ACTIVE) ||
+	    sbi->hidden_mount_phase != F2FS_HIDDEN_MOUNT_RO_OPENING ||
+	    !sb->s_readonly_remount ||
+	    sb->dq_op != &f2fs_hidden_project_quota_operations ||
+	    sb->s_qcop != &f2fs_hidden_quotactl_ops ||
+	    !(dqopt->flags & DQUOT_QUOTA_SYS_FILE))
+		return -EINVAL;
+	if (f2fs_readonly(sb))
+		return -EROFS;
+	if (f2fs_cp_error(sbi) || is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
+	    is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG) ||
+	    f2fs_hidden_terminal_no_write(sbi))
+		return -EIO;
+	if (sbi->gc_thread || is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) ||
+	    is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) ||
+	    atomic_read(&sbi->hidden_quota_dirty_pages))
+		return -EBUSY;
+	for (type = 0; type < MAXQUOTAS; type++) {
+		if (!f2fs_hidden_quota_type_unloaded(sb, type))
+			return -EBUSY;
+		if (!(F2FS_HIDDEN_PROJECT_QUOTA_MASK & (1U << type)))
+			continue;
+		if (!f2fs_project_quota_load_inode(sbi, type, held[type]))
+			return -EIO;
+		if (get_dirty_pages(held[type]) ||
+		    mapping_tagged(held[type]->i_mapping, PAGECACHE_TAG_DIRTY) ||
+		    mapping_tagged(held[type]->i_mapping, PAGECACHE_TAG_WRITEBACK))
+			return -EBUSY;
+	}
+	return 0;
+}
+#endif
+
 /* A partially loaded transaction may only release its own V1 provider. */
 static bool f2fs_project_quota_active_inode(struct f2fs_sb_info *sbi,
 					    int type, struct inode *inode)
@@ -2060,7 +2131,7 @@ int f2fs_load_hidden_quotas_locked(struct f2fs_sb_info *sbi,
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
 	if (!por && is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED)) {
 		lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
-		if (required != F2FS_HIDDEN_QUOTA_MASK ||
+		if (required != f2fs_hidden_live_required(sbi) ||
 		    sbi->hidden_mount_phase != F2FS_HIDDEN_MOUNT_RO_OPENING ||
 		    !sb->s_readonly_remount)
 			return -EINVAL;
@@ -2113,9 +2184,17 @@ int f2fs_load_hidden_quotas_locked(struct f2fs_sb_info *sbi,
 	ret = f2fs_hidden_quota_fresh_state(sb, por, required);
 	if (!ret && required == F2FS_HIDDEN_PROJECT_QUOTA_MASK && por)
 		ret = f2fs_validate_project_quota_fresh_locked(sbi, limits, state->held);
-	if (!ret && required == F2FS_HIDDEN_PROJECT_QUOTA_MASK && !por &&
-	    f2fs_hidden_quota_provider_mask(sbi) != required)
+	if (!ret && required == F2FS_HIDDEN_PROJECT_QUOTA_MASK && !por) {
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_PROJECT_CLEAN
+		if (!quiesced)
+			ret = -EINVAL;
+		else
+			ret = f2fs_validate_project_quota_live_locked(sbi, limits,
+								 state->held);
+#else
 		ret = -EINVAL;
+#endif
+	}
 	if (!ret && sb->dq_op == &f2fs_quota_operations) {
 		dqopt->flags |= DQUOT_QUOTA_SYS_FILE;
 		sb->dq_op = required == F2FS_HIDDEN_PROJECT_QUOTA_MASK ?
@@ -3587,15 +3666,20 @@ static bool f2fs_hidden_live_active_refs(struct f2fs_sb_info *sbi,
 					struct inode **refs, unsigned int limits)
 {
 	struct super_block *sb = sbi->sb;
+	unsigned int required = f2fs_hidden_live_required(sbi);
 	int type;
 
-	if (!f2fs_hidden_quota_owner_all_active(sbi) ||
-	    f2fs_hidden_quota_refs_mask(refs) != F2FS_HIDDEN_QUOTA_MASK)
+	if (!required || (limits & ~required) ||
+	    !f2fs_hidden_quota_owner_all_active(sbi) ||
+	    f2fs_hidden_quota_refs_mask(refs) != required)
 		return false;
-	for (type = 0; type < F2FS_HIDDEN_QUOTA_TYPES; type++) {
-		struct inode *inode = f2fs_grab_active_hidden_quota_inode(sbi, type);
+	for (type = 0; type < MAXQUOTAS; type++) {
+		struct inode *inode;
 		bool valid;
 
+		if (!(required & (1U << type)))
+			continue;
+		inode = f2fs_grab_active_hidden_quota_inode(sbi, type);
 		if (IS_ERR_OR_NULL(inode))
 			return false;
 		valid = inode == refs[type] &&
@@ -3668,11 +3752,11 @@ static int f2fs_hidden_live_close_locked(struct f2fs_sb_info *sbi)
 	struct super_block *sb = sbi->sb;
 	struct inode **pins = sbi->hidden_mount_quota_inode;
 	struct inode *held[MAXQUOTAS] = { NULL };
-	unsigned int limits = 0;
+	unsigned int limits = 0, required = f2fs_hidden_live_required(sbi);
 	bool prior;
 	int type, ret;
 
-	if (sbi->hidden_mount_phase != F2FS_HIDDEN_MOUNT_RW_ACTIVE ||
+	if (!required || sbi->hidden_mount_phase != F2FS_HIDDEN_MOUNT_RW_ACTIVE ||
 	    !f2fs_hidden_live_active_refs(sbi, pins, sbi->hidden_mount_limit_mask) ||
 	    f2fs_cp_error(sbi) || is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR))
 		return -EIO;
@@ -3696,18 +3780,21 @@ static int f2fs_hidden_live_close_locked(struct f2fs_sb_info *sbi)
 	f2fs_hidden_live_wait_writes(sbi);
 	if (limits != sbi->hidden_mount_limit_mask ||
 	    !f2fs_hidden_final_unloaded(sbi) ||
-	    f2fs_hidden_quota_refs_mask(held) != F2FS_HIDDEN_QUOTA_MASK ||
+	    f2fs_hidden_quota_refs_mask(held) != required ||
 	    !f2fs_hidden_live_checkpoint_clean(sbi)) {
 		ret = -EIO;
 		goto retained;
 	}
-	for (type = 0; type < F2FS_HIDDEN_QUOTA_TYPES; type++)
+	for (type = 0; type < MAXQUOTAS; type++) {
+		if (!(required & (1U << type)))
+			continue;
 		if (held[type] != pins[type] || get_dirty_pages(held[type]) ||
 		    mapping_tagged(held[type]->i_mapping, PAGECACHE_TAG_DIRTY) ||
 		    mapping_tagged(held[type]->i_mapping, PAGECACHE_TAG_WRITEBACK)) {
 			ret = -EIO;
 			goto retained;
 		}
+	}
 
 	/* CP generated actual committed discard commands. Do not use the
 	 * dying-mount discard-entry destructor on a live filesystem. */
@@ -3748,7 +3835,7 @@ retained:
 	return ret;
 }
 
-/* Ordinary RO->RW first loads real selected U/G slots while all aliases
+/* Ordinary RO->RW first loads real selected typed slots while all aliases
  * remain write-held. Existing read I/O may proceed, but new raw writes
  * and background workers are explicitly gated by RO_OPENING. */
 static int f2fs_hidden_live_open_locked(struct f2fs_sb_info *sbi)
@@ -3758,9 +3845,11 @@ static int f2fs_hidden_live_open_locked(struct f2fs_sb_info *sbi)
 	struct inode **pins = sbi->hidden_mount_quota_inode;
 	unsigned long opts = sbi->hidden_mount_requested_opts;
 	unsigned long long version;
+	unsigned int required = f2fs_hidden_live_required(sbi);
 	int type, ret;
 
-	if (sbi->hidden_mount_phase != F2FS_HIDDEN_MOUNT_RO_INACTIVE ||
+	if (!required || (sbi->hidden_mount_limit_mask & ~required) ||
+	    sbi->hidden_mount_phase != F2FS_HIDDEN_MOUNT_RO_INACTIVE ||
 	    f2fs_hidden_quota_refs_mask(pins) || !f2fs_hidden_final_unloaded(sbi) ||
 	    !f2fs_hidden_live_checkpoint_clean(sbi) ||
 	    is_sbi_flag_set(sbi, SBI_NEED_SB_WRITE) || sbi->gc_thread ||
@@ -3785,8 +3874,8 @@ static int f2fs_hidden_live_open_locked(struct f2fs_sb_info *sbi)
 	ret = f2fs_load_hidden_quotas_locked(sbi, sbi->hidden_mount_limit_mask, &state);
 	if (ret)
 		goto retained;
-	if (state.por || state.required != F2FS_HIDDEN_QUOTA_MASK ||
-	    state.loaded != F2FS_HIDDEN_QUOTA_MASK ||
+	if (state.por || state.required != required ||
+	    state.loaded != required ||
 	    state.cp_version != version ||
 	    !f2fs_hidden_live_active_refs(sbi, state.held, sbi->hidden_mount_limit_mask)) {
 		ret = -EIO;
@@ -3841,7 +3930,9 @@ static int f2fs_remount_hidden_selected(struct super_block *sb, int *flags, char
 		return -EOPNOTSUPP;
 	if (!down_write_trylock(&sbi->hidden_quota_lifecycle_sem))
 		return -EAGAIN;
-	if (!f2fs_hidden_final_pair(sbi) || !(sb->s_flags & MS_ACTIVE) ||
+	if (!f2fs_hidden_live_required(sbi) || !f2fs_hidden_final_pair(sbi) ||
+	    !sb->s_root || (sb->s_flags & (MS_BORN | MS_ACTIVE)) !=
+			(MS_BORN | MS_ACTIVE) ||
 	    is_sbi_flag_set(sbi, SBI_POR_DOING) ||
 	    is_sbi_flag_set(sbi, SBI_IS_CLOSE) ||
 	    f2fs_hidden_terminal_no_write(sbi) || !SM_I(sbi)->fcc_info) {
