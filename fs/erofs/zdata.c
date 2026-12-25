@@ -905,12 +905,8 @@ static void z_erofs_decompress_kickoff(struct z_erofs_decompressqueue *io,
 
 	/* wake up the caller thread for sync decompression */
 	if (sync) {
-		unsigned long flags;
-
-		spin_lock_irqsave(&io->u.wait.lock, flags);
 		if (!atomic_add_return(bios, &io->pending_bios))
-			wake_up_locked(&io->u.wait);
-		spin_unlock_irqrestore(&io->u.wait.lock, flags);
+			complete(&io->u.done);
 		return;
 	}
 
@@ -1357,7 +1353,7 @@ jobqueue_init(struct super_block *sb,
 	} else {
 fg_out:
 		q = fgq;
-		init_waitqueue_head(&fgq->u.wait);
+		init_completion(&fgq->u.done);
 		atomic_set(&fgq->pending_bios, 0);
 	}
 	q->sb = sb;
@@ -1501,24 +1497,6 @@ submit_bio_retry:
 	z_erofs_decompress_kickoff(q[JQ_SUBMIT], *force_fg, nr_bios);
 }
 
-/* Linux 3.10 has wait_event() but no io_wait_event(). */
-static void z_erofs_wait_pending_bios(struct z_erofs_decompressqueue *io)
-{
-	DEFINE_WAIT(wait);
-
-	might_sleep();
-	if (!atomic_read(&io->pending_bios))
-		return;
-
-	for (;;) {
-		prepare_to_wait(&io->u.wait, &wait, TASK_UNINTERRUPTIBLE);
-		if (!atomic_read(&io->pending_bios))
-			break;
-		io_schedule();
-	}
-	finish_wait(&io->u.wait, &wait);
-}
-
 static void z_erofs_runqueue(struct super_block *sb,
 			     struct z_erofs_decompress_frontend *f,
 			     struct list_head *pagepool, bool force_fg)
@@ -1536,7 +1514,7 @@ static void z_erofs_runqueue(struct super_block *sb,
 		return;
 
 	/* wait until all bios are completed */
-	z_erofs_wait_pending_bios(&io[JQ_SUBMIT]);
+	wait_for_completion_io(&io[JQ_SUBMIT].u.done);
 
 	/* handle synchronous decompress queue in the caller context */
 	z_erofs_decompress_queue(&io[JQ_SUBMIT], pagepool);
