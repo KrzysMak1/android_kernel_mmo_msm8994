@@ -56,4 +56,13 @@ struct pkcs7_raw_message {
 struct pkcs7_raw_message *pkcs7_raw_parse_message(const void *data, size_t datalen);
 void pkcs7_raw_free_message(struct pkcs7_raw_message *msg);
 
+/*
+ * Compare every signature with its uniquely identified embedded RSA key,
+ * over the caller supplied detached content.  The caller must retain the
+ * original encoded message and detached content unchanged until return.
+ * A zero result is a cryptographic comparison only: never a trust decision.
+ */
+int pkcs7_raw_verify_detached_signatures(const struct pkcs7_raw_message *msg,
+				       const void *data, size_t datalen);
+
 #endif

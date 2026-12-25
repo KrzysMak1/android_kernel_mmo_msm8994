@@ -34,3 +34,5 @@ pkcs7_raw-y := pkcs7_raw-asn1.o pkcs7_raw_parser.o
 $(obj)/pkcs7_raw_parser.o: $(obj)/pkcs7_raw-asn1.h
 $(obj)/pkcs7_raw-asn1.o: $(obj)/pkcs7_raw-asn1.c $(obj)/pkcs7_raw-asn1.h
 clean-files += pkcs7_raw-asn1.c pkcs7_raw-asn1.h
+
+obj-$(CONFIG_PKCS7_RAW_SIG_VERIFY) += pkcs7_raw_verify.o
