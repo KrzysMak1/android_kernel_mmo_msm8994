@@ -793,7 +793,11 @@ bool is_cma_pageblock(struct page *page)
 {
 	return get_pageblock_migratetype(page) == MIGRATE_CMA;
 }
+/* Required only by the optional F2FS fs-verity module's page allocator. */
+#if defined(CONFIG_FS_VERITY) && (defined(CONFIG_F2FS_FS) || \
+					defined(CONFIG_F2FS_FS_MODULE))
 EXPORT_SYMBOL_GPL(is_cma_pageblock);
+#endif
 /* Free whole pageblock and set it's migration type to MIGRATE_CMA. */
 void __init init_cma_reserved_pageblock(struct page *page)
 {
