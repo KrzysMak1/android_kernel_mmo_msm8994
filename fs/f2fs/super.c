@@ -687,11 +687,20 @@ int f2fs_sync_fs(struct super_block *sb, int sync)
 #ifdef CONFIG_QUOTA
 int f2fs_sync_fs(struct super_block *sb, int sync)
 {
-	return f2fs_sync_fs_common(sb, sync, false);
+	int err;
+
+	if (!sync || !f2fs_has_hidden_quota_identity(F2FS_SB(sb)))
+		return f2fs_sync_fs_common(sb, sync, false);
+	/* Own the complete sync before acquiring gc_mutex. */
+	if (!down_read_trylock(&sb->s_umount))
+		return -EAGAIN;
+	err = f2fs_sync_fs_common(sb, sync, true);
+	up_read(&sb->s_umount);
+	return err;
 }
 
-/* The VFS sync_fs callback and remount caller hold s_umount. */
-static int f2fs_sync_fs_locked(struct super_block *sb, int sync)
+/* The VFS sync_fs callback, remount and owned background sync hold s_umount. */
+int f2fs_sync_fs_locked(struct super_block *sb, int sync)
 {
 	return f2fs_sync_fs_common(sb, sync, true);
 }

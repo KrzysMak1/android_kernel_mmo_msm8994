@@ -472,7 +472,11 @@ int f2fs_write_inode(struct inode *inode, struct writeback_control *wbc)
 	 * during the urgent cleaning time when runing out of free sections.
 	 */
 	update_inode_page(inode);
-	if (wbc && wbc->nr_to_write)
+	if (wbc && wbc->nr_to_write
+#ifdef CONFIG_QUOTA
+			&& !f2fs_is_hidden_quota_file(inode)
+#endif
+			)
 		f2fs_balance_fs(sbi, true);
 	return 0;
 }
