@@ -2786,10 +2786,11 @@ EXPORT_SYMBOL(dquot_enable_sysfile_checked);
 
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
 /*
- * Bounded live selected U/G owner only. Existing admitted writable file
- * owners are excluded by the actual VFS all-alias recheck, and no new one
- * can be admitted before the VFS ends this transition. All subsequent
- * writable opens and modifications must initialize their dquots normally.
+ * Checked live V1 sysfile owner with actual project capability. Existing
+ * admitted writable file owners are excluded by the actual VFS all-alias
+ * recheck, and no new one can be admitted before the VFS ends this
+ * transition. Later writable opens and modifications must initialize their
+ * dquots normally.
  *
  * The old preattach scan treats any nonzero i_writecount as a writer,
  * including executable deny-write refs and transient open pre-admission.
@@ -2805,7 +2806,8 @@ int dquot_enable_sysfile_checked_quiesced(struct inode *inode, int type,
 	int ret;
 
 	if (format_id != QFMT_VFS_V1 ||
-	    (type != USRQUOTA && type != GRPQUOTA) ||
+	    (type != USRQUOTA && type != GRPQUOTA &&
+	     (type != PRJQUOTA || !sb->dq_op || !sb->dq_op->get_projid)) ||
 	    !(flags & DQUOT_USAGE_ENABLED) ||
 	    (flags & ~(DQUOT_USAGE_ENABLED | DQUOT_LIMITS_ENABLED)) ||
 	    !(sb->s_flags & MS_ACTIVE))
