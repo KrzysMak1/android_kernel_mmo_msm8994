@@ -3072,6 +3072,7 @@ int f2fs_off_hidden_quotas_locked(struct f2fs_sb_info *sbi,
 /* Caller-owned fresh-load transaction, retained through mount completion. */
 struct f2fs_hidden_quota_load_state {
 	struct inode *held[MAXQUOTAS];
+	unsigned int required;
 	unsigned int loaded;
 	bool selected_here;
 	bool por;
