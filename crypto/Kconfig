@@ -119,12 +119,17 @@ config CRYPTO_RSA_RAW_TEST
 	default y if CRYPTO_RSA_RAW != n
 	select CRYPTO_AKCIPHER2 if CRYPTO_MANAGER2 = y
 
-# Dormant signature template; no selector until real self-tests are integrated.
+# Independent RSA signature provider; default-off until explicitly requested.
 config CRYPTO_RSA_SIG
-	tristate
+	tristate "RSA signature provider"
 	depends on CRYPTO_MANAGER
 	select CRYPTO_SIG
 	select CRYPTO_RSA_RAW
+	default n
+	help
+	  Provide the RSA signature template and its raw RSA child.
+	  Signature consumers which require tested providers must also
+	  require the crypto-manager self-test configuration.
 
 # The real testmgr must be able to reach SIG even for a module provider.
 config CRYPTO_RSA_SIG_TEST

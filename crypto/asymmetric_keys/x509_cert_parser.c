@@ -909,6 +909,21 @@ static u64 x509_raw_time_value(unsigned char tag, const u8 *v, size_t len)
 	return result * 100 + second;
 }
 
+/* The canonical CMS parser needs the same checked calendar ordering
+ * as the retained X.509 validity bounds. Keep the legacy struct tm path.
+ */
+int x509_decode_time_scalar(u64 *time, unsigned char tag,
+			     const void *value, size_t vlen)
+{
+	u64 t = x509_raw_time_value(tag, value, vlen);
+
+	if (!t)
+		return -EBADMSG;
+	*time = t;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(x509_decode_time_scalar);
+
 /*
  * Record a certificate time.
  */

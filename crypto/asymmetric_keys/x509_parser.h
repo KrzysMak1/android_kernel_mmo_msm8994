@@ -13,6 +13,8 @@
 #include <keys/x509-raw-usage.h>
 
 struct asymmetric_key_id;
+int x509_decode_time_scalar(u64 *time, unsigned char tag,
+			     const void *value, size_t vlen);
 
 struct x509_certificate {
 	struct x509_certificate *next;
