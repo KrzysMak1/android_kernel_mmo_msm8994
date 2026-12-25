@@ -923,6 +923,16 @@ static int f2fs_remount(struct super_block *sb, int *flags, char *data)
 	if (f2fs_readonly(sb) && (*flags & MS_RDONLY))
 		goto skip;
 
+	/* An initial RO mount has no flush controller. The direct flush
+	 * path also needs it, even when flush merging stays disabled.
+	 * Establish it before exposing RW to quota resume or GC.
+	 */
+	if (f2fs_readonly(sb) && !(*flags & MS_RDONLY)) {
+		err = f2fs_prepare_flush_cmd_control(sbi);
+		if (err)
+			goto restore_opts;
+	}
+
 	if (!f2fs_readonly(sb) && (*flags & MS_RDONLY)) {
 		err = dquot_suspend(sb, -1);
 		if (err < 0)
