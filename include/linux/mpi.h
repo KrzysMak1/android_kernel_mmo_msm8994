@@ -32,6 +32,8 @@
 
 #include <linux/types.h>
 
+struct scatterlist;
+
 /* DSI defines */
 
 #define SHA1_DIGEST_LENGTH   20
@@ -78,11 +80,14 @@ void mpi_swap(MPI a, MPI b);
 MPI do_encode_md(const void *sha_buffer, unsigned nbits);
 MPI mpi_read_raw_data(const void *xbuffer, size_t nbytes);
 MPI mpi_read_from_buffer(const void *buffer, unsigned *ret_nread);
+MPI mpi_read_raw_from_sgl(struct scatterlist *sgl, unsigned int nbytes);
 int mpi_fromstr(MPI val, const char *str);
 u32 mpi_get_keyid(MPI a, u32 *keyid);
 void *mpi_get_buffer(MPI a, unsigned *nbytes, int *sign);
 void *mpi_get_secure_buffer(MPI a, unsigned *nbytes, int *sign);
 int mpi_set_buffer(MPI a, const void *buffer, unsigned nbytes, int sign);
+int mpi_write_to_sgl(MPI a, struct scatterlist *sgl, unsigned nbytes,
+		     int *sign);
 
 #define log_mpidump g10_log_mpidump
 
@@ -141,5 +146,17 @@ int mpi_rshift(MPI x, MPI a, unsigned n);
 
 /*-- mpi-inv.c --*/
 int mpi_invm(MPI x, MPI u, MPI v);
+
+/**
+ * mpi_get_size() - returns max size required to store the number
+ *
+ * @a:	A multi precision integer for which we want to allocate a buffer
+ *
+ * Return: size required to store the number
+ */
+static inline unsigned int mpi_get_size(MPI a)
+{
+	return a->nlimbs * BYTES_PER_MPI_LIMB;
+}
 
 #endif /*G10_MPI_H */
