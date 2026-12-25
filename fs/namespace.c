@@ -575,6 +575,30 @@ int sb_prepare_remount_rw(struct super_block *sb)
 }
 EXPORT_SYMBOL_GPL(sb_prepare_remount_rw);
 
+/*
+ * The VFS sets s_readonly_remount even on a forced RO transition, without
+ * checking open writers in that case. A filesystem that must finish an
+ * ordinary clean stop before losing RW must verify the actual writer
+ * exclusion, not infer it from that flag. Keep the existing transition
+ * flag intact on return; do_remount_sb2() still owns clearing it.
+ */
+int sb_recheck_remount_ro(struct super_block *sb)
+{
+	lockdep_assert_held(&sb->s_umount);
+	if (WARN_ON_ONCE(down_read_trylock(&sb->s_umount))) {
+		up_read(&sb->s_umount);
+		return -EINVAL;
+	}
+	if ((sb->s_flags & MS_RDONLY) || !(sb->s_flags & MS_BORN) ||
+			!sb->s_root)
+		return -EINVAL;
+	if (!sb->s_readonly_remount || sb->s_writers.frozen != SB_UNFROZEN)
+		return -EBUSY;
+
+	return sb_prepare_remount_writehold(sb, true);
+}
+EXPORT_SYMBOL_GPL(sb_recheck_remount_ro);
+
 static void free_vfsmnt(struct mount *mnt)
 {
 	kfree(mnt->mnt.data);
