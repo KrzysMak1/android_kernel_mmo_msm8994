@@ -2568,6 +2568,8 @@ int f2fs_drain_hidden_quota_inode_locked(struct f2fs_sb_info *sbi, int type,
 						struct inode *inode);
 int f2fs_off_hidden_quota_locked(struct f2fs_sb_info *sbi, int type,
 						struct inode **held);
+int f2fs_off_hidden_quotas_locked(struct f2fs_sb_info *sbi,
+			struct inode **held, unsigned int *limits, int reason);
 struct inode *f2fs_grab_active_hidden_quota_inode(struct f2fs_sb_info *sbi,
 						int type);
 #endif
