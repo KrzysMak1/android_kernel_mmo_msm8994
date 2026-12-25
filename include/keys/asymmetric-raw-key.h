@@ -1,0 +1,43 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef _KEYS_ASYMMETRIC_RAW_KEY_H
+#define _KEYS_ASYMMETRIC_RAW_KEY_H
+
+#include <linux/key.h>
+#include <keys/asymmetric-type.h>
+
+#ifdef CONFIG_X509_RAW_KEY_PAYLOAD
+
+enum x509_raw_key_id_type {
+	X509_RAW_KEY_ISSUER_SERIAL,
+	X509_RAW_KEY_SKID,
+};
+
+/*
+ * Kernel-only borrowed immutable data, pinned by the owned tagged key_ref.
+ * Initialize to zero before get/lookup, and call put once when finished.
+ * A successful permission/state check and identity match do not establish
+ * trust.  Recheck key_ref_validate_search() before later consumption.
+ * Revalidation uses the original trusted possession tag; it does not
+ * recompute attachment or possession after credential, task, or keyring
+ * topology changes.  Keep the view within the same legitimate possession
+ * context; release and reacquire via lookup if that context changes.
+ */
+struct x509_raw_key_view {
+	key_ref_t key_ref;
+	const u8 *rsa_der;
+	unsigned int rsa_der_size;
+	const struct asymmetric_key_id *id;
+	const struct asymmetric_key_id *skid;
+};
+
+/* The supplied key/keyring reference remains owned by the caller. */
+extern int x509_raw_key_get(key_ref_t key_ref,
+			   struct x509_raw_key_view *view);
+extern int x509_raw_key_lookup(key_ref_t keyring,
+			       enum x509_raw_key_id_type type,
+			       const struct asymmetric_key_id *id,
+			       struct x509_raw_key_view *view);
+extern void x509_raw_key_put(struct x509_raw_key_view *view);
+
+#endif /* CONFIG_X509_RAW_KEY_PAYLOAD */
+#endif /* _KEYS_ASYMMETRIC_RAW_KEY_H */
