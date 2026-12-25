@@ -825,10 +825,21 @@ next_step:
 				continue;
 			}
 
+#ifdef CONFIG_FS_VERITY
+			/* A metadata rollback must also exclude GC preread. */
+			if (!down_write_trylock(&F2FS_I(inode)->dio_rwsem[WRITE])) {
+				gc_list->skipped_rwsem = true;
+				iput(inode);
+				continue;
+			}
+#endif
 			start_bidx = start_bidx_of_node(nofs, inode);
 			data_page = get_read_data_page(inode,
 					start_bidx + ofs_in_node, REQ_RAHEAD,
 					true);
+#ifdef CONFIG_FS_VERITY
+			up_write(&F2FS_I(inode)->dio_rwsem[WRITE]);
+#endif
 			if (IS_ERR(data_page)) {
 				iput(inode);
 				continue;
@@ -846,10 +857,20 @@ next_step:
 			bool locked = false;
 
 			if (S_ISREG(inode->i_mode)) {
+#ifdef CONFIG_FS_VERITY
+				if (!down_write_trylock(&fi->dio_rwsem[READ])) {
+					gc_list->skipped_rwsem = true;
+					continue;
+				}
+#else
 				if (!down_write_trylock(&fi->dio_rwsem[READ]))
 					continue;
+#endif
 				if (!down_write_trylock(
 						&fi->dio_rwsem[WRITE])) {
+#ifdef CONFIG_FS_VERITY
+					gc_list->skipped_rwsem = true;
+#endif
 					up_write(&fi->dio_rwsem[READ]);
 					continue;
 				}
@@ -974,6 +995,9 @@ int f2fs_gc(struct f2fs_sb_info *sbi, bool sync,
 	int ret;
 	struct cp_control cpc;
 	unsigned int init_segno = segno;
+#ifdef CONFIG_FS_VERITY
+	u64 round = 0, skipped_round = 0;
+#endif
 	struct gc_inode_list gc_list = {
 		.ilist = LIST_HEAD_INIT(gc_list.ilist),
 		.iroot = RADIX_TREE_INIT(GFP_NOFS),
@@ -981,6 +1005,9 @@ int f2fs_gc(struct f2fs_sb_info *sbi, bool sync,
 
 	cpc.reason = __get_cp_reason(sbi);
 gc_more:
+#ifdef CONFIG_FS_VERITY
+	gc_list.skipped_rwsem = false;
+#endif
 	if (unlikely(!(sbi->sb->s_flags & MS_ACTIVE))) {
 		ret = -EINVAL;
 		goto stop;
@@ -1017,13 +1044,27 @@ gc_more:
 			gc_type == FG_GC)
 		sec_freed++;
 
+#ifdef CONFIG_FS_VERITY
+	if (gc_type == FG_GC) {
+		round++;
+		if (gc_list.skipped_rwsem)
+			skipped_round++;
+	}
+#endif
 	if (gc_type == FG_GC)
 		sbi->cur_victim_sec = NULL_SEGNO;
 
 	if (!sync) {
 		if (has_not_enough_free_secs(sbi, sec_freed, 0)) {
-			segno = NULL_SEGNO;
-			goto gc_more;
+#ifdef CONFIG_FS_VERITY
+			if (gc_type != FG_GC ||
+				f2fs_gc_retry_after_lock_skip(round, skipped_round)) {
+#endif
+				segno = NULL_SEGNO;
+				goto gc_more;
+#ifdef CONFIG_FS_VERITY
+			}
+#endif
 		}
 
 		if (gc_type == FG_GC)

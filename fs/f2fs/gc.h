@@ -38,7 +38,27 @@ struct f2fs_gc_kthread {
 struct gc_inode_list {
 	struct list_head ilist;
 	struct radix_tree_root iroot;
+#ifdef CONFIG_FS_VERITY
+	/* Reset for each victim round; the list is local to one GC call. */
+	bool skipped_rwsem;
+#endif
 };
+
+#ifdef CONFIG_FS_VERITY
+#define MAX_SKIP_GC_COUNT	16
+
+/*
+ * A future metadata owner uses the GC WRITE semaphore for exclusion.
+ * Bound repeated lock-contended foreground retries so that gc_mutex can
+ * be released and the owner can make progress.  Older GC has no atomic
+ * skip counters; do not infer atomic-file state or revoke its pages.
+ */
+static inline bool f2fs_gc_retry_after_lock_skip(u64 round, u64 skipped_round)
+{
+	return skipped_round <= MAX_SKIP_GC_COUNT ||
+		skipped_round < round - skipped_round;
+}
+#endif
 
 /*
  * inline functions
