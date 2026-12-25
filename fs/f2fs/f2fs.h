@@ -2406,6 +2406,36 @@ static inline int f2fs_raw_extra_isize(const struct f2fs_inode *ri,
 	return expected;
 }
 
+/* A logged inode must use the same immutable direct-address geometry. */
+static inline int f2fs_recover_extra_geometry(struct inode *inode,
+					      const struct f2fs_inode *ri)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	int extra = f2fs_raw_extra_isize(ri, f2fs_extra_attr_profile_size(sbi,
+					le32_to_cpu(sbi->raw_super->feature)));
+
+	if (extra < 0)
+		return extra;
+	if (extra != F2FS_I(inode)->i_extra_isize ||
+	    (extra && !!(ri->i_inline & F2FS_INLINE_XATTR) !=
+		      !!is_inode_flag_set(inode, FI_INLINE_XATTR)))
+		return -EINVAL;
+	return 0;
+}
+
+/* The replay destination is zeroed and not yet a published inode owner. */
+static inline void f2fs_recover_new_extra_geometry(struct f2fs_inode *dst,
+						 const struct f2fs_inode *src,
+						 int extra)
+{
+	dst->i_inline = src->i_inline & F2FS_INLINE_XATTR;
+	if (extra == F2FS_EXTRA_ATTR_4B_SIZE) {
+		dst->i_inline |= F2FS_EXTRA_ATTR;
+		dst->i_extra_isize = cpu_to_le16(extra);
+		dst->i_inline_xattr_size = 0;
+	}
+}
+
 static inline void get_inline_info(struct inode *inode, struct f2fs_inode *ri)
 {
 	struct f2fs_inode_info *fi = F2FS_I(inode);

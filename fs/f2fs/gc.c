@@ -557,6 +557,37 @@ block_t start_bidx_of_node(unsigned int node_ofs, struct inode *inode)
 	return bidx * ADDRS_PER_BLOCK + ADDRS_PER_INODE(inode);
 }
 
+/* GC has the locked raw node page but no live inode owner yet. */
+static int f2fs_gc_data_addr(struct f2fs_sb_info *sbi, struct page *page,
+			     unsigned int ofs, block_t *addr)
+{
+	struct f2fs_node *node = F2FS_NODE(page);
+	const struct f2fs_inode *ri = &node->i;
+	unsigned int direct;
+	int extra;
+
+	if (!IS_INODE(page)) {
+		if (!IS_DNODE(page) || f2fs_has_xattr_block(ofs_of_node(page)) ||
+		    ofs >= ADDRS_PER_BLOCK)
+			return -EINVAL;
+		*addr = le32_to_cpu(node->dn.addr[ofs]);
+		return 0;
+	}
+
+	extra = f2fs_raw_extra_isize(ri, f2fs_extra_attr_profile_size(sbi,
+					le32_to_cpu(sbi->raw_super->feature)));
+	if (extra < 0)
+		return extra;
+	extra /= sizeof(__le32);
+	direct = DEF_ADDRS_PER_INODE - extra;
+	if (ri->i_inline & F2FS_INLINE_XATTR)
+		direct -= F2FS_INLINE_XATTR_ADDRS;
+	if (ofs >= direct || ri->i_inline & (F2FS_INLINE_DATA | F2FS_INLINE_DENTRY))
+		return -EINVAL;
+	*addr = le32_to_cpu(ri->i_addr[extra + ofs]);
+	return 0;
+}
+
 static bool is_alive(struct f2fs_sb_info *sbi, struct f2fs_summary *sum,
 		struct node_info *dni, block_t blkaddr, unsigned int *nofs)
 {
@@ -564,6 +595,7 @@ static bool is_alive(struct f2fs_sb_info *sbi, struct f2fs_summary *sum,
 	nid_t nid;
 	unsigned int ofs_in_node;
 	block_t source_blkaddr;
+	int err;
 
 	nid = le32_to_cpu(sum->nid);
 	ofs_in_node = le16_to_cpu(sum->ofs_in_node);
@@ -582,8 +614,12 @@ static bool is_alive(struct f2fs_sb_info *sbi, struct f2fs_summary *sum,
 	}
 
 	*nofs = ofs_of_node(node_page);
-	source_blkaddr = datablock_addr(NULL, node_page, ofs_in_node);
+	err = f2fs_gc_data_addr(sbi, node_page, ofs_in_node, &source_blkaddr);
 	f2fs_put_page(node_page, 1);
+	if (err) {
+		set_sbi_flag(sbi, SBI_NEED_FSCK);
+		return false;
+	}
 
 	if (source_blkaddr != blkaddr)
 		return false;

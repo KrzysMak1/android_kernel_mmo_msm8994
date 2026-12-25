@@ -202,7 +202,10 @@ static int recover_inode(struct inode *inode, struct page *page)
 {
 	struct f2fs_inode *raw = F2FS_INODE(page);
 	char *name;
+	int extra_err = f2fs_recover_extra_geometry(inode, raw);
 
+	if (extra_err)
+		return extra_err;
 #ifdef CONFIG_QUOTA
 	if (f2fs_use_hidden_quota_accounting(inode)) {
 		struct iattr attr;
@@ -278,6 +281,14 @@ static int find_fsync_dnodes(struct f2fs_sb_info *sbi, struct list_head *head,
 		if (!is_fsync_dnode(page))
 			goto next;
 
+		if (IS_INODE(page)) {
+			err = f2fs_raw_extra_isize(F2FS_INODE(page),
+				f2fs_extra_attr_profile_size(sbi,
+					le32_to_cpu(sbi->raw_super->feature)));
+			if (err < 0)
+				break;
+			err = 0;
+		}
 		entry = get_fsync_inode(head, ino_of_node(page));
 		if (!entry) {
 			bool quota_inode = false;
@@ -450,6 +461,9 @@ static int do_recover_data(struct f2fs_sb_info *sbi, struct inode *inode,
 
 	/* step 1: recover xattr */
 	if (IS_INODE(page)) {
+		err = f2fs_recover_extra_geometry(inode, F2FS_INODE(page));
+		if (err)
+			goto out;
 		recover_inline_xattr(inode, page);
 	} else if (f2fs_has_xattr_block(ofs_of_node(page))) {
 		err = recover_xattr_data(inode, page, blkaddr);
