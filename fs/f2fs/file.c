@@ -467,6 +467,25 @@ static int f2fs_file_mmap(struct file *file, struct vm_area_struct *vma)
 	struct inode *inode = file_inode(file);
 	int err;
 
+	/* A read-only mapping can still allocate during inline conversion. */
+	if (f2fs_use_hidden_quota_accounting(inode) &&
+			f2fs_has_inline_data(inode)) {
+#ifdef CONFIG_QUOTA
+		/* readpage handles inline data; private COW cannot write the
+		 * backing file. A shared writable mapping still requires
+		 * the existing conversion and accounting.
+		 */
+		if (f2fs_hidden_quota_ro_inactive(F2FS_I_SB(inode)) &&
+			!(vma->vm_flags & VM_SHARED && vma->vm_flags & VM_MAYWRITE)) {
+			file_accessed(file);
+			vma->vm_ops = &f2fs_file_vm_ops;
+			return 0;
+		}
+#endif
+		err = f2fs_initialize_dquot(inode);
+		if (err)
+			return err;
+	}
 	/* we don't need to use inline_data strictly */
 	err = f2fs_convert_inline_inode(inode);
 	if (err)
@@ -510,6 +529,13 @@ static int f2fs_file_open(struct inode *inode, struct file *filp)
 		return -EPERM;
 	}
 	dput(dir);
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		int err = generic_file_open(inode, filp);
+
+		if (!err && (filp->f_mode & FMODE_WRITE))
+			err = f2fs_initialize_dquot(inode);
+		return err;
+	}
 	return dquot_file_open(inode, filp);
 }
 
@@ -676,6 +702,12 @@ int f2fs_truncate(struct inode *inode)
 		return -EIO;
 	}
 #endif
+	/* The drop_inode path can reach this before f2fs_evict_inode. */
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		err = f2fs_initialize_dquot(inode);
+		if (err)
+			return err;
+	}
 	/* we should check inline_data size */
 	if (!f2fs_may_inline_data(inode)) {
 		err = f2fs_convert_inline_inode(inode);
@@ -735,24 +767,51 @@ int f2fs_setattr(struct dentry *dentry, struct iattr *attr)
 	struct inode *inode = d_inode(dentry);
 	int err;
 	bool size_changed = false;
+	bool hidden = f2fs_use_hidden_quota_accounting(inode);
 
 	err = inode_change_ok(inode, attr);
 	if (err)
 		return err;
 
-	if (is_quota_modification(inode, attr))
-		dquot_initialize(inode);
+	/* Modern F2FS resolves the encryption prerequisite before the
+	 * checked owner transfer, so a failed preflight cannot persist
+	 * only the UID/GID part of a multiattribute request.
+	 */
+	if (hidden && (attr->ia_valid & ATTR_SIZE) &&
+			f2fs_encrypted_inode(inode)) {
+		err = fscrypt_get_encryption_info(inode);
+		if (err)
+			return err;
+		if (!fscrypt_has_encryption_key(inode))
+			return -ENOKEY;
+	}
+
+	if (is_quota_modification(inode, attr)) {
+		err = f2fs_initialize_dquot(inode);
+		if (err)
+			return err;
+	}
 	if ((attr->ia_valid & ATTR_UID &&
 		!uid_eq(attr->ia_uid, inode->i_uid)) ||
 		(attr->ia_valid & ATTR_GID &&
 		!gid_eq(attr->ia_gid, inode->i_gid))) {
-		err = dquot_transfer(inode, attr);
+		/* Hidden quota pointers and UID/GID must become persistent in
+		 * the same checkpoint operation.
+		 */
+#ifdef CONFIG_QUOTA
+		if (f2fs_use_hidden_quota_accounting(inode)) {
+			f2fs_lock_op(F2FS_I_SB(inode));
+			err = f2fs_transfer_hidden_quota(inode, attr);
+			f2fs_unlock_op(F2FS_I_SB(inode));
+		} else
+#endif
+			err = dquot_transfer(inode, attr);
 		if (err)
 			return err;
 	}
 
 	if (attr->ia_valid & ATTR_SIZE) {
-		if (f2fs_encrypted_inode(inode)) {
+		if (!hidden && f2fs_encrypted_inode(inode)) {
 			err = fscrypt_get_encryption_info(inode);
 			if (err)
 				return err;
@@ -1633,6 +1692,12 @@ static int f2fs_ioc_start_atomic_write(struct file *filp)
 	if (f2fs_is_atomic_file(inode))
 		goto out;
 
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		ret = f2fs_initialize_dquot(inode);
+		if (ret)
+			goto out;
+	}
+
 	ret = f2fs_convert_inline_inode(inode);
 	if (ret)
 		goto out;
@@ -1679,6 +1744,12 @@ static int f2fs_ioc_commit_atomic_write(struct file *filp)
 	if (f2fs_is_volatile_file(inode))
 		goto err_out;
 
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		ret = f2fs_initialize_dquot(inode);
+		if (ret)
+			goto err_out;
+	}
+
 	if (f2fs_is_atomic_file(inode)) {
 		ret = commit_inmem_pages(inode);
 		if (ret)
@@ -1718,6 +1789,12 @@ static int f2fs_ioc_start_volatile_write(struct file *filp)
 	if (f2fs_is_volatile_file(inode))
 		goto out;
 
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		ret = f2fs_initialize_dquot(inode);
+		if (ret)
+			goto out;
+	}
+
 	ret = f2fs_convert_inline_inode(inode);
 	if (ret)
 		goto out;
@@ -1750,6 +1827,12 @@ static int f2fs_ioc_release_volatile_write(struct file *filp)
 	if (!f2fs_is_volatile_file(inode))
 		goto out;
 
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		ret = f2fs_initialize_dquot(inode);
+		if (ret)
+			goto out;
+	}
+
 	if (!f2fs_is_first_block_written(inode)) {
 		ret = truncate_partial_data_page(inode, 0, true);
 		goto out;
@@ -1776,6 +1859,13 @@ static int f2fs_ioc_abort_volatile_write(struct file *filp)
 
 	inode_lock(inode);
 
+	if (f2fs_use_hidden_quota_accounting(inode) &&
+		(f2fs_is_atomic_file(inode) || f2fs_is_volatile_file(inode))) {
+		ret = f2fs_initialize_dquot(inode);
+		if (ret)
+			goto out;
+	}
+
 	if (f2fs_is_atomic_file(inode))
 		drop_inmem_pages(inode);
 	if (f2fs_is_volatile_file(inode)) {
@@ -1784,6 +1874,7 @@ static int f2fs_ioc_abort_volatile_write(struct file *filp)
 		ret = f2fs_do_sync_file(filp, 0, LLONG_MAX, 0, true);
 	}
 
+out:
 	inode_unlock(inode);
 
 	mnt_drop_write_file(filp);
@@ -2059,6 +2150,12 @@ static int f2fs_defragment_range(struct f2fs_sb_info *sbi,
 
 	inode_lock(inode);
 
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		err = f2fs_initialize_dquot(inode);
+		if (err)
+			goto out;
+	}
+
 	/* writeback all dirty pages in the range */
 	err = filemap_write_and_wait_range(inode->i_mapping, range->start,
 						range->start + range->len - 1);
@@ -2280,6 +2377,17 @@ static int f2fs_move_file_range(struct file *file_in, loff_t pos_in,
 			!IS_ALIGNED(pos_in + len, F2FS_BLKSIZE) ||
 			!IS_ALIGNED(pos_out, F2FS_BLKSIZE))
 		goto out_unlock;
+
+	if (f2fs_use_hidden_quota_accounting(src)) {
+		ret = f2fs_initialize_dquot(src);
+		if (ret)
+			goto out_unlock;
+		if (src != dst) {
+			ret = f2fs_initialize_dquot(dst);
+			if (ret)
+				goto out_unlock;
+		}
+	}
 
 	ret = f2fs_convert_inline_inode(src);
 	if (ret)

@@ -1484,6 +1484,55 @@ static inline bool f2fs_hidden_quota_cp_enabled(struct f2fs_sb_info *sbi)
 		f2fs_has_hidden_quota_identity(sbi);
 }
 
+/* Ordinary namespace/IO callers own the inode and mount writer (or
+ * the lifecycle reader where needed); POR owns the exclusive mount.
+ * Never use checked accounting while changing the selected quota tables.
+ */
+static inline bool f2fs_use_hidden_quota_accounting(struct inode *inode)
+{
+	return f2fs_hidden_quota_cp_enabled(F2FS_I_SB(inode));
+}
+
+static inline bool f2fs_hidden_quota_ro_inactive(struct f2fs_sb_info *sbi)
+{
+	struct super_block *sb = sbi->sb;
+
+	return (sb->s_flags & MS_RDONLY) &&
+		!is_sbi_flag_set(sbi, SBI_POR_DOING) &&
+		!sb_has_quota_active(sb, USRQUOTA) &&
+		!sb_has_quota_active(sb, GRPQUOTA);
+}
+
+static inline int f2fs_hidden_dquot_initialize(struct inode *inode)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	bool user_active, group_active;
+	int err;
+
+	if (IS_NOQUOTA(inode))
+		return 0;
+	user_active = sb_has_quota_active(inode->i_sb, USRQUOTA);
+	group_active = sb_has_quota_active(inode->i_sb, GRPQUOTA);
+
+	/* Selected hidden mode remains reserved after a clean RO stop.
+	 * No permission to mutate, but inactivity alone is not corruption.
+	 * POR and partial-active states still require checked accounting.
+	 */
+	if (!user_active && !group_active &&
+		f2fs_hidden_quota_ro_inactive(sbi))
+		return -EROFS;
+	if (!user_active || !group_active)
+		err = -EIO;
+	else {
+		err = dquot_initialize_checked(inode);
+		if (!err && dquot_initialize_needed(inode))
+			err = -EIO;
+	}
+	if (err)
+		f2fs_hidden_quota_mark_repair(sbi);
+	return err;
+}
+
 static inline bool f2fs_hidden_quota_cp_pending(struct f2fs_sb_info *sbi)
 {
 	if (!f2fs_has_hidden_quota_identity(sbi))
@@ -1529,6 +1578,31 @@ static inline void f2fs_redirty_hidden_quota(struct f2fs_sb_info *sbi)
 	if (f2fs_hidden_quota_cp_pending(sbi))
 		set_sbi_flag(sbi, SBI_IS_DIRTY);
 }
+#endif
+
+#ifndef CONFIG_QUOTA
+static inline bool f2fs_use_hidden_quota_accounting(struct inode *inode)
+{
+	return false;
+}
+#endif
+
+/* Preserve the legacy void initializer on non-hidden filesystems. */
+static inline int f2fs_initialize_dquot(struct inode *inode)
+{
+#ifdef CONFIG_QUOTA
+	if (f2fs_use_hidden_quota_accounting(inode))
+		return f2fs_hidden_dquot_initialize(inode);
+#endif
+	dquot_initialize(inode);
+	return 0;
+}
+
+/* Source-only ownership transfer helper. The caller has initialized checked
+ * dquots before acquiring cp_rwsem and owns the inode mutation.
+ */
+#ifdef CONFIG_QUOTA
+int f2fs_transfer_hidden_quota(struct inode *inode, struct iattr *attr);
 #endif
 
 static inline void disable_nat_bits(struct f2fs_sb_info *sbi, bool lock)
@@ -1852,8 +1926,14 @@ static inline int inc_valid_node_count(struct f2fs_sb_info *sbi,
 	block_t	valid_block_count;
 	unsigned int valid_node_count;
 	bool quota = inode && !is_inode;
+	bool hidden_inode_charge = inode && is_inode &&
+			f2fs_use_hidden_quota_accounting(inode);
 
-	if (quota) {
+	if (hidden_inode_charge) {
+		int ret = dquot_alloc_inode(inode);
+		if (ret)
+			return ret;
+	} else if (quota) {
 		int ret = dquot_reserve_block(inode, 1);
 		if (ret)
 			return ret;
@@ -1889,7 +1969,9 @@ static inline int inc_valid_node_count(struct f2fs_sb_info *sbi,
 	return 0;
 
 enospc:
-	if (quota)
+	if (hidden_inode_charge)
+		dquot_free_inode(inode);
+	else if (quota)
 		dquot_release_reservation_block(inode, 1);
 	return -ENOSPC;
 }
@@ -1908,7 +1990,9 @@ static inline void dec_valid_node_count(struct f2fs_sb_info *sbi,
 
 	spin_unlock(&sbi->stat_lock);
 
-	if (!is_inode)
+	if (is_inode && f2fs_use_hidden_quota_accounting(inode))
+		dquot_free_inode(inode);
+	else if (!is_inode)
 		f2fs_i_blocks_write(inode, 1, false, true);
 }
 
