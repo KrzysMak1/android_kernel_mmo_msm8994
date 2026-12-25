@@ -413,6 +413,8 @@ int x509_note_issuer(void *context, size_t hdrlen,
 	if (ctx->retain_raw) {
 		ctx->raw_issuer = value;
 		ctx->raw_issuer_size = vlen;
+		ctx->cert->raw_issuer_name = value;
+		ctx->cert->raw_issuer_name_size = vlen;
 	}
 	return x509_fabricate_name(ctx, hdrlen, tag, &ctx->cert->issuer, vlen);
 }
@@ -422,6 +424,10 @@ int x509_note_subject(void *context, size_t hdrlen,
 		      const void *value, size_t vlen)
 {
 	struct x509_parse_context *ctx = context;
+	if (ctx->retain_raw) {
+		ctx->cert->raw_subject_name = value;
+		ctx->cert->raw_subject_name_size = vlen;
+	}
 	return x509_fabricate_name(ctx, hdrlen, tag, &ctx->cert->subject, vlen);
 }
 

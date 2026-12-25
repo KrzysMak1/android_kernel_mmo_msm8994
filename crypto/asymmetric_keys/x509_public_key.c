@@ -115,6 +115,8 @@ struct x509_raw_key_payload {
 	unsigned int raw_key_size;
 	struct asymmetric_key_id *raw_id;
 	struct asymmetric_key_id *raw_skid;
+	u8 *raw_subject_name;
+	unsigned int raw_subject_name_size;
 };
 
 static void x509_raw_key_describe(const struct key *key, struct seq_file *m)
@@ -137,6 +139,7 @@ static void x509_raw_key_destroy(void *data)
 	kfree(payload->raw_key);
 	kfree(payload->raw_id);
 	kfree(payload->raw_skid);
+	kfree(payload->raw_subject_name);
 	public_key_destroy(&payload->legacy);
 }
 
@@ -184,6 +187,8 @@ int x509_raw_key_get(key_ref_t key_ref, struct x509_raw_key_view *view)
 	view->rsa_der_size = payload->raw_key_size;
 	view->id = payload->raw_id;
 	view->skid = payload->raw_skid;
+	view->subject_name = payload->raw_subject_name;
+	view->subject_name_size = payload->raw_subject_name_size;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(x509_raw_key_get);
@@ -301,12 +306,32 @@ static int x509_prepare_raw_payload(struct key_preparsed_payload *prep,
 	if (ret)
 		return ret;
 
+	/* Copy the original Name value while the certificate input is alive.
+	 * An empty subject is retained as absent for later issuer checks. */
+	if (cert->raw_subject_name_size && !cert->raw_subject_name)
+		return -EINVAL;
+	ret = x509_raw_charge_add(&charge, cert->raw_subject_name_size);
+	if (ret)
+		return ret;
+
 	payload = kzalloc(sizeof(*payload), GFP_KERNEL);
 	if (!payload)
 		return -ENOMEM;
 
+	if (cert->raw_subject_name_size) {
+		payload->raw_subject_name = kmemdup(cert->raw_subject_name,
+						  cert->raw_subject_name_size,
+						  GFP_KERNEL);
+		if (!payload->raw_subject_name) {
+			kfree(payload);
+			return -ENOMEM;
+		}
+		payload->raw_subject_name_size = cert->raw_subject_name_size;
+	}
+
 	/* Pin the parser module itself; its linkage pins the legacy subtype. */
 	if (!try_module_get(THIS_MODULE)) {
+		kfree(payload->raw_subject_name);
 		kfree(payload);
 		return -ENODEV;
 	}
