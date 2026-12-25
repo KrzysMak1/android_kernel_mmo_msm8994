@@ -35,22 +35,18 @@ int z_erofs_load_lz4_config(struct super_block *sb,
 	u16 distance;
 
 	if (lz4) {
-		if (size < sizeof(struct z_erofs_lz4_cfgs)) {
+		if (size != sizeof(struct z_erofs_lz4_cfgs)) {
 			erofs_err(sb, "invalid lz4 cfgs, size=%u", size);
 			return -EINVAL;
 		}
 		distance = le16_to_cpu(lz4->max_distance);
 
 		sbi->lz4.max_pclusterblks = le16_to_cpu(lz4->max_pclusterblks);
-		if (!sbi->lz4.max_pclusterblks) {
-			sbi->lz4.max_pclusterblks = 1;	/* reserved case */
-		} else if (sbi->lz4.max_pclusterblks >
-			   Z_EROFS_PCLUSTER_MAX_SIZE / EROFS_BLKSIZ) {
+		if (!sbi->lz4.max_pclusterblks ||
+		    sbi->lz4.max_pclusterblks > EROFS_LZ4_MAX_PCLUSTER_BLOCKS) {
 			erofs_err(sb, "too large lz4 pclusterblks %u",
 				  sbi->lz4.max_pclusterblks);
 			return -EINVAL;
-		} else if (sbi->lz4.max_pclusterblks >= 2) {
-			erofs_info(sb, "EXPERIMENTAL big pcluster feature in use. Use at your own risk!");
 		}
 	} else {
 		distance = le16_to_cpu(dsb->u1.lz4_max_distance);
@@ -211,7 +207,8 @@ static int z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq, u8 *out)
 			if (!(++inputmargin & ~PAGE_MASK))
 				break;
 
-		if (inputmargin >= rq->inputsize) {
+		/* The first physical block contains the start of the LZ4 stream. */
+		if (inputmargin >= PAGE_SIZE || inputmargin >= rq->inputsize) {
 			kunmap_atomic(headpage);
 			return -EIO;
 		}
@@ -401,8 +398,12 @@ static int z_erofs_shifted_transform(const struct z_erofs_decompress_req *rq,
 int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 		       struct list_head *pagepool)
 {
-	/* The legacy Android12L profile admits one physical input block only. */
-	if (rq->inputsize > PAGE_SIZE)
+	/* Multi-block compressed input has separate reserved pages. */
+	if (rq->inputsize > PAGE_SIZE &&
+	    (!IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER) ||
+	     rq->alg != Z_EROFS_COMPRESSION_LZ4 || rq->inplace_io ||
+	     rq->inputsize != 2 * PAGE_SIZE ||
+	     EROFS_SB(rq->sb)->lz4.max_pclusterblks < 2))
 		return -EOPNOTSUPP;
 	if (rq->alg == Z_EROFS_COMPRESSION_SHIFTED)
 		return z_erofs_shifted_transform(rq, pagepool);

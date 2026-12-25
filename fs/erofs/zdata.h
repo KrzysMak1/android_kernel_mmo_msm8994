@@ -70,10 +70,10 @@ struct z_erofs_pcluster {
 	unsigned char algorithmformat;
 
 #ifdef CONFIG_EROFS_FS_LEGACY_DONTALLOC
-	/* One ordinary page reserved for this active one-block submission.
-	 * Published before collection ownership; consumed by its sole picker.
+	/* One ordinary page per physical input slot, published before
+	 * collection ownership and consumed by the sole submission picker.
 	 */
-	struct page *legacy_reserve;
+	struct page *legacy_reserve[EROFS_LZ4_MAX_PCLUSTER_BLOCKS];
 #endif
 
 	/* A: compressed pages (can be cached or inplaced pages) */

@@ -77,6 +77,13 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 	}
 
 	vi->z_logical_clusterbits = LOG_BLOCK_SIZE + (h->h_clusterbits & 7);
+	if (erofs_sb_has_big_pcluster(EROFS_SB(sb)) &&
+	    (h->h_reserved1 || h->h_algorithmtype || h->h_clusterbits ||
+	     (vi->z_advise & ~(Z_EROFS_ADVISE_COMPACTED_2B |
+		Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2)))) {
+		err = -EOPNOTSUPP;
+		goto unmap_done;
+	}
 	if (!erofs_sb_has_big_pcluster(EROFS_SB(sb)) &&
 	    vi->z_advise & (Z_EROFS_ADVISE_BIG_PCLUSTER_1 |
 			    Z_EROFS_ADVISE_BIG_PCLUSTER_2)) {
@@ -311,7 +318,11 @@ static int unpack_compacted_index(struct z_erofs_maprecorder *m,
 		}
 	}
 	in += (vcnt << amortizedshift) - sizeof(__le32);
-	m->pblk = le32_to_cpu(*(__le32 *)in) + nblk;
+	base = le32_to_cpu(*(__le32 *)in);
+	if (erofs_sb_has_big_pcluster(EROFS_I_SB(m->inode)) &&
+	    base > U32_MAX - nblk)
+		return -EFSCORRUPTED;
+	m->pblk = base + nblk;
 	return 0;
 }
 
@@ -490,7 +501,10 @@ static int z_erofs_get_extent_compressedlen(struct z_erofs_maprecorder *m,
 		return -EFSCORRUPTED;
 	}
 out:
-	map->m_plen = m->compressedlcs << lclusterbits;
+	if (!m->compressedlcs || m->compressedlcs >
+	    EROFS_I_SB(m->inode)->lz4.max_pclusterblks)
+		return -EOPNOTSUPP;
+	map->m_plen = (u64)m->compressedlcs << lclusterbits;
 	return 0;
 err_bonus_cblkcnt:
 	erofs_err(m->inode->i_sb,
