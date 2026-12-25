@@ -2564,6 +2564,10 @@ int f2fs_sync_fs(struct super_block *sb, int sync);
 #ifdef CONFIG_QUOTA
 int f2fs_sync_hidden_quota_locked(struct f2fs_sb_info *sbi, int type);
 int f2fs_sync_hidden_quota_trylock(struct f2fs_sb_info *sbi, int type);
+int f2fs_drain_hidden_quota_inode_locked(struct f2fs_sb_info *sbi, int type,
+						struct inode *inode);
+int f2fs_off_hidden_quota_locked(struct f2fs_sb_info *sbi, int type,
+						struct inode **held);
 struct inode *f2fs_grab_active_hidden_quota_inode(struct f2fs_sb_info *sbi,
 						int type);
 #endif
