@@ -114,6 +114,7 @@ struct f2fs_mount_info {
 
 #define F2FS_FEATURE_ENCRYPT	0x0001
 #define F2FS_FEATURE_BLKZONED	0x0002
+#define F2FS_FEATURE_QUOTA_INO	0x0080
 
 #define F2FS_HAS_FEATURE(sb, mask)					\
 	((F2FS_SB(sb)->raw_super->feature & cpu_to_le32(mask)) != 0)
@@ -1165,6 +1166,10 @@ struct f2fs_sb_info {
 	/* For fault injection */
 #ifdef CONFIG_F2FS_FAULT_INJECTION
 	struct f2fs_fault_info fault_info;
+#endif
+#ifdef CONFIG_QUOTA
+	/* Validated once before recovery; zero for legacy mounts. */
+	nid_t hidden_quota_nid[MAXQUOTAS];
 #endif
 };
 
@@ -2342,6 +2347,11 @@ long f2fs_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
  */
 void f2fs_set_inode_flags(struct inode *inode);
 struct inode *f2fs_iget(struct super_block *sb, unsigned long ino);
+#ifdef CONFIG_QUOTA
+int f2fs_prepare_hidden_quota_identity(struct f2fs_sb_info *sbi);
+bool f2fs_is_hidden_quota_inode(struct f2fs_sb_info *sbi, unsigned long ino);
+struct inode *f2fs_get_hidden_quota_inode(struct f2fs_sb_info *sbi, int type);
+#endif
 struct inode *f2fs_iget_retry(struct super_block *sb, unsigned long ino);
 int try_to_free_nats(struct f2fs_sb_info *sbi, int nr_shrink);
 int update_inode(struct inode *inode, struct page *node_page);
