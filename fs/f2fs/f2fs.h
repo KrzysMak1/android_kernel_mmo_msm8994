@@ -2576,11 +2576,16 @@ struct f2fs_hidden_quota_load_state {
 	unsigned int loaded;
 	bool selected_here;
 	bool por;
+	bool started;
 	unsigned long long cp_version;
 };
 int f2fs_load_hidden_quotas_locked(struct f2fs_sb_info *sbi,
 			unsigned int limits, struct f2fs_hidden_quota_load_state *state);
 int f2fs_abort_hidden_quota_por_locked(struct f2fs_sb_info *sbi,
+				struct f2fs_hidden_quota_load_state *state);
+int f2fs_finish_hidden_quota_load_locked(struct f2fs_sb_info *sbi,
+				struct f2fs_hidden_quota_load_state *state);
+int f2fs_abort_hidden_quota_reopen_locked(struct f2fs_sb_info *sbi,
 				struct f2fs_hidden_quota_load_state *state);
 struct inode *f2fs_grab_active_hidden_quota_inode(struct f2fs_sb_info *sbi,
 						int type);
