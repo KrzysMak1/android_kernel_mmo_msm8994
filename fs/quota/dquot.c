@@ -614,7 +614,8 @@ out:
 EXPORT_SYMBOL(dquot_scan_active);
 
 /* Write all dquot structures to quota files */
-int dquot_writeback_dquots(struct super_block *sb, int type)
+static int dquot_writeback_dquots_common(struct super_block *sb, int type,
+					bool checked)
 {
 	struct list_head *dirty;
 	struct dquot *dquot;
@@ -655,14 +656,33 @@ int dquot_writeback_dquots(struct super_block *sb, int type)
 
 	for (cnt = 0; cnt < MAXQUOTAS; cnt++)
 		if ((cnt == type || type == -1) && sb_has_quota_active(sb, cnt)
-		    && info_dirty(&dqopt->info[cnt]))
-			sb->dq_op->write_info(sb, cnt);
+		    && info_dirty(&dqopt->info[cnt])) {
+			err = sb->dq_op->write_info(sb, cnt);
+			if (checked && !ret && err)
+				ret = err;
+		}
 	dqstats_inc(DQST_SYNCS);
 	mutex_unlock(&dqopt->dqonoff_mutex);
 
 	return ret;
 }
+
+int dquot_writeback_dquots(struct super_block *sb, int type)
+{
+	return dquot_writeback_dquots_common(sb, type, false);
+}
 EXPORT_SYMBOL(dquot_writeback_dquots);
+
+/*
+ * Like dquot_writeback_dquots(), but also report quota info write failures.
+ * This only writes the quota structures; the caller owns filesystem sync.
+ * Like the original helper, this takes dqonoff_mutex itself.
+ */
+int dquot_writeback_dquots_checked(struct super_block *sb, int type)
+{
+	return dquot_writeback_dquots_common(sb, type, true);
+}
+EXPORT_SYMBOL(dquot_writeback_dquots_checked);
 
 /* Write all dquot structures to disk and make them visible from userspace */
 int dquot_quota_sync(struct super_block *sb, int type)
