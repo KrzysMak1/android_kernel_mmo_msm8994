@@ -2394,6 +2394,7 @@ void write_meta_page(struct f2fs_sb_info *sbi, struct page *page)
 
 	set_page_writeback(page);
 	f2fs_submit_page_write(&fio);
+	stat_inc_meta_count(sbi, page->index);
 }
 
 void write_node_page(unsigned int nid, struct f2fs_io_info *fio)
