@@ -1726,11 +1726,15 @@ static const struct dquot_operations f2fs_quota_operations = {
 	.destroy_dquot	= dquot_destroy,
 };
 
+static const struct quotactl_ops f2fs_quotactl_ops;
+static const struct quotactl_ops f2fs_hidden_quotactl_ops;
+
 /* Caller holds dqonoff_mutex and exclusive s_umount. */
 static bool f2fs_hidden_quota_type_unloaded(struct super_block *sb, int type)
 {
 	return !sb_has_quota_loaded(sb, type) &&
-		!sb_has_quota_suspended(sb, type) && !sb_dqopt(sb)->files[type];
+		!sb_has_quota_suspended(sb, type) && !sb_dqopt(sb)->files[type] &&
+		!sb_dqopt(sb)->ops[type];
 }
 
 static int f2fs_hidden_quota_fresh_state(struct super_block *sb, bool por)
@@ -1743,9 +1747,11 @@ static int f2fs_hidden_quota_fresh_state(struct super_block *sb, bool por)
 			return -EBUSY;
 
 	if (sb->dq_op == &f2fs_quota_operations) {
-		if (dqopt->flags & DQUOT_QUOTA_SYS_FILE)
+		if (sb->s_qcop != &f2fs_quotactl_ops ||
+		    (dqopt->flags & DQUOT_QUOTA_SYS_FILE))
 			return -EINVAL;
 	} else if (por || sb->dq_op != &f2fs_hidden_quota_operations ||
+			sb->s_qcop != &f2fs_hidden_quotactl_ops ||
 			!(dqopt->flags & DQUOT_QUOTA_SYS_FILE)) {
 		return -EINVAL;
 	}
@@ -1846,6 +1852,7 @@ int f2fs_load_hidden_quotas_locked(struct f2fs_sb_info *sbi,
 	if (!ret && sb->dq_op == &f2fs_quota_operations) {
 		dqopt->flags |= DQUOT_QUOTA_SYS_FILE;
 		sb->dq_op = &f2fs_hidden_quota_operations;
+		sb->s_qcop = &f2fs_hidden_quotactl_ops;
 		state->selected_here = true;
 	}
 	mutex_unlock(&dqopt->dqonoff_mutex);
@@ -1901,9 +1908,11 @@ int f2fs_abort_hidden_quota_por_locked(struct f2fs_sb_info *sbi,
 	mutex_lock(&dqopt->dqonoff_mutex);
 	if (state->selected_here) {
 		if (sb->dq_op != &f2fs_hidden_quota_operations ||
+				sb->s_qcop != &f2fs_hidden_quotactl_ops ||
 				!(dqopt->flags & DQUOT_QUOTA_SYS_FILE))
 			ret = -EINVAL;
 	} else if (state->loaded || sb->dq_op != &f2fs_quota_operations ||
+				sb->s_qcop != &f2fs_quotactl_ops ||
 				(dqopt->flags & DQUOT_QUOTA_SYS_FILE)) {
 		ret = -EINVAL;
 	}
@@ -1982,6 +1991,7 @@ int f2fs_abort_hidden_quota_por_locked(struct f2fs_sb_info *sbi,
 	if (state->selected_here) {
 		dqopt->flags &= ~DQUOT_QUOTA_SYS_FILE;
 		sb->dq_op = &f2fs_quota_operations;
+		sb->s_qcop = &f2fs_quotactl_ops;
 		state->selected_here = false;
 	}
 	mutex_unlock(&dqopt->dqonoff_mutex);
@@ -2009,7 +2019,8 @@ int f2fs_finish_hidden_quota_load_locked(struct f2fs_sb_info *sbi,
 	lockdep_assert_held(&sb->s_umount);
 	if (!sb->s_root || state->por == !!(sb->s_flags & MS_BORN) ||
 			is_sbi_flag_set(sbi, SBI_POR_DOING) ||
-			f2fs_readonly(sb) || !f2fs_hidden_quota_cp_enabled(sbi))
+			f2fs_readonly(sb) || !f2fs_hidden_quota_cp_enabled(sbi) ||
+			sb->s_qcop != &f2fs_hidden_quotactl_ops)
 		return -EINVAL;
 	if (f2fs_cp_error(sbi) || is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
 			is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG))
@@ -2068,9 +2079,11 @@ int f2fs_abort_hidden_quota_reopen_locked(struct f2fs_sb_info *sbi,
 
 	mutex_lock(&dqopt->dqonoff_mutex);
 	hidden = f2fs_hidden_quota_cp_enabled(sbi);
-	if (hidden ? !(dqopt->flags & DQUOT_QUOTA_SYS_FILE) :
+	if (hidden ? (!(dqopt->flags & DQUOT_QUOTA_SYS_FILE) ||
+			  sb->s_qcop != &f2fs_hidden_quotactl_ops) :
 			(state->selected_here || state->loaded ||
 			 sb->dq_op != &f2fs_quota_operations ||
+			 sb->s_qcop != &f2fs_quotactl_ops ||
 			 (dqopt->flags & DQUOT_QUOTA_SYS_FILE)))
 		ret = -EINVAL;
 	for (cnt = 0; !ret && cnt < MAXQUOTAS; cnt++) {
@@ -2195,6 +2208,7 @@ int f2fs_abort_hidden_quota_reopen_locked(struct f2fs_sb_info *sbi,
 	if (state->selected_here) {
 		dqopt->flags &= ~DQUOT_QUOTA_SYS_FILE;
 		sb->dq_op = &f2fs_quota_operations;
+		sb->s_qcop = &f2fs_quotactl_ops;
 	}
 	mutex_unlock(&dqopt->dqonoff_mutex);
 	memset(state, 0, sizeof(*state));
@@ -2204,6 +2218,236 @@ out:
 	mutex_unlock(&sbi->gc_mutex);
 	return ret;
 }
+
+/*
+ * Hidden system-file quota controls. Ordinary external quota file callbacks
+ * must never be reached while the validated system-file owner is selected.
+ */
+static int f2fs_hidden_qcop_state(struct f2fs_sb_info *sbi, int type,
+				 bool write)
+{
+	struct super_block *sb = sbi->sb;
+
+	if (type != -1 && !f2fs_hidden_quota_type_supported(type))
+		return -EINVAL;
+	if (!f2fs_hidden_quota_cp_enabled(sbi) ||
+	    sb->s_qcop != &f2fs_hidden_quotactl_ops)
+		return -EINVAL;
+	if (is_sbi_flag_set(sbi, SBI_POR_DOING))
+		return -EAGAIN;
+	if (f2fs_cp_error(sbi) || is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR))
+		return -EIO;
+	if (!f2fs_hidden_quota_all_active(sb))
+		return -ESRCH;
+	if (write && f2fs_readonly(sb))
+		return -EROFS;
+	return 0;
+}
+
+/* Q_QUOTAON/OFF already own s_umount exclusively via quotactl. */
+static int f2fs_hidden_quota_limits(struct super_block *sb, int type,
+				   int format, bool enable)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+	struct inode *inode = NULL;
+	int ret;
+
+	if (!f2fs_hidden_quota_type_supported(type) ||
+	    (enable && format != QFMT_VFS_V1))
+		return -EINVAL;
+	lockdep_assert_held(&sb->s_umount);
+	if (!down_write_trylock(&sbi->hidden_quota_lifecycle_sem))
+		return -EAGAIN;
+	ret = f2fs_hidden_qcop_state(sbi, type, true);
+	if (ret)
+		goto out;
+	if (!sb_start_write_trylock(sb)) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	if (enable) {
+		inode = f2fs_grab_active_hidden_quota_inode(sbi, type);
+		if (IS_ERR(inode)) {
+			ret = PTR_ERR(inode);
+			inode = NULL;
+		} else if (!inode) {
+			ret = -ESRCH;
+		} else {
+			/* Usage already active, enable only the actual limit bit. */
+			ret = dquot_enable(inode, type, format, DQUOT_LIMITS_ENABLED);
+		}
+	} else {
+		/* Do not unload or suspend the system file. */
+		ret = dquot_disable(sb, type, DQUOT_LIMITS_ENABLED);
+	}
+	if (!ret && (!f2fs_hidden_quota_all_active(sb) ||
+		     sb_has_quota_limits_enabled(sb, type) != enable)) {
+		f2fs_hidden_quota_mark_repair(sbi);
+		ret = -EIO;
+	}
+	if (inode)
+		iput(inode);
+	if (!ret && (f2fs_cp_error(sbi) ||
+		     is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR)))
+		ret = -EIO;
+	sb_end_write(sb);
+out:
+	up_write(&sbi->hidden_quota_lifecycle_sem);
+	return ret;
+}
+
+static int f2fs_hidden_quota_limits_on(struct super_block *sb, int type, int fmt)
+{
+	return f2fs_hidden_quota_limits(sb, type, fmt, true);
+}
+
+static int f2fs_hidden_quota_limits_off(struct super_block *sb, int type)
+{
+	return f2fs_hidden_quota_limits(sb, type, QFMT_VFS_V1, false);
+}
+
+/* Ordinary controls own s_umount read and a real lifecycle reader. */
+static int f2fs_hidden_qcop_begin(struct f2fs_sb_info *sbi, int type, bool write)
+{
+	int ret;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	if (!down_read_trylock(&sbi->hidden_quota_lifecycle_sem))
+		return -EAGAIN;
+	ret = f2fs_hidden_qcop_state(sbi, type, write);
+	if (!ret && write && !sb_start_write_trylock(sbi->sb))
+		ret = -EAGAIN;
+	if (ret)
+		up_read(&sbi->hidden_quota_lifecycle_sem);
+	return ret;
+}
+
+static int f2fs_hidden_qcop_end(struct f2fs_sb_info *sbi, bool write, int ret)
+{
+	if (!ret && (f2fs_cp_error(sbi) ||
+		     is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR)))
+		ret = -EIO;
+	if (write)
+		sb_end_write(sbi->sb);
+	up_read(&sbi->hidden_quota_lifecycle_sem);
+	return ret;
+}
+
+static int f2fs_hidden_qcop_get_info(struct super_block *sb, int type,
+				    struct if_dqinfo *info)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+	int ret;
+
+	if (!f2fs_hidden_quota_type_supported(type))
+		return -EINVAL;
+	ret = f2fs_hidden_qcop_begin(sbi, type, false);
+	if (ret)
+		return ret;
+	return f2fs_hidden_qcop_end(sbi, false, dquot_get_dqinfo(sb, type, info));
+}
+
+static int f2fs_hidden_qcop_set_info(struct super_block *sb, int type,
+				    struct if_dqinfo *info)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+	int ret;
+
+	if (!f2fs_hidden_quota_type_supported(type))
+		return -EINVAL;
+	ret = f2fs_hidden_qcop_begin(sbi, type, true);
+	if (ret)
+		return ret;
+	return f2fs_hidden_qcop_end(sbi, true, dquot_set_dqinfo_checked(sb, type, info));
+}
+
+static int f2fs_hidden_qcop_get_dqblk(struct super_block *sb, struct kqid qid,
+				     struct fs_disk_quota *blk)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+	int ret;
+
+	if (!f2fs_hidden_quota_type_supported(qid.type))
+		return -EINVAL;
+	/* dqget/dqput may instantiate a real quota record. */
+	ret = f2fs_hidden_qcop_begin(sbi, qid.type, true);
+	if (ret)
+		return ret;
+	return f2fs_hidden_qcop_end(sbi, true, dquot_get_dqblk_checked(sb, qid, blk));
+}
+
+static int f2fs_hidden_qcop_set_dqblk(struct super_block *sb, struct kqid qid,
+				     struct fs_disk_quota *blk)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+	int ret;
+
+	if (!f2fs_hidden_quota_type_supported(qid.type))
+		return -EINVAL;
+	ret = f2fs_hidden_qcop_begin(sbi, qid.type, true);
+	if (ret)
+		return ret;
+	return f2fs_hidden_qcop_end(sbi, true, dquot_set_dqblk_checked(sb, qid, blk));
+}
+
+static int f2fs_hidden_qcop_sync(struct super_block *sb, int type)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+	int ret;
+
+	if (type != -1 && !f2fs_hidden_quota_type_supported(type))
+		return -EINVAL;
+	lockdep_assert_held(&sb->s_umount);
+	/* A completely drained selected read-only owner has no quota work. */
+	if (f2fs_readonly(sb)) {
+		struct quota_info *dqopt = sb_dqopt(sb);
+		int cnt;
+
+		if (!down_read_trylock(&sbi->hidden_quota_lifecycle_sem))
+			return -EAGAIN;
+		ret = -EROFS;
+		if (f2fs_hidden_quota_cp_enabled(sbi) &&
+		    sb->s_qcop == &f2fs_hidden_quotactl_ops &&
+		    !is_sbi_flag_set(sbi, SBI_POR_DOING) &&
+		    !is_sbi_flag_set(sbi, SBI_IS_DIRTY) &&
+		    !f2fs_cp_error(sbi) &&
+		    !is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) &&
+		    !f2fs_hidden_quota_cp_pending(sbi) &&
+		    !is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG) &&
+		    !atomic_read(&sbi->hidden_quota_dirty_pages) &&
+		    !get_pages(sbi, F2FS_WB_CP_DATA) &&
+		    !get_pages(sbi, F2FS_WB_DATA)) {
+			mutex_lock(&dqopt->dqonoff_mutex);
+			for (cnt = 0; cnt < MAXQUOTAS; cnt++)
+				if (!f2fs_hidden_quota_type_unloaded(sb, cnt))
+					break;
+			if (cnt == MAXQUOTAS)
+				ret = 0;
+			mutex_unlock(&dqopt->dqonoff_mutex);
+		}
+		up_read(&sbi->hidden_quota_lifecycle_sem);
+		return ret;
+	}
+
+	ret = f2fs_hidden_qcop_begin(sbi, type, true);
+	if (ret)
+		return ret;
+	mutex_lock(&sbi->gc_mutex);
+	ret = f2fs_hidden_quota_checkpoint_locked(sbi, CP_SYNC);
+	mutex_unlock(&sbi->gc_mutex);
+	return f2fs_hidden_qcop_end(sbi, true, ret);
+}
+
+static const struct quotactl_ops f2fs_hidden_quotactl_ops = {
+	.quota_on_meta	= f2fs_hidden_quota_limits_on,
+	.quota_off	= f2fs_hidden_quota_limits_off,
+	.quota_sync	= f2fs_hidden_qcop_sync,
+	.get_info	= f2fs_hidden_qcop_get_info,
+	.set_info	= f2fs_hidden_qcop_set_info,
+	.get_dqblk	= f2fs_hidden_qcop_get_dqblk,
+	.set_dqblk	= f2fs_hidden_qcop_set_dqblk,
+	.quota_sync_checked = f2fs_hidden_qcop_sync,
+};
 
 static const struct quotactl_ops f2fs_quotactl_ops = {
 	.quota_on	= f2fs_quota_on,
