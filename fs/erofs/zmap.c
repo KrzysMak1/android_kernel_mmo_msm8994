@@ -7,14 +7,20 @@
 #include <asm/unaligned.h>
 #include <trace/events/erofs.h>
 
+static int z_erofs_do_map_blocks(struct inode *inode,
+				struct erofs_map_blocks *map, int flags,
+				bool findtail);
+
 int z_erofs_fill_inode(struct inode *inode)
 {
 	struct erofs_inode *const vi = EROFS_I(inode);
 	struct erofs_sb_info *sbi = EROFS_SB(inode->i_sb);
 
 	if (!erofs_sb_has_big_pcluster(sbi) &&
+	    !erofs_sb_has_ztailpacking(sbi) &&
 	    vi->datalayout == EROFS_INODE_FLAT_COMPRESSION_LEGACY) {
 		vi->z_advise = 0;
+		vi->z_idata_size = 0;
 		vi->z_algorithmtype[0] = 0;
 		vi->z_algorithmtype[1] = 0;
 		vi->z_logical_clusterbits = LOG_BLOCK_SIZE;
@@ -52,6 +58,7 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 		goto out_unlock;
 
 	DBG_BUGON(!erofs_sb_has_big_pcluster(EROFS_SB(sb)) &&
+		  !erofs_sb_has_ztailpacking(EROFS_SB(sb)) &&
 		  vi->datalayout == EROFS_INODE_FLAT_COMPRESSION_LEGACY);
 
 	pos = ALIGN(iloc(EROFS_SB(sb), vi->nid) + vi->inode_isize +
@@ -77,10 +84,13 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 	}
 
 	vi->z_logical_clusterbits = LOG_BLOCK_SIZE + (h->h_clusterbits & 7);
-	if (erofs_sb_has_big_pcluster(EROFS_SB(sb)) &&
+	if ((erofs_sb_has_big_pcluster(EROFS_SB(sb)) ||
+	     erofs_sb_has_ztailpacking(EROFS_SB(sb))) &&
 	    (h->h_reserved1 || h->h_algorithmtype || h->h_clusterbits ||
 	     (vi->z_advise & ~(Z_EROFS_ADVISE_COMPACTED_2B |
-		Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2)))) {
+		Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2 |
+		(erofs_sb_has_ztailpacking(EROFS_SB(sb)) ?
+		 Z_EROFS_ADVISE_INLINE_PCLUSTER : 0))))) {
 		err = -EOPNOTSUPP;
 		goto unmap_done;
 	}
@@ -100,13 +110,35 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 		err = -EFSCORRUPTED;
 		goto unmap_done;
 	}
-	/* paired with smp_mb() at the beginning of the function */
-	smp_mb();
-	set_bit(EROFS_I_Z_INITED_BIT, &vi->flags);
+	vi->z_idata_size = 0;
+	if (vi->z_advise & Z_EROFS_ADVISE_INLINE_PCLUSTER) {
+		if (!erofs_sb_has_ztailpacking(EROFS_SB(sb)) ||
+		    !inode->i_size || !h->h_idata_size) {
+			err = -EOPNOTSUPP;
+			goto unmap_done;
+		}
+		/* Copy the declared span before releasing the metadata mapping. */
+		vi->z_idata_size = le16_to_cpu(h->h_idata_size);
+	} else if ((erofs_sb_has_big_pcluster(EROFS_SB(sb)) ||
+		    erofs_sb_has_ztailpacking(EROFS_SB(sb))) && h->h_idata_size) {
+		err = -EOPNOTSUPP;
+	}
 unmap_done:
 	kunmap_atomic(kaddr);
 	unlock_page(page);
 	put_page(page);
+	if (!err && vi->z_idata_size) {
+		struct erofs_map_blocks tail = { .m_la = inode->i_size - 1 };
+
+		err = z_erofs_do_map_blocks(inode, &tail, 0, true);
+		if (tail.mpage)
+			put_page(tail.mpage);
+	}
+	if (!err) {
+		/* paired with smp_mb() at the beginning of the function */
+		smp_mb();
+		set_bit(EROFS_I_Z_INITED_BIT, &vi->flags);
+	}
 out_unlock:
 	erofs_clear_and_wake_up_bit(EROFS_I_BL_Z_BIT, &vi->flags);
 	return err;
@@ -123,6 +155,7 @@ struct z_erofs_maprecorder {
 	u16 clusterofs;
 	u16 delta[2];
 	erofs_blk_t pblk, compressedlcs;
+	erofs_off_t nextpackoff;
 };
 
 static int z_erofs_reload_indexes(struct z_erofs_maprecorder *m,
@@ -175,6 +208,7 @@ static int legacy_load_cluster_from_disk(struct z_erofs_maprecorder *m,
 	if (err)
 		return err;
 
+	m->nextpackoff = pos + sizeof(*di);
 	m->lcn = lcn;
 	di = m->kaddr + erofs_blkoff(pos);
 
@@ -378,6 +412,9 @@ out:
 	err = z_erofs_reload_indexes(m, erofs_blknr(pos));
 	if (err)
 		return err;
+	/* The inline payload follows the complete final packed index group. */
+	m->nextpackoff = round_down(pos, amortizedshift == 2 ? 8 : 32) +
+		(amortizedshift == 2 ? 8 : 32);
 	return unpack_compacted_index(m, amortizedshift, erofs_blkoff(pos));
 }
 
@@ -514,9 +551,9 @@ err_bonus_cblkcnt:
 	return -EFSCORRUPTED;
 }
 
-int z_erofs_map_blocks_iter(struct inode *inode,
-			    struct erofs_map_blocks *map,
-			    int flags)
+static int z_erofs_do_map_blocks(struct inode *inode,
+				struct erofs_map_blocks *map, int flags,
+				bool findtail)
 {
 	struct erofs_inode *const vi = EROFS_I(inode);
 	struct z_erofs_maprecorder m = {
@@ -527,6 +564,7 @@ int z_erofs_map_blocks_iter(struct inode *inode,
 	unsigned int lclusterbits, endoff;
 	unsigned long initial_lcn;
 	unsigned long long ofs, end;
+	erofs_off_t tailoff = 0;
 
 	trace_z_erofs_map_blocks_iter_enter(inode, map, flags);
 
@@ -538,9 +576,11 @@ int z_erofs_map_blocks_iter(struct inode *inode,
 		goto out;
 	}
 
-	err = z_erofs_fill_inode_lazy(inode);
-	if (err)
-		goto out;
+	if (!findtail) {
+		err = z_erofs_fill_inode_lazy(inode);
+		if (err)
+			goto out;
+	}
 
 	lclusterbits = vi->z_logical_clusterbits;
 	ofs = map->m_la;
@@ -550,6 +590,9 @@ int z_erofs_map_blocks_iter(struct inode *inode,
 	err = z_erofs_load_cluster_from_disk(&m, initial_lcn);
 	if (err)
 		goto unmap_out;
+
+	if (findtail)
+		tailoff = m.nextpackoff;
 
 	map->m_flags = EROFS_MAP_ZIPPED;	/* by default, compressed */
 	end = (m.lcn + 1ULL) << lclusterbits;
@@ -590,6 +633,28 @@ int z_erofs_map_blocks_iter(struct inode *inode,
 		goto unmap_out;
 	}
 
+	if (findtail) {
+		u64 devicebytes = blknr_to_addr(EROFS_I_SB(inode)->blocks);
+
+		/* Literal metadata tails are not yet qualified. */
+		if (!(map->m_flags & EROFS_MAP_ZIPPED) ||
+		    map->m_la >= inode->i_size || tailoff >= devicebytes ||
+		    vi->z_idata_size > devicebytes - tailoff ||
+		    vi->z_idata_size > EROFS_BLKSIZ - erofs_blkoff(tailoff)) {
+			err = -EOPNOTSUPP;
+			goto unmap_out;
+		}
+		vi->z_tailextent_headlcn = m.lcn;
+		vi->z_idataoff = tailoff;
+	}
+	if (vi->z_idata_size && m.lcn == vi->z_tailextent_headlcn) {
+		map->m_llen = inode->i_size - map->m_la;
+		map->m_pa = vi->z_idataoff;
+		map->m_plen = vi->z_idata_size;
+		map->m_flags |= EROFS_MAP_MAPPED | EROFS_MAP_META |
+			EROFS_MAP_FULL_MAPPED;
+		goto unmap_out;
+	}
 	map->m_llen = end - map->m_la;
 	map->m_pa = blknr_to_addr(m.pblk);
 	map->m_flags |= EROFS_MAP_MAPPED;
@@ -609,4 +674,10 @@ out:
 	/* aggressively BUG_ON iff CONFIG_EROFS_FS_DEBUG is on */
 	DBG_BUGON(err < 0 && err != -ENOMEM);
 	return err;
+}
+
+int z_erofs_map_blocks_iter(struct inode *inode,
+			    struct erofs_map_blocks *map, int flags)
+{
+	return z_erofs_do_map_blocks(inode, map, flags, false);
 }
