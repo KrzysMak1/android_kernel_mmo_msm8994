@@ -110,6 +110,17 @@ config EROFS_FS_LZ4_64K_PCLUSTER
 	  multi-block inputs retain separate buffered I/O and decompression.
 	  Leave this disabled for the four- or eight-KiB profiles.
 
+config EROFS_FS_ZTAILPACKING
+	bool "EROFS single-device compressed-file inline tails"
+	depends on EROFS_FS_ZIP && EROFS_FS_LEGACY_DONTALLOC
+	default n
+	help
+	  Enable the bounded single-device 4 KiB LZ4 profile with compressed
+	  or literal final extents stored in metadata. Use private retained
+	  metadata pages and the existing buffered decompression path.
+	  Combinations with big pclusters, chunked files, or other additional
+	  incompatible features are not selected by this option.
+
 config EROFS_FS_CHUNKED_FILE
 	bool "EROFS single-device chunk-based files"
 	depends on EROFS_FS
