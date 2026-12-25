@@ -357,7 +357,7 @@ static loff_t vfs_setpos(struct file *file, loff_t offset, loff_t maxsize)
 static loff_t f2fs_seek_block(struct file *file, loff_t offset, int whence)
 {
 	struct inode *inode = file->f_mapping->host;
-	loff_t maxbytes = inode->i_sb->s_maxbytes;
+	loff_t maxbytes = f2fs_max_file_bytes(inode);
 	struct dnode_of_data dn;
 	pgoff_t pgofs, end_offset, dirty;
 	loff_t data_ofs = offset;
@@ -428,7 +428,7 @@ fail:
 static loff_t f2fs_llseek(struct file *file, loff_t offset, int whence)
 {
 	struct inode *inode = file->f_mapping->host;
-	loff_t maxbytes = inode->i_sb->s_maxbytes;
+	loff_t maxbytes = f2fs_max_file_bytes(inode);
 
 	switch (whence) {
 	case SEEK_SET:
@@ -577,7 +577,7 @@ int truncate_blocks(struct inode *inode, u64 from, bool lock)
 
 	free_from = (pgoff_t)F2FS_BYTES_TO_BLK(from + blocksize - 1);
 
-	if (free_from >= sbi->max_file_blocks)
+	if (free_from >= f2fs_max_file_blocks(inode))
 		goto free_partial;
 
 	if (lock)
@@ -2168,7 +2168,7 @@ static int f2fs_ioc_defragment(struct file *filp, unsigned long arg)
 		return -EINVAL;
 
 	if (unlikely((range.start + range.len) >> PAGE_SHIFT >
-					sbi->max_file_blocks))
+					f2fs_max_file_blocks(inode)))
 		return -EINVAL;
 
 	err = mnt_want_write_file(filp);

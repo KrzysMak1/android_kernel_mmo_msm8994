@@ -2160,6 +2160,28 @@ static inline unsigned int addrs_per_inode(struct inode *inode)
 	return CUR_ADDRS_PER_INODE(inode);
 }
 
+/*
+ * Keep the legacy superblock bound. A future validated inode layout may
+ * have fewer direct addresses, but must never increase the existing cap.
+ */
+static inline loff_t f2fs_max_file_blocks(struct inode *inode)
+{
+	const unsigned int legacy_direct =
+		DEF_ADDRS_PER_INODE - F2FS_INLINE_XATTR_ADDRS;
+	unsigned int direct = ADDRS_PER_INODE(inode);
+	loff_t max_blocks = F2FS_I_SB(inode)->max_file_blocks;
+
+	if (direct < legacy_direct)
+		max_blocks -= legacy_direct - direct;
+	return max_blocks;
+}
+
+static inline loff_t f2fs_max_file_bytes(struct inode *inode)
+{
+	return min_t(loff_t, inode->i_sb->s_maxbytes,
+			f2fs_max_file_blocks(inode) << F2FS_BLKSIZE_BITS);
+}
+
 static inline void *inline_xattr_addr(struct page *page)
 {
 	struct f2fs_inode *ri = F2FS_INODE(page);
