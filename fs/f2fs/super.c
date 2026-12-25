@@ -1113,6 +1113,85 @@ static qsize_t *f2fs_get_reserved_space(struct inode *inode)
 	return &F2FS_I(inode)->i_reserved_quota;
 }
 
+/*
+ * The caller owns s_umount (read or write), not cp_rwsem or dqonoff_mutex.
+ * Write the selected active hidden quota structures and submit their pages.
+ * A later checkpoint must complete those pages and consume pending state.
+ * This is not a quota enable operation or a durable checkpoint.
+ */
+int f2fs_sync_hidden_quota_locked(struct f2fs_sb_info *sbi, int type)
+{
+	struct super_block *sb = sbi->sb;
+	bool active = false;
+	int cnt, ret;
+
+	if (type != -1 && type != USRQUOTA && type != GRPQUOTA)
+		return -EINVAL;
+
+	lockdep_assert_held(&sb->s_umount);
+	if (sb->dq_op != &f2fs_hidden_quota_operations ||
+			!f2fs_has_hidden_quota_identity(sbi))
+		return -EINVAL;
+	if (f2fs_readonly(sb))
+		return -EROFS;
+	if (is_sbi_flag_set(sbi, SBI_POR_DOING))
+		return -EAGAIN;
+	if (is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) || f2fs_cp_error(sbi))
+		return -EIO;
+
+	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+		struct inode *inode;
+
+		if (type != -1 && cnt != type)
+			continue;
+
+		inode = f2fs_grab_active_hidden_quota_inode(sbi, cnt);
+		if (IS_ERR(inode)) {
+			f2fs_hidden_quota_mark_repair(sbi);
+			return PTR_ERR(inode);
+		}
+		if (!inode)
+			continue;
+
+		active = true;
+		f2fs_lock_op(sbi);
+		down_read(&sbi->hidden_quota_sem);
+		ret = dquot_writeback_dquots_checked(sb, cnt);
+		if (!ret)
+			ret = filemap_fdatawrite(inode->i_mapping);
+		if (ret)
+			f2fs_hidden_quota_mark_repair(sbi);
+		else if (is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
+				f2fs_cp_error(sbi)) {
+			f2fs_hidden_quota_mark_repair(sbi);
+			ret = -EIO;
+		} else if (get_dirty_pages(inode)) {
+			/* New quota work can arrive during submission. */
+			ret = -EAGAIN;
+		}
+		up_read(&sbi->hidden_quota_sem);
+		f2fs_unlock_op(sbi);
+		iput(inode);
+		if (ret)
+			return ret;
+	}
+
+	return active ? 0 : -ESRCH;
+}
+
+/* Background caller that does not own s_umount. Never infer lock ownership. */
+int f2fs_sync_hidden_quota_trylock(struct f2fs_sb_info *sbi, int type)
+{
+	struct super_block *sb = sbi->sb;
+	int ret;
+
+	if (!down_read_trylock(&sb->s_umount))
+		return -EAGAIN;
+	ret = f2fs_sync_hidden_quota_locked(sbi, type);
+	up_read(&sb->s_umount);
+	return ret;
+}
+
 static int f2fs_quota_sync(struct super_block *sb, int type)
 {
 	struct quota_info *dqopt = sb_dqopt(sb);
