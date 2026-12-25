@@ -51,4 +51,11 @@ config X509_RAW_SIG_VERIFY
 	  Verify embedded RSA X.509 certificate signatures using the
 	  tested raw SIG provider, separately from legacy MPI verification.
 
+config PKCS7_RAW_MESSAGE_PARSER
+	tristate
+	depends on X509_CERTIFICATE_PARSER
+	help
+	  Parse detached RSA CMS SignedData into owned certificate and signer
+	  records. This does not verify signatures or establish key trust.
+
 endif # ASYMMETRIC_KEY_TYPE
