@@ -18,6 +18,12 @@
 #include "rsapubkey-asn1.h"
 #include "rsaprivkey-asn1.h"
 
+/* Preserve ASN.1 INTEGER sign semantics when importing unsigned MPI data. */
+static bool rsa_unsigned_integer(const void *value, size_t vlen)
+{
+	return value && vlen && !(*(const u8 *)value & 0x80);
+}
+
 int rsa_get_n(void *context, size_t hdrlen, unsigned char tag,
 	      const void *value, size_t vlen)
 {
@@ -26,7 +32,7 @@ int rsa_get_n(void *context, size_t hdrlen, unsigned char tag,
 	size_t n_sz = vlen;
 
 	/* invalid key provided */
-	if (!value || !vlen)
+	if (!rsa_unsigned_integer(value, vlen))
 		return -EINVAL;
 
 	if (fips_enabled) {
@@ -54,7 +60,7 @@ int rsa_get_e(void *context, size_t hdrlen, unsigned char tag,
 	struct rsa_key *key = context;
 
 	/* invalid key provided */
-	if (!value || !key->n_sz || !vlen || vlen > key->n_sz)
+	if (!rsa_unsigned_integer(value, vlen) || !key->n_sz || vlen > key->n_sz)
 		return -EINVAL;
 
 	key->e = value;
@@ -69,7 +75,7 @@ int rsa_get_d(void *context, size_t hdrlen, unsigned char tag,
 	struct rsa_key *key = context;
 
 	/* invalid key provided */
-	if (!value || !key->n_sz || !vlen || vlen > key->n_sz)
+	if (!rsa_unsigned_integer(value, vlen) || !key->n_sz || vlen > key->n_sz)
 		return -EINVAL;
 
 	key->d = value;
@@ -84,7 +90,7 @@ int rsa_get_p(void *context, size_t hdrlen, unsigned char tag,
 	struct rsa_key *key = context;
 
 	/* invalid key provided */
-	if (!value || !vlen || vlen > key->n_sz)
+	if (!rsa_unsigned_integer(value, vlen) || vlen > key->n_sz)
 		return -EINVAL;
 
 	key->p = value;
@@ -99,7 +105,7 @@ int rsa_get_q(void *context, size_t hdrlen, unsigned char tag,
 	struct rsa_key *key = context;
 
 	/* invalid key provided */
-	if (!value || !vlen || vlen > key->n_sz)
+	if (!rsa_unsigned_integer(value, vlen) || vlen > key->n_sz)
 		return -EINVAL;
 
 	key->q = value;
@@ -114,7 +120,7 @@ int rsa_get_dp(void *context, size_t hdrlen, unsigned char tag,
 	struct rsa_key *key = context;
 
 	/* invalid key provided */
-	if (!value || !vlen || vlen > key->n_sz)
+	if (!rsa_unsigned_integer(value, vlen) || vlen > key->n_sz)
 		return -EINVAL;
 
 	key->dp = value;
@@ -129,7 +135,7 @@ int rsa_get_dq(void *context, size_t hdrlen, unsigned char tag,
 	struct rsa_key *key = context;
 
 	/* invalid key provided */
-	if (!value || !vlen || vlen > key->n_sz)
+	if (!rsa_unsigned_integer(value, vlen) || vlen > key->n_sz)
 		return -EINVAL;
 
 	key->dq = value;
@@ -144,7 +150,7 @@ int rsa_get_qinv(void *context, size_t hdrlen, unsigned char tag,
 	struct rsa_key *key = context;
 
 	/* invalid key provided */
-	if (!value || !vlen || vlen > key->n_sz)
+	if (!rsa_unsigned_integer(value, vlen) || vlen > key->n_sz)
 		return -EINVAL;
 
 	key->qinv = value;
