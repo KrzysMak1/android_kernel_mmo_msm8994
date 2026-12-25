@@ -398,7 +398,7 @@ static int z_erofs_shifted_transform(const struct z_erofs_decompress_req *rq,
 	src = kmap_atomic(*rq->in);
 	if (rq->out[0]) {
 		dst = kmap_atomic(rq->out[0]);
-		memcpy(dst + rq->pageofs_out, src, righthalf);
+		memcpy(dst + rq->pageofs_out, src + rq->pageofs_in, righthalf);
 		kunmap_atomic(dst);
 	}
 
@@ -407,7 +407,7 @@ static int z_erofs_shifted_transform(const struct z_erofs_decompress_req *rq,
 			memmove(src, src + righthalf, lefthalf);
 		} else {
 			dst = kmap_atomic(rq->out[1]);
-			memcpy(dst, src + righthalf, lefthalf);
+			memcpy(dst, src + rq->pageofs_in + righthalf, lefthalf);
 			kunmap_atomic(dst);
 		}
 	}
@@ -427,7 +427,10 @@ int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 		    rq->pageofs_out >= PAGE_SIZE ||
 		    rq->outputsize > UINT_MAX - rq->pageofs_out - (PAGE_SIZE - 1) ||
 		    !rq->outputsize || !*rq->in ||
-		    rq->alg != Z_EROFS_COMPRESSION_LZ4)
+		    (rq->alg != Z_EROFS_COMPRESSION_LZ4 &&
+		     rq->alg != Z_EROFS_COMPRESSION_SHIFTED) ||
+		    (rq->alg == Z_EROFS_COMPRESSION_SHIFTED &&
+		     rq->outputsize > rq->inputsize))
 			return -EOPNOTSUPP;
 		nr = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
 		for (i = 0; i < nr; ++i)

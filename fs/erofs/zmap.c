@@ -636,9 +636,10 @@ static int z_erofs_do_map_blocks(struct inode *inode,
 	if (findtail) {
 		u64 devicebytes = blknr_to_addr(EROFS_I_SB(inode)->blocks);
 
-		/* Literal metadata tails are not yet qualified. */
-		if (!(map->m_flags & EROFS_MAP_ZIPPED) ||
-		    map->m_la >= inode->i_size || tailoff >= devicebytes ||
+		/* A literal tail represents exactly the remaining file bytes. */
+		if (map->m_la >= inode->i_size || tailoff >= devicebytes ||
+		    (!(map->m_flags & EROFS_MAP_ZIPPED) &&
+		     inode->i_size - map->m_la != vi->z_idata_size) ||
 		    vi->z_idata_size > devicebytes - tailoff ||
 		    vi->z_idata_size > EROFS_BLKSIZ - erofs_blkoff(tailoff)) {
 			err = -EOPNOTSUPP;
