@@ -1063,7 +1063,9 @@ enum {
 enum f2fs_hidden_mount_phase {
 	F2FS_HIDDEN_MOUNT_UNPUBLISHED = 0,
 	F2FS_HIDDEN_MOUNT_RO_INACTIVE,
+	F2FS_HIDDEN_MOUNT_RO_OPENING,
 	F2FS_HIDDEN_MOUNT_RW_ACTIVE,
+	F2FS_HIDDEN_MOUNT_RW_CLOSING,
 	F2FS_HIDDEN_MOUNT_RW_RETAINED,
 	F2FS_HIDDEN_MOUNT_RW_DRAINED,
 };
@@ -1452,6 +1454,7 @@ static inline bool f2fs_hidden_mount_rw_owner(struct f2fs_sb_info *sbi)
 	enum f2fs_hidden_mount_phase phase = ACCESS_ONCE(sbi->hidden_mount_phase);
 
 	return phase == F2FS_HIDDEN_MOUNT_RW_ACTIVE ||
+		phase == F2FS_HIDDEN_MOUNT_RW_CLOSING ||
 		phase == F2FS_HIDDEN_MOUNT_RW_RETAINED ||
 		phase == F2FS_HIDDEN_MOUNT_RW_DRAINED;
 #else
@@ -1479,10 +1482,50 @@ static inline bool f2fs_hidden_selected_no_write(struct f2fs_sb_info *sbi)
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
 	return is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) &&
 		((ACCESS_ONCE(sbi->sb->s_flags) & MS_RDONLY) ||
+		 ACCESS_ONCE(sbi->hidden_mount_phase) == F2FS_HIDDEN_MOUNT_RO_OPENING ||
 		 ACCESS_ONCE(sbi->hidden_mount_phase) == F2FS_HIDDEN_MOUNT_RW_RETAINED ||
 		 f2fs_hidden_terminal_no_write(sbi));
 #else
 	return false;
+#endif
+}
+
+/* Read-derived metadata and foreground maintenance must not admit new
+ * dirty work during a selected close, while the actual checkpoint can
+ * still write its existing dirty data. */
+static inline bool f2fs_hidden_lookup_no_write(struct f2fs_sb_info *sbi)
+{
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	return f2fs_hidden_selected_no_write(sbi) ||
+		(is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) &&
+		 ACCESS_ONCE(sbi->hidden_mount_phase) == F2FS_HIDDEN_MOUNT_RW_CLOSING);
+#else
+	return false;
+#endif
+}
+
+/* The read path already owns the inode page; never block behind a
+ * transition writer. If not admitted, interpret a local copy instead. */
+static inline bool f2fs_hidden_lookup_write_begin(struct f2fs_sb_info *sbi)
+{
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED)) {
+		if (!down_read_trylock(&sbi->hidden_terminal_write_sem))
+			return false;
+		if (f2fs_hidden_lookup_no_write(sbi)) {
+			up_read(&sbi->hidden_terminal_write_sem);
+			return false;
+		}
+	}
+#endif
+	return true;
+}
+
+static inline void f2fs_hidden_lookup_write_end(struct f2fs_sb_info *sbi)
+{
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED))
+		up_read(&sbi->hidden_terminal_write_sem);
 #endif
 }
 

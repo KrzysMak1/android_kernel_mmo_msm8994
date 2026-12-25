@@ -443,7 +443,7 @@ int commit_inmem_pages(struct inode *inode)
 void f2fs_balance_fs(struct f2fs_sb_info *sbi, bool need)
 {
 	/* No foreground GC/checkpoint admission from a dying RO caller. */
-	if (unlikely(f2fs_hidden_selected_no_write(sbi)))
+	if (unlikely(f2fs_hidden_lookup_no_write(sbi)))
 		return;
 #ifdef CONFIG_F2FS_FAULT_INJECTION
 	if (time_to_inject(sbi, FAULT_CHECKPOINT)) {
@@ -486,7 +486,7 @@ static void f2fs_balance_fs_bg_common(struct f2fs_sb_info *sbi,
 		return;
 
 	/* Cache reclaim above is read-only. Do not start media work on RO. */
-	if (unlikely(f2fs_hidden_selected_no_write(sbi)))
+	if (unlikely(f2fs_hidden_lookup_no_write(sbi)))
 		return;
 
 	/* checkpoint is the only way to shrink partial cached entries */
