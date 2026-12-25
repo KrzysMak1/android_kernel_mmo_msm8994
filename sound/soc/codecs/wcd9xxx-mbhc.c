@@ -42,6 +42,9 @@
 #include "wcd9xxx-resmgr.h"
 #include "wcd9xxx-common.h"
 
+#define CREATE_TRACE_POINTS
+#include <trace/events/wcd9xxx_mbhc.h>
+
 #define WCD9XXX_JACK_MASK (SND_JACK_HEADSET | SND_JACK_OC_HPHL | \
 			   SND_JACK_OC_HPHR | SND_JACK_LINEOUT | \
 			   SND_JACK_UNSUPPORTED | SND_JACK_MICROPHONE2)
@@ -3511,6 +3514,7 @@ static int wcd9xxx_determine_button(const struct wcd9xxx_mbhc *mbhc,
 		pr_debug("%s: couldn't find button number for mic mv %d\n",
 			 __func__, micmv);
 
+	trace_wcd9xxx_mbhc_button_sample(micmv, btn);
 	return btn;
 }
 
