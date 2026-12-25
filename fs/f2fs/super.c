@@ -1119,7 +1119,12 @@ static ssize_t f2fs_quota_write(struct super_block *sb, int type,
 	struct page *page;
 	char *kaddr;
 	int err = 0;
-	int tocopy;
+	int tocopy, copied;
+	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+	bool hidden = f2fs_is_hidden_quota_io(inode);
+
+	if (hidden)
+		lockdep_assert_held(&sbi->hidden_quota_sem);
 
 	while (towrite > 0) {
 		tocopy = min_t(unsigned long, sb->s_blocksize - offset,
@@ -1135,10 +1140,22 @@ static ssize_t f2fs_quota_write(struct super_block *sb, int type,
 		kunmap_atomic(kaddr);
 		flush_dcache_page(page);
 
-		a_ops->write_end(NULL, mapping, off, tocopy, tocopy,
+		copied = a_ops->write_end(NULL, mapping, off, tocopy, tocopy,
 						page, NULL);
+		if (hidden) {
+			if (copied < 0 || copied > tocopy) {
+				err = copied < 0 ? copied : -EIO;
+				break;
+			}
+			towrite -= copied;
+			if (copied != tocopy) {
+				err = -EIO;
+				break;
+			}
+		} else {
+			towrite -= tocopy;
+		}
 		offset = 0;
-		towrite -= tocopy;
 		off += tocopy;
 		data += tocopy;
 		cond_resched();
@@ -1149,6 +1166,8 @@ static ssize_t f2fs_quota_write(struct super_block *sb, int type,
 	inode->i_version++;
 	inode->i_mtime = inode->i_ctime = current_time(inode);
 	f2fs_mark_inode_dirty_sync(inode, false);
+	if (hidden)
+		f2fs_hidden_quota_mark_pending(sbi);
 	return len - towrite;
 }
 
@@ -1198,12 +1217,17 @@ int f2fs_sync_hidden_quota_locked(struct f2fs_sb_info *sbi, int type)
 			continue;
 
 		active = true;
-		f2fs_lock_op(sbi);
-		down_read(&sbi->hidden_quota_sem);
+		/* The quota callbacks and each data page acquire their own locks. */
 		ret = dquot_writeback_dquots_checked(sb, cnt);
-		if (!ret)
-			ret = filemap_fdatawrite(inode->i_mapping);
-		if (ret)
+		if (ret) {
+			f2fs_hidden_quota_mark_repair(sbi);
+			iput(inode);
+			return ret;
+		}
+		ret = filemap_fdatawrite(inode->i_mapping);
+		if (ret == -EAGAIN)
+			f2fs_hidden_quota_mark_pending(sbi);
+		else if (ret)
 			f2fs_hidden_quota_mark_repair(sbi);
 		else if (is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
 				f2fs_cp_error(sbi)) {
@@ -1211,10 +1235,9 @@ int f2fs_sync_hidden_quota_locked(struct f2fs_sb_info *sbi, int type)
 			ret = -EIO;
 		} else if (get_dirty_pages(inode)) {
 			/* New quota work can arrive during submission. */
+			f2fs_hidden_quota_mark_pending(sbi);
 			ret = -EAGAIN;
 		}
-		up_read(&sbi->hidden_quota_sem);
-		f2fs_unlock_op(sbi);
 		iput(inode);
 		if (ret)
 			return ret;
@@ -1272,10 +1295,11 @@ static int f2fs_drain_hidden_quota_inode_common(struct f2fs_sb_info *sbi,
 	if (f2fs_cp_error(sbi))
 		return -EIO;
 
-	f2fs_lock_op(sbi);
-	down_read(&sbi->hidden_quota_sem);
+	/* Exclusive mount ownership pins the disabled inode; pages lock CP. */
 	ret = filemap_write_and_wait(inode->i_mapping);
-	if (ret)
+	if (ret == -EAGAIN)
+		f2fs_hidden_quota_mark_pending(sbi);
+	else if (ret)
 		f2fs_hidden_quota_mark_repair(sbi);
 	else if ((!rollback && is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR)) ||
 			f2fs_cp_error(sbi)) {
@@ -1285,8 +1309,6 @@ static int f2fs_drain_hidden_quota_inode_common(struct f2fs_sb_info *sbi,
 		f2fs_hidden_quota_mark_pending(sbi);
 		ret = -EAGAIN;
 	}
-	up_read(&sbi->hidden_quota_sem);
-	f2fs_unlock_op(sbi);
 	return ret;
 }
 
@@ -1625,7 +1647,7 @@ static int f2fs_hidden_dquot_commit(struct dquot *dquot)
 	struct f2fs_sb_info *sbi = F2FS_SB(dquot->dq_sb);
 	int ret;
 
-	down_read_nested(&sbi->hidden_quota_sem, SINGLE_DEPTH_NESTING);
+	down_read(&sbi->hidden_quota_sem);
 	ret = dquot_commit(dquot);
 	if (ret < 0)
 		f2fs_hidden_quota_mark_repair(sbi);
@@ -1635,10 +1657,14 @@ static int f2fs_hidden_dquot_commit(struct dquot *dquot)
 
 static int f2fs_hidden_dquot_release(struct dquot *dquot)
 {
-	int ret = dquot_release(dquot);
+	struct f2fs_sb_info *sbi = F2FS_SB(dquot->dq_sb);
+	int ret;
 
+	down_read(&sbi->hidden_quota_sem);
+	ret = dquot_release(dquot);
 	if (ret < 0)
-		f2fs_hidden_quota_mark_repair(F2FS_SB(dquot->dq_sb));
+		f2fs_hidden_quota_mark_repair(sbi);
+	up_read(&sbi->hidden_quota_sem);
 	return ret;
 }
 
@@ -1656,10 +1682,14 @@ static int f2fs_hidden_dquot_mark_dirty(struct dquot *dquot)
 
 static int f2fs_hidden_dquot_commit_info(struct super_block *sb, int type)
 {
-	int ret = dquot_commit_info(sb, type);
+	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+	int ret;
 
+	down_read(&sbi->hidden_quota_sem);
+	ret = dquot_commit_info(sb, type);
 	if (ret < 0)
-		f2fs_hidden_quota_mark_repair(F2FS_SB(sb));
+		f2fs_hidden_quota_mark_repair(sbi);
+	up_read(&sbi->hidden_quota_sem);
 	return ret;
 }
 

@@ -1624,6 +1624,10 @@ got_it:
 		fio->need_lock = LOCK_REQ;
 	}
 
+#ifdef CONFIG_QUOTA
+	if (f2fs_is_hidden_quota_io(inode))
+		lockdep_assert_held(&fio->sbi->cp_rwsem);
+#endif
 	err = encrypt_one_page(fio);
 	if (err)
 		goto out_writepage;
@@ -1645,25 +1649,18 @@ out:
 }
 
 #ifdef CONFIG_QUOTA
-/* Wait for checkpoint node writes without reacquiring cp_rwsem. */
+/* Quota pages are data pages: take the normal per-page checkpoint lock. */
 static int f2fs_write_hidden_quota_page(struct f2fs_io_info *fio,
 					struct writeback_control *wbc)
 {
-	struct f2fs_sb_info *sbi = fio->sbi;
 	int ret;
 
-	if (wbc->for_reclaim) {
-		if (!down_read_trylock(&sbi->node_write))
-			return AOP_WRITEPAGE_ACTIVATE;
-	} else {
-		down_read(&sbi->node_write);
-	}
-
-	fio->need_lock = LOCK_DONE;
+	fio->need_lock = LOCK_REQ;
 	ret = do_write_data_page(fio);
-	up_read(&sbi->node_write);
+	if (ret == -EAGAIN && wbc->for_reclaim)
+		return AOP_WRITEPAGE_ACTIVATE;
 	if (ret < 0 && ret != -EAGAIN)
-		f2fs_hidden_quota_mark_repair(sbi);
+		f2fs_hidden_quota_mark_repair(fio->sbi);
 	return ret;
 }
 #endif
@@ -1724,6 +1721,13 @@ write:
 	/* we should bypass data pages to proceed the kworkder jobs */
 	if (unlikely(f2fs_cp_error(sbi))) {
 		mapping_set_error(page->mapping, -EIO);
+#ifdef CONFIG_QUOTA
+		if (hidden_quota) {
+			f2fs_hidden_quota_mark_repair(sbi);
+			err = -EIO;
+			goto redirty_out;
+		}
+#endif
 		goto out;
 	}
 
