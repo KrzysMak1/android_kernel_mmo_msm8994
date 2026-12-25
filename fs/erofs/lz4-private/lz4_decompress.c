@@ -124,7 +124,11 @@ static FORCE_INLINE int LZ4_decompress_generic(
 		size_t offset;
 
 		/* get literal length */
-		unsigned int const token = *ip++;
+		unsigned int token;
+
+		if (endOnInput && unlikely(ip >= iend))
+			goto _output_error;
+		token = *ip++;
 		length = token>>ML_BITS;
 
 		/* ip < iend before the increment */
@@ -269,7 +273,7 @@ static FORCE_INLINE int LZ4_decompress_generic(
 			op += length;
 
 			/* Necessarily EOF, due to parsing restrictions */
-			if (!partialDecoding || (cpy == oend))
+			if (!partialDecoding || (cpy == oend) || (iend - ip <= 2))
 				break;
 		} else {
 			/* may overwrite up to WILDCOPYLENGTH beyond cpy */
@@ -279,6 +283,8 @@ static FORCE_INLINE int LZ4_decompress_generic(
 		}
 
 		/* get offset */
+		if (endOnInput && unlikely(iend - ip < 2))
+			goto _output_error;
 		offset = LZ4_readLE16(ip);
 		ip += 2;
 		match = op - offset;
@@ -287,6 +293,9 @@ static FORCE_INLINE int LZ4_decompress_generic(
 		length = token & ML_MASK;
 
 _copy_match:
+		/* The LZ4 block format requires a nonzero match distance. */
+		if (unlikely(!offset))
+			goto _output_error;
 		if ((checkOffset) && (unlikely(match + dictSize < lowPrefix))) {
 			/* Error : offset outside buffers */
 			goto _output_error;
@@ -308,6 +317,8 @@ _copy_match:
 			unsigned int s;
 
 			do {
+				if (endOnInput && unlikely(ip >= iend))
+					goto _output_error;
 				s = *ip++;
 
 				if ((endOnInput) && (ip > iend - LASTLITERALS))
