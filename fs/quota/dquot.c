@@ -2890,16 +2890,32 @@ int dquot_get_dqblk(struct super_block *sb, struct kqid qid,
 }
 EXPORT_SYMBOL(dquot_get_dqblk);
 
+/* Caller owns the filesystem quota lifecycle and observes provider status. */
+int dquot_get_dqblk_checked(struct super_block *sb, struct kqid qid,
+			   struct fs_disk_quota *di)
+{
+	struct dquot *dquot = dqget_checked(sb, qid);
+
+	if (IS_ERR(dquot))
+		return PTR_ERR(dquot);
+	do_get_dqblk(dquot, di);
+	dqput(dquot);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(dquot_get_dqblk_checked);
+
+
 #define VFS_FS_DQ_MASK \
 	(FS_DQ_BCOUNT | FS_DQ_BSOFT | FS_DQ_BHARD | \
 	 FS_DQ_ICOUNT | FS_DQ_ISOFT | FS_DQ_IHARD | \
 	 FS_DQ_BTIMER | FS_DQ_ITIMER)
 
 /* Generic routine for setting common part of quota structure */
-static int do_set_dqblk(struct dquot *dquot, struct fs_disk_quota *di)
+static int do_set_dqblk_common(struct dquot *dquot, struct fs_disk_quota *di,
+			       bool checked)
 {
 	struct mem_dqblk *dm = &dquot->dq_dqb;
-	int check_blim = 0, check_ilim = 0;
+	int check_blim = 0, check_ilim = 0, ret;
 	struct mem_dqinfo *dqi = &sb_dqopt(dquot->dq_sb)->info[dquot->dq_id.type];
 
 	if (di->d_fieldmask & ~VFS_FS_DQ_MASK)
@@ -2916,6 +2932,15 @@ static int do_set_dqblk(struct dquot *dquot, struct fs_disk_quota *di)
 		return -ERANGE;
 
 	spin_lock(&dq_data_lock);
+	if (checked &&
+	    (((di->d_fieldmask & FS_DQ_BCOUNT) &&
+	      (di->d_bcount > LLONG_MAX || dm->dqb_rsvspace < 0 ||
+	       (qsize_t)di->d_bcount < dm->dqb_rsvspace)) ||
+	     ((di->d_fieldmask & FS_DQ_ICOUNT) &&
+	      di->d_icount > LLONG_MAX))) {
+		spin_unlock(&dq_data_lock);
+		return -ERANGE;
+	}
 	if (di->d_fieldmask & FS_DQ_BCOUNT) {
 		dm->dqb_curspace = di->d_bcount - dm->dqb_rsvspace;
 		check_blim = 1;
@@ -2982,9 +3007,9 @@ static int do_set_dqblk(struct dquot *dquot, struct fs_disk_quota *di)
 	else
 		set_bit(DQ_FAKE_B, &dquot->dq_flags);
 	spin_unlock(&dq_data_lock);
-	mark_dquot_dirty(dquot);
+	ret = mark_dquot_dirty(dquot);
 
-	return 0;
+	return checked && ret < 0 ? ret : 0;
 }
 
 int dquot_set_dqblk(struct super_block *sb, struct kqid qid,
@@ -2998,12 +3023,27 @@ int dquot_set_dqblk(struct super_block *sb, struct kqid qid,
 		rc = -ESRCH;
 		goto out;
 	}
-	rc = do_set_dqblk(dquot, di);
+	rc = do_set_dqblk_common(dquot, di, false);
 	dqput(dquot);
 out:
 	return rc;
 }
 EXPORT_SYMBOL(dquot_set_dqblk);
+
+int dquot_set_dqblk_checked(struct super_block *sb, struct kqid qid,
+			   struct fs_disk_quota *di)
+{
+	struct dquot *dquot = dqget_checked(sb, qid);
+	int ret;
+
+	if (IS_ERR(dquot))
+		return PTR_ERR(dquot);
+	ret = do_set_dqblk_common(dquot, di, true);
+	dqput(dquot);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dquot_set_dqblk_checked);
+
 
 /* Generic routine for getting common part of quota file information */
 int dquot_get_dqinfo(struct super_block *sb, int type, struct if_dqinfo *ii)
@@ -3028,10 +3068,11 @@ int dquot_get_dqinfo(struct super_block *sb, int type, struct if_dqinfo *ii)
 EXPORT_SYMBOL(dquot_get_dqinfo);
 
 /* Generic routine for setting common part of quota file information */
-int dquot_set_dqinfo(struct super_block *sb, int type, struct if_dqinfo *ii)
+static int dquot_set_dqinfo_common(struct super_block *sb, int type,
+				   struct if_dqinfo *ii, bool checked)
 {
 	struct mem_dqinfo *mi;
-	int err = 0;
+	int err = 0, ret;
 
 	mutex_lock(&sb_dqopt(sb)->dqonoff_mutex);
 	if (!sb_has_quota_active(sb, type)) {
@@ -3050,12 +3091,28 @@ int dquot_set_dqinfo(struct super_block *sb, int type, struct if_dqinfo *ii)
 	spin_unlock(&dq_data_lock);
 	mark_info_dirty(sb, type);
 	/* Force write to disk */
-	sb->dq_op->write_info(sb, type);
+	ret = sb->dq_op->write_info(sb, type);
+	if (checked)
+		err = ret;
 out:
 	mutex_unlock(&sb_dqopt(sb)->dqonoff_mutex);
 	return err;
 }
+
+int dquot_set_dqinfo(struct super_block *sb, int type, struct if_dqinfo *ii)
+{
+	return dquot_set_dqinfo_common(sb, type, ii, false);
+}
 EXPORT_SYMBOL(dquot_set_dqinfo);
+
+int dquot_set_dqinfo_checked(struct super_block *sb, int type, struct if_dqinfo *ii)
+{
+	if (type < 0 || type >= MAXQUOTAS ||
+	    (type == PRJQUOTA && (!sb->dq_op || !sb->dq_op->get_projid)))
+		return -EINVAL;
+	return dquot_set_dqinfo_common(sb, type, ii, true);
+}
+EXPORT_SYMBOL_GPL(dquot_set_dqinfo_checked);
 
 const struct quotactl_ops dquot_quotactl_ops = {
 	.quota_on	= dquot_quota_on,

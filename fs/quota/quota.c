@@ -52,6 +52,7 @@ static bool quota_project_supported(struct super_block *sb)
 struct quota_sync_args {
 	int type;
 	bool provider_seen;
+	int checked_error;
 };
 
 static void quota_sync_one(struct super_block *sb, void *arg)
@@ -60,7 +61,16 @@ static void quota_sync_one(struct super_block *sb, void *arg)
 
 	if (args->type == PRJQUOTA && !quota_project_supported(sb))
 		return;
-	if (sb->s_qcop && sb->s_qcop->quota_sync) {
+	if (!sb->s_qcop)
+		return;
+	if (sb->s_qcop->quota_sync_checked) {
+		int ret;
+
+		args->provider_seen = true;
+		ret = sb->s_qcop->quota_sync_checked(sb, args->type);
+		if (ret && !args->checked_error)
+			args->checked_error = ret;
+	} else if (sb->s_qcop->quota_sync) {
 		args->provider_seen = true;
 		sb->s_qcop->quota_sync(sb, args->type);
 	}
@@ -78,6 +88,8 @@ static int quota_sync_all(int type)
 		iterate_supers(quota_sync_one, &args);
 		if (type == PRJQUOTA && !args.provider_seen)
 			ret = -EINVAL;
+		else
+			ret = args.checked_error;
 	}
 	return ret;
 }
@@ -307,6 +319,8 @@ static int do_quotactl(struct super_block *sb, int type, int cmd, qid_t id,
 	case Q_SETQUOTA:
 		return quota_setquota(sb, type, id, addr);
 	case Q_SYNC:
+		if (sb->s_qcop->quota_sync_checked)
+			return sb->s_qcop->quota_sync_checked(sb, type);
 		if (!sb->s_qcop->quota_sync)
 			return -ENOSYS;
 		return sb->s_qcop->quota_sync(sb, type);
