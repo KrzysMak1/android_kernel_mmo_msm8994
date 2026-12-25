@@ -953,13 +953,40 @@ next:
 	return err;
 }
 
+/* Actual list discovery and replay under the checkpoint lock. The
+ * caller owns list lifetime, POR state, metadata cleanup and checkpoint
+ * publication. found describes successful discovery, not replay success. */
+static int recover_fsync_nodes_locked(struct f2fs_sb_info *sbi,
+			struct list_head *inode_list, struct list_head *dir_list,
+			bool check_only, bool *found, bool *need_writecp)
+{
+	int err;
+
+	lockdep_assert_held(&sbi->cp_mutex);
+	*found = false;
+	*need_writecp = false;
+
+	err = find_fsync_dnodes(sbi, inode_list, check_only);
+	if (err || list_empty(inode_list))
+		return err;
+	*found = true;
+	if (check_only)
+		return 0;
+
+	*need_writecp = true;
+	err = recover_data(sbi, inode_list, dir_list);
+	if (!err)
+		f2fs_bug_on(sbi, !list_empty(inode_list));
+	return err;
+}
+
 int recover_fsync_data(struct f2fs_sb_info *sbi, bool check_only)
 {
 	struct list_head inode_list;
 	struct list_head dir_list;
 	int err;
 	int ret = 0;
-	bool need_writecp = false;
+	bool found, need_writecp;
 
 	INIT_LIST_HEAD(&inode_list);
 	INIT_LIST_HEAD(&dir_list);
@@ -967,23 +994,10 @@ int recover_fsync_data(struct f2fs_sb_info *sbi, bool check_only)
 	/* prevent checkpoint */
 	mutex_lock(&sbi->cp_mutex);
 
-	/* step #1: find fsynced inode numbers */
-	err = find_fsync_dnodes(sbi, &inode_list, check_only);
-	if (err || list_empty(&inode_list))
-		goto out;
-
-	if (check_only) {
+	err = recover_fsync_nodes_locked(sbi, &inode_list, &dir_list,
+					check_only, &found, &need_writecp);
+	if (check_only && found)
 		ret = 1;
-		goto out;
-	}
-
-	need_writecp = true;
-
-	/* step #2: recover data */
-	err = recover_data(sbi, &inode_list, &dir_list);
-	if (!err)
-		f2fs_bug_on(sbi, !list_empty(&inode_list));
-out:
 	destroy_fsync_dnodes(&inode_list);
 
 	/* truncate meta pages to be used by the recovery */
