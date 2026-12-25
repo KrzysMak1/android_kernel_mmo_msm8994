@@ -39,5 +39,18 @@ extern int x509_raw_key_lookup(key_ref_t keyring,
 			       struct x509_raw_key_view *view);
 extern void x509_raw_key_put(struct x509_raw_key_view *view);
 
+#if defined(CONFIG_X509_RAW_KEY_SIG_VERIFY) || \
+    defined(CONFIG_X509_RAW_KEY_SIG_VERIFY_MODULE)
+struct public_key_raw_signature;
+/*
+ * Compare a SHA256/SHA512 signature using the owned key.  The caller
+ * retains the view, signature buffers, and legitimate possession context
+ * throughout this synchronous call.  Revalidates the tagged reference;
+ * success is signature comparison only, not keyring or certificate trust.
+ */
+extern int x509_raw_key_verify_signature(const struct x509_raw_key_view *view,
+					 const struct public_key_raw_signature *sig);
+#endif
+
 #endif /* CONFIG_X509_RAW_KEY_PAYLOAD */
 #endif /* _KEYS_ASYMMETRIC_RAW_KEY_H */

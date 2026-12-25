@@ -51,6 +51,13 @@ config X509_RAW_SIG_VERIFY
 	  Verify embedded RSA X.509 certificate signatures using the
 	  tested raw SIG provider, separately from legacy MPI verification.
 
+config X509_RAW_KEY_SIG_VERIFY
+	tristate
+	depends on X509_RAW_KEY_PAYLOAD && X509_RAW_SIG_VERIFY
+	help
+	  Compare RSA signatures using a permission-revalidated held raw
+	  X.509 key. This does not establish certificate or keyring trust.
+
 config PKCS7_RAW_MESSAGE_PARSER
 	tristate
 	depends on X509_CERTIFICATE_PARSER

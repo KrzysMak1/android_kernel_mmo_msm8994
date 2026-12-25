@@ -33,6 +33,8 @@ struct x509_certificate {
 	unsigned int	raw_key_size;
 	struct asymmetric_key_id *raw_id;	/* Owned issuer/serial ID */
 	struct asymmetric_key_id *raw_skid;	/* Owned optional SKID */
+	struct asymmetric_key_id *raw_auth_id;	/* Owned optional AKID issuer/serial */
+	struct asymmetric_key_id *raw_auth_skid; /* Owned optional AKID key ID */
 };
 
 /*
@@ -42,7 +44,8 @@ extern void x509_free_certificate(struct x509_certificate *cert);
 extern struct x509_certificate *x509_cert_parse(const void *data, size_t datalen);
 /*
  * The raw DER copy and binary identities belong to the certificate until
- * x509_free_certificate().  These identities do not establish trust.
+ * x509_free_certificate().  Authority IDs describe the optional AKID,
+ * not certificate or key trust.  No authority ID is synthesized if absent.
  * TBS and signature pointers still borrow the original input; keep it alive
  * for as long as those pointers are used.
  */
