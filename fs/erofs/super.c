@@ -568,7 +568,9 @@ static int erofs_fill_super(struct super_block *sb, void *data, int silent)
 		return err;
 
 	sb->s_flags |= MS_RDONLY | MS_NOATIME;
-	sb->s_maxbytes = MAX_LFS_FILESIZE;
+	/* The legacy mapper uses 32-bit filesystem block counts. */
+	sb->s_maxbytes = min_t(loff_t, MAX_LFS_FILESIZE,
+			       (loff_t)U32_MAX << LOG_BLOCK_SIZE);
 	sb->s_time_gran = 1;
 
 	sb->s_op = &erofs_sops;
