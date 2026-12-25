@@ -359,6 +359,191 @@ static int recover_inode(struct inode *inode, struct page *page)
 	return 0;
 }
 
+#ifdef CONFIG_QUOTA
+/* Android12L tools' NOCRC checkpoint matches the low 32 bits of node
+ * versions. This broader match is only for the selected read-only clean
+ * scan: a possible fsync marker must require recovery, never authorize it.
+ * Ordinary replay retains its existing recoverable-node predicate. */
+static bool f2fs_hidden_por_recoverable(struct f2fs_sb_info *sbi,
+					struct page *page)
+{
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) &&
+	    is_set_ckpt_flags(sbi, CP_NOCRC_RECOVERY_FLAG))
+		return (u32)cur_cp_version(F2FS_CKPT(sbi)) ==
+				(u32)cpver_of_node(page);
+#endif
+	return is_recoverable_dnode(page);
+}
+
+/* Same recoverable-node and fsync markers as real replay, but never iget,
+ * build a replay list, clear POR or interpret an invalid next as clean.
+ * Caller owns the unpublished clean, quiescent mount and cp_mutex.
+ */
+static int f2fs_hidden_por_scan_chain(struct f2fs_sb_info *sbi,
+		block_t blkaddr, u64 first, u64 end)
+{
+	u64 remaining = end - first;
+
+	while (remaining--) {
+		struct page *page;
+		block_t next;
+
+		if (blkaddr < first || blkaddr >= end ||
+				!is_valid_blkaddr(sbi, blkaddr, META_POR))
+			return -EAGAIN;
+		page = get_tmp_page(sbi, blkaddr);
+		if (IS_ERR_OR_NULL(page))
+			return -EIO;
+		if (page->mapping != META_MAPPING(sbi) ||
+				!PageUptodate(page) || PageError(page) ||
+				f2fs_cp_error(sbi)) {
+			f2fs_put_page(page, 1);
+			return -EIO;
+		}
+		if (PageDirty(page) || PageWriteback(page)) {
+			f2fs_put_page(page, 1);
+			return -EBUSY;
+		}
+		if (!f2fs_hidden_por_recoverable(sbi, page)) {
+			f2fs_put_page(page, 1);
+			return 0;
+		}
+		if (is_fsync_dnode(page)) {
+			f2fs_put_page(page, 1);
+			return 1;
+		}
+		next = next_blkaddr_of_node(page);
+		f2fs_put_page(page, 1);
+		if (next == blkaddr)
+			return -EAGAIN;
+		blkaddr = next;
+		cond_resched();
+	}
+	return -EAGAIN;
+}
+
+bool f2fs_hidden_por_cache_clean(struct f2fs_sb_info *sbi)
+{
+	int i;
+
+	for (i = 0; i < NR_COUNT_TYPE; i++)
+		if (get_pages(sbi, i))
+			return false;
+	if (atomic_read(&sbi->hidden_quota_dirty_pages))
+		return false;
+	return !mapping_tagged(META_MAPPING(sbi), PAGECACHE_TAG_DIRTY) &&
+		!mapping_tagged(META_MAPPING(sbi), PAGECACHE_TAG_WRITEBACK) &&
+		!mapping_tagged(NODE_MAPPING(sbi), PAGECACHE_TAG_DIRTY) &&
+		!mapping_tagged(NODE_MAPPING(sbi), PAGECACHE_TAG_WRITEBACK);
+}
+
+/* The deferred controller is allocated before the scan, but has no task.
+ * Inspect genuine queues under their lock; never issue or drop a command.
+ */
+static bool f2fs_hidden_por_discard_idle(struct f2fs_sb_info *sbi)
+{
+	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
+	bool idle;
+	int i;
+
+	if (!dcc || dcc->f2fs_issue_discard ||
+			!ACCESS_ONCE(dcc->transition_paused) ||
+			!mutex_trylock(&dcc->cmd_lock))
+		return false;
+	idle = list_empty(&dcc->entry_list) && !dcc->nr_discards &&
+		list_empty(&dcc->wait_list) && RB_EMPTY_ROOT(&dcc->root) &&
+		!dcc->undiscard_blks && !atomic_read(&dcc->discard_cmd_cnt) &&
+		!atomic_read(&dcc->issing_discard);
+	for (i = 0; i < MAX_PLIST_NUM && idle; i++)
+		idle = list_empty(&dcc->pend_list[i]);
+	mutex_unlock(&dcc->cmd_lock);
+	return idle;
+}
+
+/* Only a future clean initial hidden owner may request this scan. This is
+ * not recover_fsync_data(check_only): no replay inode references or POR
+ * state change. A positive return means actual recovery is required.
+ */
+int f2fs_check_hidden_clean_por_locked(struct f2fs_sb_info *sbi)
+{
+	struct super_block *sb = sbi->sb;
+	struct quota_info *dqopt = sb_dqopt(sb);
+	struct flush_cmd_control *fcc;
+	struct curseg_info *curseg;
+	u64 first, end;
+	int i, ret = -EBUSY;
+
+	lockdep_assert_held(&sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (!f2fs_has_hidden_quota_identity(sbi) || !sbi->ckpt ||
+			!SM_I(sbi) || !NM_I(sbi) ||
+			!SM_I(sbi)->curseg_array || !FREE_I(sbi) ||
+			IS_ERR_OR_NULL(sbi->node_inode) ||
+			IS_ERR_OR_NULL(sbi->meta_inode) || sb->s_root ||
+			(sb->s_flags & (MS_BORN | MS_ACTIVE)) ||
+			!is_sbi_flag_set(sbi, SBI_POR_DOING) ||
+			!is_set_ckpt_flags(sbi, CP_UMOUNT_FLAG) ||
+			is_set_ckpt_flags(sbi, CP_ORPHAN_PRESENT_FLAG) ||
+			is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG) ||
+			sbi->im[ORPHAN_INO].ino_num || f2fs_cp_error(sbi) ||
+			is_sbi_flag_set(sbi, SBI_NEED_FSCK) ||
+			is_sbi_flag_set(sbi, SBI_IS_DIRTY) ||
+			is_sbi_flag_set(sbi, SBI_NEED_CP) ||
+			is_sbi_flag_set(sbi, SBI_IS_CLOSE) ||
+			is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
+			is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) ||
+			is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) ||
+			sbi->gc_thread)
+		return -EINVAL;
+	fcc = SM_I(sbi)->fcc_info;
+	if (!fcc || fcc->f2fs_issue_flush || fcc->dispatch_list ||
+			!llist_empty(&fcc->issue_list) ||
+			atomic_read(&fcc->issing_flush))
+		return -EBUSY;
+	mutex_lock(&dqopt->dqonoff_mutex);
+	if (sb->dq_op == &f2fs_hidden_quota_operations ||
+			(dqopt->flags & DQUOT_QUOTA_SYS_FILE))
+		goto unlock_quota;
+	for (i = 0; i < MAXQUOTAS; i++)
+		if (sb_has_quota_loaded(sb, i) || sb_has_quota_suspended(sb, i) ||
+				dqopt->files[i] || dqopt->ops[i])
+			goto unlock_quota;
+	mutex_unlock(&dqopt->dqonoff_mutex);
+
+	first = MAIN_BLKADDR(sbi);
+	end = first + ((u64)MAIN_SEGS(sbi) << sbi->log_blocks_per_seg);
+	if (end <= first || end > U32_MAX || end != MAX_BLKADDR(sbi))
+		return -EINVAL;
+	curseg = CURSEG_I(sbi, CURSEG_WARM_NODE);
+	if (curseg->segno >= MAIN_SEGS(sbi) ||
+			curseg->next_blkoff >= sbi->blocks_per_seg)
+		return -EINVAL;
+	if (!mutex_trylock(&sbi->cp_mutex))
+		return -EAGAIN;
+	if (!f2fs_hidden_por_cache_clean(sbi) || !f2fs_hidden_por_discard_idle(sbi))
+		goto unlock_cp;
+	ret = f2fs_hidden_por_scan_chain(sbi,
+			NEXT_FREE_BLKADDR(sbi, curseg),
+			first, end);
+	/* Existing recovery removes MAIN physical read cache after its scan.
+	 * This owner has no writable MAIN cache or workers; recheck before
+	 * removing it, and never invalidate unexpected dirty work.
+	 */
+	if (f2fs_hidden_por_cache_clean(sbi))
+		truncate_inode_pages_range(META_MAPPING(sbi),
+			(loff_t)first << PAGE_SHIFT, -1);
+	else if (ret >= 0)
+		ret = -EBUSY;
+unlock_cp:
+	mutex_unlock(&sbi->cp_mutex);
+	return ret;
+unlock_quota:
+	mutex_unlock(&dqopt->dqonoff_mutex);
+	return ret;
+}
+#endif
+
 static int find_fsync_dnodes(struct f2fs_sb_info *sbi, struct list_head *head,
 				bool check_only)
 {
@@ -386,7 +571,7 @@ static int find_fsync_dnodes(struct f2fs_sb_info *sbi, struct list_head *head,
 			goto next;
 
 		if (IS_INODE(page)) {
-			err = f2fs_raw_extra_isize(F2FS_INODE(page),
+			err = f2fs_raw_extra_isize(sbi, F2FS_INODE(page),
 				f2fs_extra_attr_profile_size(sbi,
 					le32_to_cpu(sbi->raw_super->feature)));
 			if (err < 0)

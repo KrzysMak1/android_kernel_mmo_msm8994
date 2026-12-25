@@ -120,6 +120,10 @@ int f2fs_convert_inline_page(struct dnode_of_data *dn, struct page *page)
 	};
 	int dirty, err;
 
+	/* Caller still owns the dnode/page on this early return. Never
+	 * reserve a block or clear a dirty charge after RO admission. */
+	if (unlikely(f2fs_hidden_selected_no_write(fio.sbi)))
+		return f2fs_hidden_terminal_no_write(fio.sbi) ? -EIO : -EROFS;
 	if (!f2fs_exist_data(dn->inode))
 		goto clear_out;
 
@@ -178,6 +182,8 @@ int f2fs_convert_inline_inode(struct inode *inode)
 
 	if (!f2fs_has_inline_data(inode))
 		return 0;
+	if (unlikely(f2fs_hidden_selected_no_write(sbi)))
+		return f2fs_hidden_terminal_no_write(sbi) ? -EIO : -EROFS;
 
 	page = f2fs_grab_cache_page(inode->i_mapping, 0, false);
 	if (!page)
@@ -209,10 +215,13 @@ out:
 
 int f2fs_write_inline_data(struct inode *inode, struct page *page)
 {
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
 	void *src_addr, *dst_addr;
 	struct dnode_of_data dn;
 	int err;
 
+	if (unlikely(f2fs_hidden_selected_no_write(sbi)))
+		return f2fs_hidden_terminal_no_write(sbi) ? -EIO : -EROFS;
 	set_new_dnode(&dn, inode, NULL, NULL, 0);
 	err = get_dnode_of_data(&dn, 0, LOOKUP_NODE);
 	if (err)

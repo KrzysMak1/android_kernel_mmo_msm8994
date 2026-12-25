@@ -85,6 +85,19 @@ config F2FS_FS_ENCRYPTION
 	  efficient since it avoids caching the encrypted and
 	  decrypted pages in the page cache.
 
+config F2FS_HIDDEN_QUOTA_CLEAN
+	bool "Experimental clean Android hidden user/group quota mount"
+	depends on F2FS_FS=y && QUOTA && QFMT_V2=y
+	default n
+	help
+	  Qualify the bounded initial clean user/group system-file quota
+	  owner for selected Android layouts, with actual typed quota
+	  lifecycle ownership. This does not enable project quota,
+	  dirty recovery or remount transitions. Volumes outside the
+	  exact selected feature and geometry profiles remain unsupported.
+	  Leave disabled for the normal device configuration until
+	  real signed-image and device qualification is complete.
+
 config F2FS_IO_TRACE
 	bool "F2FS IO tracer"
 	depends on F2FS_FS

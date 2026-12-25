@@ -1365,7 +1365,7 @@ static int __write_node_page(struct page *page, bool atomic, bool *submitted,
 
 	if (unlikely(is_sbi_flag_set(sbi, SBI_POR_DOING)))
 		goto redirty_out;
-	if (unlikely(f2fs_cp_error(sbi)))
+	if (unlikely(f2fs_cp_error(sbi) || f2fs_hidden_selected_no_write(sbi)))
 		goto redirty_out;
 
 	/* get old block addr of this node page */
@@ -1379,6 +1379,11 @@ static int __write_node_page(struct page *page, bool atomic, bool *submitted,
 		down_read(&sbi->node_write);
 	}
 
+	if (!f2fs_hidden_terminal_write_begin(sbi, wbc->for_reclaim)) {
+		up_read(&sbi->node_write);
+		goto redirty_out;
+	}
+
 	get_node_info(sbi, nid, &ni);
 
 	/* This page is already truncated */
@@ -1387,6 +1392,7 @@ static int __write_node_page(struct page *page, bool atomic, bool *submitted,
 		dec_page_count(sbi, F2FS_DIRTY_NODES);
 		up_read(&sbi->node_write);
 		unlock_page(page);
+		f2fs_hidden_terminal_write_end(sbi);
 		return 0;
 	}
 
@@ -1415,6 +1421,7 @@ static int __write_node_page(struct page *page, bool atomic, bool *submitted,
 	if (submitted)
 		*submitted = fio.submitted;
 
+	f2fs_hidden_terminal_write_end(sbi);
 	return 0;
 
 redirty_out:
@@ -1705,7 +1712,8 @@ static int f2fs_write_node_pages(struct address_space *mapping,
 	struct blk_plug plug;
 	long diff;
 
-	if (unlikely(is_sbi_flag_set(sbi, SBI_POR_DOING)))
+	if (unlikely(is_sbi_flag_set(sbi, SBI_POR_DOING) ||
+			f2fs_hidden_selected_no_write(sbi)))
 		goto skip_write;
 
 	/* balancing f2fs's metadata in background */
@@ -2289,7 +2297,7 @@ int recover_inode_page(struct f2fs_sb_info *sbi, struct page *page)
 #endif
 
 	src = F2FS_INODE(page);
-	extra = f2fs_raw_extra_isize(src, f2fs_extra_attr_profile_size(sbi,
+	extra = f2fs_raw_extra_isize(sbi, src, f2fs_extra_attr_profile_size(sbi,
 					le32_to_cpu(sbi->raw_super->feature)));
 	if (extra < 0)
 		return extra;

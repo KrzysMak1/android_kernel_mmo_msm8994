@@ -23,6 +23,9 @@
 #include "gc.h"
 #include <trace/events/f2fs.h>
 
+static int f2fs_gc_common(struct f2fs_sb_info *sbi, bool sync,
+		bool background, unsigned int segno, bool umount_held);
+
 static int gc_thread_func(void *data)
 {
 	struct f2fs_sb_info *sbi = data;
@@ -42,11 +45,19 @@ static int gc_thread_func(void *data)
 			continue;
 		if (kthread_should_stop())
 			break;
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (!f2fs_clean_mount_workers_ready(sbi))
+			continue;
+#endif
 
 		if (sbi->sb->s_writers.frozen >= SB_FREEZE_WRITE) {
 			increase_sleep_time(gc_th, &wait_ms);
 			continue;
 		}
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (!f2fs_clean_mount_worker_tryget(sbi))
+			continue;
+#endif
 
 #ifdef CONFIG_F2FS_FAULT_INJECTION
 		if (time_to_inject(sbi, FAULT_CHECKPOINT)) {
@@ -68,12 +79,19 @@ static int gc_thread_func(void *data)
 		 * invalidated soon after by user update or deletion.
 		 * So, I'd like to wait some time to collect dirty segments.
 		 */
-		if (!mutex_trylock(&sbi->gc_mutex))
+		if (!mutex_trylock(&sbi->gc_mutex)) {
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+			f2fs_clean_mount_worker_put(sbi);
+#endif
 			continue;
+		}
 
 		if (!is_idle(sbi)) {
 			increase_sleep_time(gc_th, &wait_ms);
 			mutex_unlock(&sbi->gc_mutex);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+			f2fs_clean_mount_worker_put(sbi);
+#endif
 			continue;
 		}
 
@@ -85,6 +103,13 @@ static int gc_thread_func(void *data)
 		stat_inc_bggc_count(sbi);
 
 		/* if return value is not zero, no victim was selected */
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED)) {
+			if (f2fs_gc_common(sbi, test_opt(sbi, FORCE_FG_GC),
+					   true, NULL_SEGNO, true))
+				wait_ms = gc_th->no_gc_sleep_time;
+		} else
+#endif
 		if (f2fs_gc(sbi, test_opt(sbi, FORCE_FG_GC), true, NULL_SEGNO))
 			wait_ms = gc_th->no_gc_sleep_time;
 
@@ -92,13 +117,21 @@ static int gc_thread_func(void *data)
 				prefree_segments(sbi), free_segments(sbi));
 
 		/* balancing f2fs's metadata periodically */
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED))
+			f2fs_balance_fs_bg_locked(sbi);
+		else
+#endif
 		f2fs_balance_fs_bg(sbi);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		f2fs_clean_mount_worker_put(sbi);
+#endif
 
 	} while (!kthread_should_stop());
 	return 0;
 }
 
-int start_gc_thread(struct f2fs_sb_info *sbi)
+static int start_gc_thread_common(struct f2fs_sb_info *sbi, bool deferred)
 {
 	struct f2fs_gc_kthread *gc_th;
 	dev_t dev = sbi->sb->s_bdev->bd_dev;
@@ -118,7 +151,11 @@ int start_gc_thread(struct f2fs_sb_info *sbi)
 
 	sbi->gc_thread = gc_th;
 	init_waitqueue_head(&sbi->gc_thread->gc_wait_queue_head);
-	sbi->gc_thread->f2fs_gc_task = kthread_run(gc_thread_func, sbi,
+	if (deferred)
+		sbi->gc_thread->f2fs_gc_task = kthread_create(gc_thread_func, sbi,
+			"f2fs_gc-%u:%u", MAJOR(dev), MINOR(dev));
+	else
+		sbi->gc_thread->f2fs_gc_task = kthread_run(gc_thread_func, sbi,
 			"f2fs_gc-%u:%u", MAJOR(dev), MINOR(dev));
 	if (IS_ERR(gc_th->f2fs_gc_task)) {
 		err = PTR_ERR(gc_th->f2fs_gc_task);
@@ -128,6 +165,31 @@ int start_gc_thread(struct f2fs_sb_info *sbi)
 out:
 	return err;
 }
+
+int start_gc_thread(struct f2fs_sb_info *sbi)
+{
+	return start_gc_thread_common(sbi, false);
+}
+
+#ifdef CONFIG_QUOTA
+int f2fs_prepare_gc_thread_locked(struct f2fs_sb_info *sbi)
+{
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (!f2fs_has_hidden_quota_identity(sbi) || sbi->gc_thread ||
+	    !test_opt(sbi, BG_GC) || f2fs_readonly(sbi->sb))
+		return -EINVAL;
+	return start_gc_thread_common(sbi, true);
+}
+
+void f2fs_wake_gc_thread_locked(struct f2fs_sb_info *sbi)
+{
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (sbi->gc_thread)
+		wake_up_process(sbi->gc_thread->f2fs_gc_task);
+}
+#endif
 
 void stop_gc_thread(struct f2fs_sb_info *sbi)
 {
@@ -574,7 +636,7 @@ static int f2fs_gc_data_addr(struct f2fs_sb_info *sbi, struct page *page,
 		return 0;
 	}
 
-	extra = f2fs_raw_extra_isize(ri, f2fs_extra_attr_profile_size(sbi,
+	extra = f2fs_raw_extra_isize(sbi, ri, f2fs_extra_attr_profile_size(sbi,
 					le32_to_cpu(sbi->raw_super->feature)));
 	if (extra < 0)
 		return extra;
@@ -1076,8 +1138,8 @@ next:
 	return sec_freed;
 }
 
-int f2fs_gc(struct f2fs_sb_info *sbi, bool sync,
-			bool background, unsigned int segno)
+static int f2fs_gc_common(struct f2fs_sb_info *sbi, bool sync,
+		bool background, unsigned int segno, bool umount_held)
 {
 	int gc_type = sync ? FG_GC : BG_GC;
 	int sec_freed = 0;
@@ -1105,6 +1167,10 @@ gc_more:
 		ret = -EIO;
 		goto stop;
 	}
+	if (unlikely(f2fs_hidden_selected_no_write(sbi))) {
+		ret = f2fs_hidden_terminal_no_write(sbi) ? -EIO : -EROFS;
+		goto stop;
+	}
 
 	if (gc_type == BG_GC && has_not_enough_free_secs(sbi, 0, 0)) {
 		/*
@@ -1113,7 +1179,8 @@ gc_more:
 		 * secure free segments which doesn't need fggc any more.
 		 */
 		if (prefree_segments(sbi)) {
-			ret = write_checkpoint(sbi, &cpc);
+			ret = umount_held ? write_checkpoint_locked(sbi, &cpc) :
+				write_checkpoint(sbi, &cpc);
 			if (ret)
 				goto stop;
 		}
@@ -1157,7 +1224,8 @@ gc_more:
 		}
 
 		if (gc_type == FG_GC)
-			ret = write_checkpoint(sbi, &cpc);
+			ret = umount_held ? write_checkpoint_locked(sbi, &cpc) :
+				write_checkpoint(sbi, &cpc);
 	}
 stop:
 	SIT_I(sbi)->last_victim[ALLOC_NEXT] = 0;
@@ -1169,6 +1237,12 @@ stop:
 	if (sync)
 		ret = sec_freed ? 0 : -EAGAIN;
 	return ret;
+}
+
+int f2fs_gc(struct f2fs_sb_info *sbi, bool sync,
+		bool background, unsigned int segno)
+{
+	return f2fs_gc_common(sbi, sync, background, segno, false);
 }
 
 void build_gc_manager(struct f2fs_sb_info *sbi)
