@@ -590,6 +590,171 @@ static bool is_alive(struct f2fs_sb_info *sbi, struct f2fs_summary *sum,
 	return true;
 }
 
+#ifdef CONFIG_FS_VERITY
+/*
+ * Prepare the raw block migration needed by a future authenticated-data
+ * owner.  Read the actual source before changing its SIT ownership.  Do
+ * not use a cached source as proof of the current disk block's contents.
+ * The phase-4 caller holds both DIO/GC semaphores and gc_mutex.  This
+ * path is still selected only for the existing encrypted regular files.
+ */
+static int move_data_block_raw(struct inode *inode, block_t bidx,
+				unsigned int segno, int off)
+{
+	struct f2fs_io_info fio = {
+		.sbi = F2FS_I_SB(inode),
+		.type = DATA,
+		.temp = COLD,
+		.op = REQ_OP_READ,
+		.op_flags = REQ_SYNC,
+		.encrypted_page = NULL,
+		.in_list = false,
+	};
+	struct dnode_of_data dn;
+	struct f2fs_summary sum;
+	struct node_info ni;
+	struct page *page, *mpage;
+	block_t newaddr;
+	int err;
+
+	lockdep_assert_held(&fio.sbi->gc_mutex);
+	lockdep_assert_held(&F2FS_I(inode)->dio_rwsem[READ]);
+	lockdep_assert_held(&F2FS_I(inode)->dio_rwsem[WRITE]);
+
+	/* Pin and lock the ordinary file page without reading its contents. */
+	page = f2fs_grab_cache_page(inode->i_mapping, bidx, false);
+	if (!page)
+		return -ENOMEM;
+
+	err = -ENOENT;
+	if (!check_valid_map(fio.sbi, segno, off))
+		goto out;
+	if (f2fs_is_atomic_file(inode)) {
+		err = -EAGAIN;
+		goto out;
+	}
+
+	set_new_dnode(&dn, inode, NULL, NULL, 0);
+	err = get_dnode_of_data(&dn, bidx, LOOKUP_NODE);
+	if (err)
+		goto out;
+
+	if (unlikely(dn.data_blkaddr == NULL_ADDR)) {
+		ClearPageUptodate(page);
+		err = -ENOENT;
+		goto put_out;
+	}
+	if (dn.data_blkaddr != START_BLOCK(fio.sbi, segno) + off) {
+		err = -ENOENT;
+		goto put_out;
+	}
+
+	/* Complete any outstanding data and raw block writes first. */
+	f2fs_wait_on_page_writeback(page, DATA, true);
+	f2fs_wait_on_encrypted_page_writeback(fio.sbi, dn.data_blkaddr);
+
+	get_node_info(fio.sbi, dn.nid, &ni);
+	set_summary(&sum, dn.nid, dn.ofs_in_node, ni.version);
+	fio.page = page;
+	fio.new_blkaddr = fio.old_blkaddr = dn.data_blkaddr;
+
+	/*
+	 * Read raw source bytes in META_MAPPING.  The old cache does not
+	 * have the mature source-cache invalidation contract across IPU/DIO,
+	 * so always submit the disk read instead of reusing PageUptodate.
+	 */
+	mpage = f2fs_grab_cache_page(META_MAPPING(fio.sbi), fio.old_blkaddr,
+					false);
+	if (!mpage) {
+		err = -ENOMEM;
+		goto put_out;
+	}
+	f2fs_wait_on_page_writeback(mpage, DATA, true);
+	if (PageDirty(mpage)) {
+		err = -EAGAIN;
+		goto put_source;
+	}
+	ClearPageUptodate(mpage);
+	ClearPageError(mpage);
+	fio.encrypted_page = mpage;
+	err = f2fs_submit_page_bio(&fio);
+	if (err)
+		goto put_source;
+
+	lock_page(mpage);
+	if (unlikely(mpage->mapping != META_MAPPING(fio.sbi) ||
+		     !PageUptodate(mpage) || PageError(mpage))) {
+		err = -EIO;
+		goto put_source;
+	}
+
+	/* The source is now held; allocation changes actual SIT ownership. */
+	allocate_data_block(fio.sbi, NULL, fio.old_blkaddr, &newaddr,
+			    &sum, CURSEG_COLD_DATA, NULL, false);
+	fio.encrypted_page = f2fs_grab_cache_page(META_MAPPING(fio.sbi),
+						newaddr, true);
+	if (!fio.encrypted_page) {
+		err = -ENOMEM;
+		f2fs_put_page(mpage, 1);
+		goto recover_block;
+	}
+
+	f2fs_wait_on_page_writeback(fio.encrypted_page, DATA, true);
+	memcpy(page_address(fio.encrypted_page), page_address(mpage), PAGE_SIZE);
+	SetPageUptodate(fio.encrypted_page);
+	ClearPageError(fio.encrypted_page);
+	f2fs_put_page(mpage, 1);
+	invalidate_mapping_pages(META_MAPPING(fio.sbi), fio.old_blkaddr,
+				 fio.old_blkaddr);
+
+	set_page_dirty(fio.encrypted_page);
+	if (clear_page_dirty_for_io(fio.encrypted_page))
+		dec_page_count(fio.sbi, F2FS_DIRTY_META);
+	set_page_writeback(fio.encrypted_page);
+
+	f2fs_wait_on_page_writeback(dn.node_page, NODE, true);
+	fio.op = REQ_OP_WRITE;
+	fio.op_flags = REQ_SYNC | REQ_NOIDLE;
+	fio.new_blkaddr = newaddr;
+	err = f2fs_submit_page_write(&fio);
+	if (err) {
+		/* No page was queued by the target's failed submission. */
+		if (PageWriteback(fio.encrypted_page))
+			end_page_writeback(fio.encrypted_page);
+		ClearPageUptodate(fio.encrypted_page);
+		goto put_target;
+	}
+
+	/* Publish the new dnode address only after actual accepted submission. */
+	f2fs_update_data_blkaddr(&dn, newaddr);
+	set_inode_flag(inode, FI_APPEND_WRITE);
+	if (page->index == 0)
+		set_inode_flag(inode, FI_FIRST_BLOCK_WRITTEN);
+	f2fs_put_page(fio.encrypted_page, 1);
+	goto put_out;
+
+put_target:
+	f2fs_put_page(fio.encrypted_page, 1);
+	invalidate_mapping_pages(META_MAPPING(fio.sbi), newaddr, newaddr);
+recover_block:
+	__f2fs_replace_block(fio.sbi, &sum, newaddr, fio.old_blkaddr,
+			     true, true);
+	goto put_out;
+put_source:
+	f2fs_put_page(mpage, 1);
+put_out:
+	f2fs_put_dnode(&dn);
+out:
+	f2fs_put_page(page, 1);
+	return err;
+}
+
+static void move_encrypted_block(struct inode *inode, block_t bidx,
+							unsigned int segno, int off)
+{
+	move_data_block_raw(inode, bidx, segno, off);
+}
+#else
 static void move_encrypted_block(struct inode *inode, block_t bidx,
 							unsigned int segno, int off)
 {
@@ -699,6 +864,8 @@ put_out:
 out:
 	f2fs_put_page(page, 1);
 }
+
+#endif
 
 static void move_data_page(struct inode *inode, block_t bidx, int gc_type,
 							unsigned int segno, int off)
