@@ -104,6 +104,8 @@ int dquot_set_dqblk(struct super_block *sb, struct kqid id,
 		struct fs_disk_quota *di);
 int dquot_get_dqblk_checked(struct super_block *sb, struct kqid id,
 			   struct fs_disk_quota *di);
+int dquot_read_project_snapshot(struct super_block *sb, kprojid_t projid,
+				struct mem_dqblk *snapshot);
 int dquot_set_dqblk_checked(struct super_block *sb, struct kqid id,
 			   struct fs_disk_quota *di);
 int dquot_set_dqinfo_checked(struct super_block *sb, int type,
