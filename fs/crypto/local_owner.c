@@ -12,6 +12,8 @@
 #include <linux/kernel.h>
 #include <linux/fs.h>
 #include <linux/fscrypt.h>
+#include <linux/cred.h>
+#include <linux/key.h>
 #include <linux/dcache.h>
 #include <linux/writeback.h>
 #include <linux/slab.h>
@@ -64,6 +66,8 @@ static void local_free_master_key(struct rcu_head *rcu)
 	WARN_ON_ONCE(refcount_read(&mk->active_refs) != 0);
 #ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
 	WARN_ON_ONCE(mk->v2_secret.hkdf.hmac_tfm);
+	if (mk->key_type == FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER)
+		WARN_ON_ONCE(!list_empty(&mk->v2_claims));
 #endif
 	kzfree(mk);
 	fscrypt_local_keyring_put(keyring);
@@ -93,6 +97,8 @@ static void local_put_activeref(struct fscrypt_local_master_key *mk)
 	WARN_ON_ONCE(mk->secret.size);
 #ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
 	WARN_ON_ONCE(mk->v2_secret.size || mk->v2_secret.hkdf.hmac_tfm);
+	if (mk->key_type == FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER)
+		WARN_ON_ONCE(!list_empty(&mk->v2_claims));
 #endif
 	WARN_ON_ONCE(!list_empty(&mk->inodes));
 	hlist_del_rcu(&mk->node);
@@ -194,6 +200,7 @@ int fscrypt_local_insert_v2_secret(struct fscrypt_local_keyring *keyring,
 		return -ENOMEM;
 	mk->keyring = keyring;
 	mk->key_type = FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER;
+	INIT_LIST_HEAD(&mk->v2_claims);
 	memcpy(mk->identifier, secret->identifier, sizeof(mk->identifier));
 	init_rwsem(&mk->secret_sem);
 	mutex_init(&mk->lifecycle_mutex);
@@ -245,6 +252,107 @@ fscrypt_local_find_v2(struct fscrypt_local_keyring *keyring, const u8 *identifie
 out:
 	rcu_read_unlock();
 	return mk;
+}
+/*
+ * The current Android common private owner keeps a separate list of
+ * quota-backed user claims instead of a named keyring. Each element owns
+ * the held reference to its ordinary, unlinked key-quota ticket.
+ */
+struct fscrypt_local_v2_claim {
+	struct list_head link;
+	kuid_t uid;
+	struct key *quota_key;
+};
+
+static struct fscrypt_local_v2_claim *
+local_find_claim_locked(struct fscrypt_local_master_key *mk)
+{
+	struct fscrypt_local_v2_claim *claim;
+	kuid_t uid = current_fsuid();
+
+	lockdep_assert_held(&mk->secret_sem);
+	list_for_each_entry(claim, &mk->v2_claims, link) {
+		if (uid_eq(claim->uid, uid))
+			return claim;
+	}
+	return NULL;
+}
+
+bool fscrypt_local_v2_has_claim_locked(struct fscrypt_local_master_key *mk)
+{
+	if (mk->key_type != FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER)
+		return false;
+	return local_find_claim_locked(mk) != NULL;
+}
+
+unsigned int fscrypt_local_v2_claim_count_locked(struct fscrypt_local_master_key *mk)
+{
+	struct fscrypt_local_v2_claim *claim;
+	unsigned int count = 0;
+
+	if (mk->key_type != FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER)
+		return 0;
+	lockdep_assert_held(&mk->secret_sem);
+	list_for_each_entry(claim, &mk->v2_claims, link)
+		count++;
+	return count;
+}
+
+int fscrypt_local_v2_add_claim_locked(struct fscrypt_local_master_key *mk)
+{
+	struct fscrypt_local_v2_claim *claim;
+	struct key *quota_key;
+	kuid_t uid = current_fsuid();
+
+	lockdep_assert_held(&mk->secret_sem);
+	if (mk->key_type != FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER ||
+	    !mk->v2_secret.size || !mk->v2_secret.hkdf.hmac_tfm)
+		return -EINVAL;
+	if (local_find_claim_locked(mk))
+		return -EEXIST;
+
+	quota_key = fscrypt_alloc_v2_claim(mk->identifier);
+	if (IS_ERR(quota_key))
+		return PTR_ERR(quota_key);
+	claim = kzalloc(sizeof(*claim), GFP_NOFS);
+	if (!claim) {
+		key_put(quota_key);
+		return -ENOMEM;
+	}
+	claim->uid = uid;
+	claim->quota_key = quota_key;
+	list_add(&claim->link, &mk->v2_claims);
+	return 0;
+}
+
+static void local_free_claim(struct fscrypt_local_v2_claim *claim)
+{
+	list_del(&claim->link);
+	key_put(claim->quota_key);
+	kfree(claim);
+}
+
+int fscrypt_local_v2_remove_claim_locked(struct fscrypt_local_master_key *mk)
+{
+	struct fscrypt_local_v2_claim *claim;
+
+	if (mk->key_type != FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER)
+		return -EINVAL;
+	claim = local_find_claim_locked(mk);
+	if (!claim)
+		return -ENOKEY;
+	local_free_claim(claim);
+	return 0;
+}
+
+/* Terminal owner destruction, not a user remove-all operation. */
+static void local_clear_claims_locked(struct fscrypt_local_master_key *mk)
+{
+	struct fscrypt_local_v2_claim *claim, *tmp;
+
+	lockdep_assert_held(&mk->secret_sem);
+	list_for_each_entry_safe(claim, tmp, &mk->v2_claims, link)
+		local_free_claim(claim);
 }
 #endif
 
@@ -347,6 +455,7 @@ static void local_wipe_secret_locked(struct fscrypt_local_master_key *mk)
 	down_write(&mk->secret_sem);
 #ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
 	if (mk->key_type == FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER) {
+		local_clear_claims_locked(mk);
 		present = mk->v2_secret.size != 0;
 		if (present)
 			fscrypt_destroy_v2_secret(&mk->v2_secret);
