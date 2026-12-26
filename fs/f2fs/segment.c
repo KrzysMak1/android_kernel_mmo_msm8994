@@ -2521,8 +2521,9 @@ unlock_dirty:
  * ownership at switch and committed readback.
  * No cursor, summary, allocation or media write is performed here.
  */
-int f2fs_hidden_por_check_warm_handoff_locked(struct f2fs_sb_info *sbi,
-				   block_t old_node, block_t *retained)
+static int f2fs_hidden_por_check_warm_handoff_held(struct f2fs_sb_info *sbi,
+				   block_t old_node, block_t *retained,
+				   struct f2fs_hidden_por_warm_reservation *owner)
 {
 	struct f2fs_hidden_por_warm_reservation *res = &sbi->hidden_por_warm;
 	struct curseg_info *curseg;
@@ -2535,56 +2536,53 @@ int f2fs_hidden_por_check_warm_handoff_locked(struct f2fs_sb_info *sbi,
 	bool owned;
 	int ret = -EINVAL;
 
-	if (!retained || !f2fs_hidden_por_warm_context(sbi) ||
-	    !is_valid_blkaddr(sbi, old_node, META_POR))
-		return ret;
 	curseg = CURSEG_I(sbi, CURSEG_WARM_NODE);
 	sit_i = SIT_I(sbi);
 	dirty_i = DIRTY_I(sbi);
 	free_i = FREE_I(sbi);
 
-	mutex_lock(&curseg->curseg_mutex);
-	mutex_lock(&sit_i->sentry_lock);
-	mutex_lock(&dirty_i->seglist_lock);
+	lockdep_assert_held(&curseg->curseg_mutex);
+	lockdep_assert_held(&sit_i->sentry_lock);
+	lockdep_assert_held(&dirty_i->seglist_lock);
 	if (!res->active || curseg->segno != res->source_segno ||
 	    curseg->next_blkoff != res->source_blkoff ||
 	    !curseg->sum_blk ||
 	    GET_SUM_TYPE(&curseg->sum_blk->footer) != SUM_TYPE_NODE)
-		goto unlock_dirty;
+		goto out;
 	logged = NEXT_FREE_BLKADDR(sbi, curseg);
 	dest = res->destination_segno;
 	if (!f2fs_hidden_por_source_pair(sbi, logged, logged + 1) ||
 	    dest >= MAIN_SEGS(sbi) || dest == res->source_segno ||
 	    !f2fs_hidden_por_empty_destination(sbi, dest))
-		goto unlock_dirty;
+		goto out;
 
 	old_seg = GET_SEGNO(sbi, old_node);
 	old_off = GET_BLKOFF_FROM_SEG0(sbi, old_node);
 	if (old_seg >= MAIN_SEGS(sbi) || old_seg == dest)
-		goto unlock_dirty;
+		goto out;
 	prior = get_seg_entry(sbi, old_seg);
 	if (prior->type >= NR_CURSEG_TYPE || !IS_NODESEG(prior->type) ||
 	    !f2fs_test_bit(old_off, prior->cur_valid_map) ||
 	    !f2fs_test_bit(old_off, prior->ckpt_valid_map))
-		goto unlock_dirty;
+		goto out;
 	src = get_seg_entry(sbi, res->source_segno);
 	if (src->valid_blocks != src->ckpt_valid_blocks ||
 	    memcmp(src->cur_valid_map, src->ckpt_valid_map, SIT_VBLOCK_MAP_SIZE))
-		goto unlock_dirty;
+		goto out;
 	for (off = 0; off < sbi->blocks_per_seg; off++) {
 		block_t addr;
 
 		if (!f2fs_test_bit(off, src->cur_valid_map))
 			continue;
 		if (off >= res->source_blkoff)
-			goto unlock_dirty;
+			goto out;
 		count++;
 		addr = START_BLOCK(sbi, res->source_segno) + off;
 		if (addr != old_node && witness == NULL_ADDR)
 			witness = addr;
 	}
 	if (count != src->valid_blocks || witness == NULL_ADDR)
-		goto unlock_dirty;
+		goto out;
 
 	spin_lock(&free_i->segmap_lock);
 	owned = test_bit(res->source_segno, free_i->free_segmap) &&
@@ -2599,13 +2597,44 @@ int f2fs_hidden_por_check_warm_handoff_locked(struct f2fs_sb_info *sbi,
 	spin_unlock(&free_i->segmap_lock);
 	if (owned) {
 		*retained = witness;
+		if (owner)
+			*owner = *res;
 		ret = 0;
 	}
-unlock_dirty:
+out:
+	return ret;
+}
+
+static int f2fs_hidden_por_capture_warm_handoff_locked(struct f2fs_sb_info *sbi,
+				   block_t old_node, block_t *retained,
+				   struct f2fs_hidden_por_warm_reservation *owner)
+{
+	struct curseg_info *curseg;
+	struct sit_info *sit_i;
+	struct dirty_seglist_info *dirty_i;
+	int ret;
+
+	if (!retained || !f2fs_hidden_por_warm_context(sbi) ||
+	    !is_valid_blkaddr(sbi, old_node, META_POR))
+		return -EINVAL;
+	curseg = CURSEG_I(sbi, CURSEG_WARM_NODE);
+	sit_i = SIT_I(sbi);
+	dirty_i = DIRTY_I(sbi);
+	mutex_lock(&curseg->curseg_mutex);
+	mutex_lock(&sit_i->sentry_lock);
+	mutex_lock(&dirty_i->seglist_lock);
+	ret = f2fs_hidden_por_check_warm_handoff_held(sbi, old_node, retained, owner);
 	mutex_unlock(&dirty_i->seglist_lock);
 	mutex_unlock(&sit_i->sentry_lock);
 	mutex_unlock(&curseg->curseg_mutex);
 	return ret;
+}
+
+int f2fs_hidden_por_check_warm_handoff_locked(struct f2fs_sb_info *sbi,
+				   block_t old_node, block_t *retained)
+{
+	return f2fs_hidden_por_capture_warm_handoff_locked(sbi, old_node, retained,
+							 NULL);
 }
 
 /*
@@ -2623,6 +2652,7 @@ int f2fs_hidden_por_read_warm_ssa_locked(struct f2fs_sb_info *sbi,
 				struct f2fs_hidden_por_warm_ssa_snapshot *snapshot)
 {
 	struct f2fs_hidden_por_warm_ssa_snapshot *saved;
+	struct f2fs_hidden_por_warm_reservation owner, after_owner;
 	struct page *page;
 	block_t witness, after, addr;
 	u64 sum;
@@ -2632,7 +2662,8 @@ int f2fs_hidden_por_read_warm_ssa_locked(struct f2fs_sb_info *sbi,
 	    PAGE_SIZE != F2FS_BLKSIZE ||
 	    sizeof(saved->persisted) != F2FS_BLKSIZE)
 		return -EINVAL;
-	ret = f2fs_hidden_por_check_warm_handoff_locked(sbi, old_node, &witness);
+	ret = f2fs_hidden_por_capture_warm_handoff_locked(sbi, old_node, &witness,
+						      &owner);
 	if (ret)
 		return ret;
 	sum = (u64)SM_I(sbi)->ssa_blkaddr + GET_SEGNO(sbi, witness);
@@ -2647,6 +2678,9 @@ int f2fs_hidden_por_read_warm_ssa_locked(struct f2fs_sb_info *sbi,
 	saved->old_node = old_node;
 	saved->retained = witness;
 	saved->ssa_blkaddr = addr;
+	saved->source_segno = owner.source_segno;
+	saved->source_blkoff = owner.source_blkoff;
+	saved->destination_segno = owner.destination_segno;
 	if (saved->cp_pack != 1 && saved->cp_pack != 2) {
 		ret = -EINVAL;
 		goto out;
@@ -2671,10 +2705,14 @@ out_wait:
 	f2fs_wait_bio_lifetime(sbi);
 	if (ret)
 		goto out;
-	ret = f2fs_hidden_por_check_warm_handoff_locked(sbi, old_node, &after);
+	ret = f2fs_hidden_por_capture_warm_handoff_locked(sbi, old_node, &after,
+						      &after_owner);
 	if (ret)
 		goto out;
-	if (after != witness || saved->cp_version != cur_cp_version(F2FS_CKPT(sbi)) ||
+	if (after != witness || after_owner.source_segno != owner.source_segno ||
+	    after_owner.source_blkoff != owner.source_blkoff ||
+	    after_owner.destination_segno != owner.destination_segno ||
+	    saved->cp_version != cur_cp_version(F2FS_CKPT(sbi)) ||
 	    saved->cp_pack != sbi->cur_cp_pack) {
 		ret = -EIO;
 		goto out;
@@ -2682,6 +2720,106 @@ out_wait:
 	memcpy(snapshot, saved, sizeof(*saved));
 out:
 	kfree(saved);
+	return ret;
+}
+
+/*
+ * Caller holds the native write-side ordering (current, then SIT), and
+ * the unpublished owner has already rechecked the reservation under the
+ * dirty-list lock. The page is acquired only after releasing that lock.
+ * The prior snapshot was read afresh from media; this acquisition may
+ * use that cache page but must match every byte and the exact CP epoch.
+ */
+static struct page *f2fs_hidden_por_get_warm_switch_page_held(
+		struct f2fs_sb_info *sbi,
+		const struct f2fs_hidden_por_warm_ssa_snapshot *snapshot,
+		block_t witness)
+{
+	struct curseg_info *curseg = CURSEG_I(sbi, CURSEG_WARM_NODE);
+	struct page *page;
+	u64 sum;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	lockdep_assert_held(&sbi->cp_mutex);
+	lockdep_assert_held(&curseg->curseg_mutex);
+	lockdep_assert_held(&SIT_I(sbi)->sentry_lock);
+	sum = (u64)SM_I(sbi)->ssa_blkaddr + GET_SEGNO(sbi, witness);
+	if (snapshot->retained != witness || sum > UINT_MAX ||
+	    snapshot->ssa_blkaddr != (block_t)sum ||
+	    !is_valid_blkaddr(sbi, snapshot->ssa_blkaddr, META_SSA) ||
+	    snapshot->cp_version != cur_cp_version(F2FS_CKPT(sbi)) ||
+	    (snapshot->cp_pack != 1 && snapshot->cp_pack != 2) ||
+	    snapshot->cp_pack != sbi->cur_cp_pack)
+		return ERR_PTR(-EINVAL);
+
+	page = f2fs_get_summary_page(sbi, snapshot->ssa_blkaddr, true);
+	if (IS_ERR(page))
+		return page;
+	if (!PageLocked(page) || !page_address(page) ||
+	    page->mapping != META_MAPPING(sbi) ||
+	    page->mapping->a_ops != &f2fs_meta_aops ||
+	    page->index != snapshot->ssa_blkaddr ||
+	    !PageUptodate(page) || PageError(page) ||
+	    PageDirty(page) || PageWriteback(page) ||
+	    memcmp(page_address(page), &snapshot->persisted, F2FS_BLKSIZE)) {
+		f2fs_put_page(page, 1);
+		return ERR_PTR(-EIO);
+	}
+	return page;
+}
+
+/*
+ * Exercise the actual ordered acquisition without altering the page,
+ * summary cursor, or allocator. A future mutation must keep the actual
+ * page and native locks until its checked handoff, independently prove
+ * witness retention through all producers, and own terminal cancellation.
+ */
+int f2fs_hidden_por_check_warm_switch_locked(struct f2fs_sb_info *sbi,
+				const struct f2fs_hidden_por_warm_ssa_snapshot *snapshot)
+{
+	struct f2fs_hidden_por_warm_reservation owner;
+	struct curseg_info *curseg;
+	struct sit_info *sit_i;
+	struct dirty_seglist_info *dirty_i;
+	struct page *page;
+	block_t witness;
+	int ret;
+
+	if (!snapshot || sbi->blocksize != F2FS_BLKSIZE ||
+	    PAGE_SIZE != F2FS_BLKSIZE ||
+	    sizeof(snapshot->persisted) != F2FS_BLKSIZE ||
+	    !f2fs_hidden_por_warm_context(sbi) ||
+	    !is_valid_blkaddr(sbi, snapshot->old_node, META_POR))
+		return -EINVAL;
+	f2fs_wait_bio_lifetime(sbi);
+	curseg = CURSEG_I(sbi, CURSEG_WARM_NODE);
+	sit_i = SIT_I(sbi);
+	dirty_i = DIRTY_I(sbi);
+	mutex_lock(&curseg->curseg_mutex);
+	mutex_lock(&sit_i->sentry_lock);
+	mutex_lock(&dirty_i->seglist_lock);
+	ret = f2fs_hidden_por_check_warm_handoff_held(sbi, snapshot->old_node,
+						     &witness, &owner);
+	if (!ret && (owner.source_segno != snapshot->source_segno ||
+	    owner.source_blkoff != snapshot->source_blkoff ||
+	    owner.destination_segno != snapshot->destination_segno))
+		ret = -EINVAL;
+	mutex_unlock(&dirty_i->seglist_lock);
+	if (ret)
+		goto out;
+	page = f2fs_hidden_por_get_warm_switch_page_held(sbi, snapshot, witness);
+	if (IS_ERR(page)) {
+		ret = PTR_ERR(page);
+		goto out;
+	}
+	f2fs_put_page(page, 1);
+out:
+	mutex_unlock(&sit_i->sentry_lock);
+	mutex_unlock(&curseg->curseg_mutex);
+	f2fs_wait_bio_lifetime(sbi);
+	if (!ret && !f2fs_hidden_por_warm_context(sbi))
+		ret = -EIO;
 	return ret;
 }
 
