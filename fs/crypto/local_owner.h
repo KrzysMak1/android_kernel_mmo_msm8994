@@ -22,8 +22,13 @@ struct fscrypt_local_master_key {
 	struct fscrypt_local_keyring *keyring;
 	struct hlist_node node;
 	struct rcu_head rcu;
+	u8 key_type; /* immutable FSCRYPT_KEY_SPEC_TYPE_* */
 	u8 descriptor[FS_KEY_DESCRIPTOR_SIZE];
 	struct fscrypt_key secret;
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+	u8 identifier[FSCRYPT_V2_IDENTIFIER_SIZE]; /* immutable lookup identity */
+	struct fscrypt_v2_secret v2_secret;
+#endif
 	struct rw_semaphore secret_sem;
 	struct mutex lifecycle_mutex;
 	refcount_t struct_refs; /* active anchor plus temporary lookups */
@@ -68,6 +73,18 @@ void fscrypt_local_keyring_put(struct fscrypt_local_keyring *keyring);
 struct fscrypt_local_master_key *
 fscrypt_local_find_v1(struct fscrypt_local_keyring *keyring, const u8 *descriptor);
 void fscrypt_local_master_key_put(struct fscrypt_local_master_key *mk);
+
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+/*
+ * Internal privileged new-object insertion only; no V2 user claims,
+ * re-add, inode attachment or key management dispatch. Caller pins the
+ * table. The initialized private secret transfers only on success.
+ */
+int fscrypt_local_insert_v2_secret(struct fscrypt_local_keyring *keyring,
+				   struct fscrypt_v2_secret *secret);
+struct fscrypt_local_master_key *
+fscrypt_local_find_v2(struct fscrypt_local_keyring *keyring, const u8 *identifier);
+#endif
 
 /* Internal dormant cipher route; no current filesystem caller. */
 int fscrypt_local_get_encryption_info_v1(struct inode *inode);
