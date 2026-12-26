@@ -777,6 +777,126 @@ static int f2fs_unfreeze(struct super_block *sb)
 	return 0;
 }
 
+#ifdef CONFIG_QUOTA
+static int f2fs_hidden_qcop_state(struct f2fs_sb_info *sbi, int type,
+				 bool write);
+
+/*
+ * Adapt upstream project statfs to native quota bytes. Report a conservative
+ * intersection of the filesystem's global and project's available space.
+ * Subtract allocated and reserved bytes before rounding to full F2FS
+ * blocks, without adding two signed quota quantities. A nonzero limit
+ * smaller than one block is still a limit, not unlimited quota.
+ */
+static int f2fs_project_statfs_apply(struct kstatfs *buf,
+				     const struct mem_dqblk *dq, unsigned int bits)
+{
+	u64 limit, remaining;
+
+	if (bits != F2FS_BLKSIZE_BITS || buf->f_bsize != F2FS_BLKSIZE ||
+	    dq->dqb_bsoftlimit < 0 || dq->dqb_bhardlimit < 0 ||
+	    dq->dqb_curspace < 0 || dq->dqb_rsvspace < 0 ||
+	    dq->dqb_isoftlimit < 0 || dq->dqb_ihardlimit < 0 ||
+	    dq->dqb_curinodes < 0)
+		return -EINVAL;
+
+	limit = min_not_zero(dq->dqb_bsoftlimit, dq->dqb_bhardlimit);
+	if (limit) {
+		remaining = limit > (u64)dq->dqb_curspace ?
+				limit - dq->dqb_curspace : 0;
+		remaining = remaining > (u64)dq->dqb_rsvspace ?
+				remaining - dq->dqb_rsvspace : 0;
+		buf->f_blocks = min(buf->f_blocks, limit >> bits);
+		buf->f_bfree = min(buf->f_bfree, remaining >> bits);
+		buf->f_bavail = min(buf->f_bavail, remaining >> bits);
+	}
+	limit = min_not_zero(dq->dqb_isoftlimit, dq->dqb_ihardlimit);
+	if (limit) {
+		remaining = limit > (u64)dq->dqb_curinodes ?
+				limit - dq->dqb_curinodes : 0;
+		buf->f_files = min(buf->f_files, limit);
+		buf->f_ffree = min(buf->f_ffree, remaining);
+	}
+	return 0;
+}
+
+/*
+ * Statfs can already own s_umount read (ustat) or run on a frozen
+ * filesystem. Use the actual no-instantiation quota snapshot; never
+ * acquire a mount writer or invoke ordinary dqget/dqput here.
+ *
+ * Lifecycle reader protects provider and limit-enable state, not numeric
+ * usage. Project namespace protection is needed to observe the inode's
+ * identity, but must be dropped before the generic quota mutexes. After
+ * the read, recheck the same identity and owner before applying limits.
+ */
+static int f2fs_project_statfs(struct inode *inode, struct kstatfs *buf)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	struct f2fs_inode_info *fi = F2FS_I(inode);
+	struct super_block *sb = inode->i_sb;
+	struct mem_dqblk dq;
+	kprojid_t projid;
+	int ret = 0;
+
+	/* A statfs racing a project flag/limit change is advisory. Skip
+	 * ordinary global views early, then recheck selected views locked. */
+	if (!S_ISDIR(inode->i_mode) ||
+	    !f2fs_has_project_hidden_quota_identity(sbi) ||
+	    !(ACCESS_ONCE(fi->i_flags) & F2FS_PROJINHERIT_FL) ||
+	    !sb_has_quota_limits_enabled(sb, PRJQUOTA))
+		return 0;
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return -EAGAIN;
+	if (!sb_has_quota_limits_enabled(sb, PRJQUOTA))
+		goto out_lifecycle;
+	if (!down_read_trylock(&sbi->project_namespace_sem)) {
+		ret = -EAGAIN;
+		goto out_lifecycle;
+	}
+	if (!(ACCESS_ONCE(fi->i_flags) & F2FS_PROJINHERIT_FL)) {
+		up_read(&sbi->project_namespace_sem);
+		goto out_lifecycle;
+	}
+	if (!f2fs_project_ops_selected(sbi) ||
+	    fi->i_extra_isize != F2FS_EXTRA_ATTR_PROJECT_8B_SIZE ||
+	    !f2fs_valid_project_id(fi->i_projid) || IS_NOQUOTA(inode)) {
+		up_read(&sbi->project_namespace_sem);
+		ret = -EIO;
+		goto out_lifecycle;
+	}
+	projid = fi->i_projid;
+	up_read(&sbi->project_namespace_sem);
+
+	ret = f2fs_hidden_qcop_state(sbi, PRJQUOTA, false);
+	if (ret)
+		goto out_lifecycle;
+	ret = dquot_read_project_snapshot(sb, projid, &dq);
+	if (ret)
+		goto out_lifecycle;
+	ret = f2fs_hidden_qcop_state(sbi, PRJQUOTA, false);
+	if (ret)
+		goto out_lifecycle;
+	if (!down_read_trylock(&sbi->project_namespace_sem)) {
+		ret = -EAGAIN;
+		goto out_lifecycle;
+	}
+	if (!(ACCESS_ONCE(fi->i_flags) & F2FS_PROJINHERIT_FL) ||
+	    !projid_eq(fi->i_projid, projid) ||
+	    fi->i_extra_isize != F2FS_EXTRA_ATTR_PROJECT_8B_SIZE ||
+	    IS_NOQUOTA(inode)) {
+		ret = -EAGAIN;
+		goto out_namespace;
+	}
+	ret = f2fs_project_statfs_apply(buf, &dq, sb->s_blocksize_bits);
+out_namespace:
+	up_read(&sbi->project_namespace_sem);
+out_lifecycle:
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return ret;
+}
+#endif
+
 static int f2fs_statfs(struct dentry *dentry, struct kstatfs *buf)
 {
 	struct super_block *sb = dentry->d_sb;
@@ -812,7 +932,11 @@ static int f2fs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_fsid.val[0] = (u32)id;
 	buf->f_fsid.val[1] = (u32)(id >> 32);
 
+#ifdef CONFIG_QUOTA
+	return f2fs_project_statfs(d_inode(dentry), buf);
+#else
 	return 0;
+#endif
 }
 
 static int f2fs_show_options(struct seq_file *seq, struct dentry *root)
