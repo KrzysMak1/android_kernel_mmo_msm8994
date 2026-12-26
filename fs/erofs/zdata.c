@@ -9,6 +9,7 @@
 #include "zstd_workspace.h"
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
 #include "mixed_identity.h"
+#include "mixed_worker.h"
 #endif
 #include <linux/prefetch.h>
 
@@ -1223,6 +1224,11 @@ static int z_erofs_decompress_pcluster(struct super_block *sb,
 	struct z_erofs_deflate_ctx *deflate = NULL;
 	struct xz_dec_microlzma *microlzma = NULL;
 	struct z_erofs_zstd_ctx *zstd = NULL;
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	struct z_erofs_mixed_worker mixed_worker = {};
+	bool mixed = erofs_mixed_config(sb) != NULL;
+	int mixed_err = 0;
+#endif
 	int err;
 
 	might_sleep();
@@ -1230,6 +1236,17 @@ static int z_erofs_decompress_pcluster(struct super_block *sb,
 	DBG_BUGON(!READ_ONCE(cl->nr_pages));
 
 	/* Acquire the private stream before either collection or pagemap lock. */
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	/*
+	 * No admitted image owns a mixed config yet. The future physical
+	 * pcluster owner must hold its workgroup through collection_put.
+	 * A failed lease still follows the common collection cleanup.
+	 */
+	if (mixed)
+		mixed_err = z_erofs_mixed_worker_get(sb, pcl->algorithmformat,
+						     &mixed_worker);
+	else
+#endif
 	if (pcl->algorithmformat == Z_EROFS_COMPRESSION_DEFLATE_RUNTIME)
 		deflate = z_erofs_deflate_context_get();
 	else if (pcl->algorithmformat == Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME)
@@ -1264,7 +1281,11 @@ static int z_erofs_decompress_pcluster(struct super_block *sb,
 	for (i = 0; i < nr_pages; ++i)
 		pages[i] = NULL;
 
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	err = mixed_err;
+#else
 	err = 0;
+#endif
 	z_erofs_pagevec_ctor_init(&ctor, Z_EROFS_NR_INLINE_PAGEVECS,
 				  cl->pagevec, 0);
 
@@ -1369,24 +1390,41 @@ decode_ready:
 
 	inputsize = pcl->metadata_input ? pcl->metadata_size :
 		pcl->pclusterpages * PAGE_SIZE;
-	err = z_erofs_decompress(&(struct z_erofs_decompress_req) {
-					.sb = sb,
-					.in = compressed_pages,
-					.out = pages,
-					.pageofs_out = cl->pageofs,
-					.pageofs_in = pcl->metadata_offset,
-					.metadata_input = pcl->metadata_input,
-					.inputsize = inputsize,
-					.outputsize = outputsize,
-					.alg = pcl->algorithmformat,
-					.inplace_io = overlapped,
-					.partial_decoding = partial
-				 }, pagepool, deflate, microlzma, zstd);
+	{
+		struct z_erofs_decompress_req rq = {
+			.sb = sb,
+			.in = compressed_pages,
+			.out = pages,
+			.pageofs_out = cl->pageofs,
+			.pageofs_in = pcl->metadata_offset,
+			.metadata_input = pcl->metadata_input,
+			.inputsize = inputsize,
+			.outputsize = outputsize,
+			.alg = pcl->algorithmformat,
+			.inplace_io = overlapped,
+			.partial_decoding = partial,
+		};
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+		if (mixed)
+			err = z_erofs_mixed_worker_decompress(&mixed_worker, &rq,
+							       pagepool);
+		else
+#endif
+			err = z_erofs_decompress(&rq, pagepool, deflate, microlzma, zstd);
+	}
 
 out:
-	z_erofs_zstd_context_put(zstd);
-	z_erofs_microlzma_context_put(microlzma);
-	z_erofs_deflate_context_put(deflate);
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	/* Drop the typed lease before ending output pages or the workgroup. */
+	if (mixed)
+		z_erofs_mixed_worker_put(&mixed_worker);
+	else
+#endif
+	{
+		z_erofs_zstd_context_put(zstd);
+		z_erofs_microlzma_context_put(microlzma);
+		z_erofs_deflate_context_put(deflate);
+	}
 	/* Ordinary compressed pages are handled before ending output pages. */
 	for (i = 0; !pcl->metadata_input && i < pcl->pclusterpages; ++i) {
 		page = compressed_pages[i];
