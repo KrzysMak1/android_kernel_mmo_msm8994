@@ -36,6 +36,40 @@ static inline unsigned int xattrblock_offset(struct erofs_sb_info *sbi,
 	return (xattr_id * sizeof(__u32)) % EROFS_BLKSIZ;
 }
 
+#ifdef CONFIG_EROFS_FS_XATTR_FILTER_HELPER
+#include <linux/xxhash.h>
+
+/*
+ * Linux v6.18 and erofs-utils v1.8.4 use an inverted 32-bit filter
+ * over the xattr suffix (not the namespace prefix), seeded by index.
+ * Only decode a known format; the old superblock reserved array and
+ * its existing admission checks remain intact. This is diagnostic
+ * groundwork, not a lookup result or permission/visibility decision.
+ */
+static inline bool erofs_xattr_filter_decode(
+		const struct erofs_super_block *dsb,
+		const struct erofs_xattr_ibody_header *ih, u32 *filter)
+{
+	BUILD_BUG_ON(offsetof(struct erofs_super_block, reserved2) +
+		     EROFS_XATTR_FILTER_RESERVED != 104);
+	BUILD_BUG_ON(sizeof(*ih) != 12);
+	if (!(le32_to_cpu(dsb->feature_compat) &
+	      EROFS_FEATURE_COMPAT_XATTR_FILTER) ||
+	    dsb->reserved2[EROFS_XATTR_FILTER_RESERVED])
+		return false;
+	*filter = le32_to_cpu(ih->h_name_filter);
+	return true;
+}
+
+static inline unsigned int erofs_xattr_filter_hashbit(unsigned int index,
+						     const char *suffix,
+						     size_t len)
+{
+	return xxh32(suffix, len, EROFS_XATTR_FILTER_SEED + index) &
+	       (EROFS_XATTR_FILTER_BITS - 1);
+}
+#endif
+
 #ifdef CONFIG_EROFS_FS_XATTR
 extern const struct xattr_handler erofs_xattr_user_handler;
 extern const struct xattr_handler erofs_xattr_trusted_handler;

@@ -52,6 +52,16 @@ config EROFS_FS_XATTR
 
 	  If unsure, say N.
 
+config EROFS_FS_XATTR_FILTER_HELPER
+	bool "EROFS xattr name filter decoding groundwork"
+	depends on EROFS_FS_XATTR
+	select XXHASH
+	default n
+	help
+	  Make available only the optional on-disk filter decoding helper. No xattr
+	  lookup, listing, permission, or image admission policy uses it yet.
+	  Existing xattr handling and the mounted format policy are unchanged.
+
 config EROFS_FS_POSIX_ACL
 	bool "EROFS Access Control Lists"
 	depends on EROFS_FS_XATTR
