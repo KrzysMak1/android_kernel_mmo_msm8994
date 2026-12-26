@@ -2,8 +2,8 @@
  * Narrow dormant F2FS LZ4 compression prerequisites.
  * GPL version 2.
  *
- * Not in Kbuild: the bounded LZ4 provider currently belongs to EROFS.
- * Common provider ownership must be resolved before F2FS can use it.
+ * Optional bounded decoder prerequisite only: no filesystem read caller.
+ * The common provider is selected independently of EROFS.
  */
 #include <linux/fs.h>
 #include <linux/bio.h>
@@ -17,7 +17,7 @@
 
 #include "f2fs.h"
 #include "compress36.h"
-#include "../erofs/lz4-private/lz4.h"
+#include <linux/lz4-bounded.h>
 
 int f2fs_compression36_cluster_shape(const struct f2fs_super_block *raw,
 		const struct f2fs_inode *ri, u32 logical_block,
