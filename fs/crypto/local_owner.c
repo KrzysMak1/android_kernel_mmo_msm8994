@@ -728,6 +728,50 @@ int fscrypt_local_remove_master_key_v1(struct super_block *sb,
 
 #ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
 /*
+ * Dormant present-owner claim only. The caller retains its actual
+ * initialized private secret (identifier derived from its raw key).
+ * The existing secret and its active anchor are never replaced here.
+ */
+int fscrypt_local_add_present_v2_claim(struct super_block *sb,
+				const struct fscrypt_v2_secret *secret)
+{
+	struct fscrypt_local_keyring *keyring;
+	struct fscrypt_local_master_key *mk;
+	int err;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	if (!sb->s_cop || !secret->hkdf.hmac_tfm ||
+	    secret->size < FSCRYPT_V2_MIN_RAW_KEY_SIZE ||
+	    secret->size > FS_MAX_KEY_SIZE)
+		return -EINVAL;
+	keyring = smp_load_acquire(&sb->s_local_master_keys);
+	if (!keyring)
+		return -ENOKEY;
+	mutex_lock(&keyring->management_mutex);
+	mk = fscrypt_local_find_v2(keyring, secret->identifier);
+	if (!mk) {
+		mutex_unlock(&keyring->management_mutex);
+		return -ENOKEY;
+	}
+	mutex_lock(&mk->lifecycle_mutex);
+	mutex_unlock(&keyring->management_mutex);
+	down_write(&mk->secret_sem);
+
+	err = -ENOKEY;
+	if (mk->v2_secret.size && mk->v2_secret.hkdf.hmac_tfm) {
+		err = fscrypt_local_v2_add_claim_locked(mk);
+		/* A current-fsuid claim is idempotent, not another quota ticket. */
+		if (err == -EEXIST)
+			err = 0;
+	}
+	up_write(&mk->secret_sem);
+	mutex_unlock(&mk->lifecycle_mutex);
+	fscrypt_local_master_key_put(mk);
+	return err;
+}
+
+/*
  * Existing incompletely removed V2 owner only. A future authorized
  * caller owns a real initialized private secret. The provisional quota
  * ticket is not linked before the active reference is acquired. No
