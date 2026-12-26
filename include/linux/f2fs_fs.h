@@ -111,7 +111,10 @@ struct f2fs_super_block {
 	__u8 encrypt_pw_salt[16];	/* Salt used for string2key algorithm */
 	struct f2fs_device devs[MAX_DEVICES];	/* device list */
 	__le32 qf_ino[F2FS_MAX_QUOTAS];	/* quota inode numbers */
-	__u8 reserved[315];		/* valid reserved region */
+	__u8 hot_ext_count;		/* # of hot file extensions (layout only) */
+	__le16 s_encoding;		/* filename charset encoding */
+	__le16 s_encoding_flags;	/* filename charset encoding flags */
+	__u8 reserved[310];		/* remaining opaque reserved region */
 } __packed;
 
 /*
