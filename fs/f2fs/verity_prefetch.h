@@ -13,8 +13,9 @@
  * A private batch of unassociated page references, not published in the
  * page cache.  The caller must keep a genuine inode/metadata owner (and a
  * stable inode address layout) throughout preparation and consumption.
- * This batch takes one additional inode reference until release.  It does
- * not establish verity state, trust, or the right to read any page.
+ * The batch borrows that owner synchronously and never changes its inode
+ * reference count.  It does not establish verity state, trust, or the
+ * right to read any page.
  */
 struct f2fs_verity_prefetch_batch {
 	struct inode *inode;
@@ -24,23 +25,19 @@ struct f2fs_verity_prefetch_batch {
 };
 
 /*
- * Dispose unconsumed pages and the batch's extra reference.  A future
- * internal metadata reader must consume the list synchronously while its
- * original inode owner is still alive.  In particular, do not release the
- * last inode reference from a callback before it unlocks its I/O pages.
+ * Dispose unconsumed pages and clear the borrowed owner.  The internal
+ * metadata reader consumes the list synchronously while its original
+ * inode/mapping owner remains alive.
  */
 static inline void
 f2fs_verity_prefetch_release(struct f2fs_verity_prefetch_batch *batch)
 {
-	struct inode *inode = batch->inode;
-
-	if (!inode)
+	if (!batch->inode)
 		return;
 	put_pages_list(&batch->pages);
 	batch->nr_pages = 0;
 	batch->inode = NULL;
 	memset(&batch->layout, 0, sizeof(batch->layout));
-	iput(inode);
 }
 
 /*
@@ -52,7 +49,7 @@ f2fs_verity_prefetch_release(struct f2fs_verity_prefetch_batch *batch)
  *
  * Initialize batch to zero before first use.  On success it owns only
  * unassociated pages, in the same list order as the F2FS readpages path.
- * No pages (e.g. all cached) is ordinary and leaves no extra inode ref.
+ * No pages (e.g. all cached) is ordinary and clears the borrowed owner.
  * Release the batch after synchronous submission or abandonment; the
  * original metadata owner remains responsible for all actual I/O.
  */
@@ -92,9 +89,7 @@ f2fs_verity_prefetch_prepare(struct inode *inode,
 	if (!count)
 		return 0;
 
-	batch->inode = igrab(inode);
-	if (!batch->inode)
-		return -ESTALE;
+	batch->inode = inode;
 	batch->layout = checked;
 
 	for (i = 0; i < count; i++) {
