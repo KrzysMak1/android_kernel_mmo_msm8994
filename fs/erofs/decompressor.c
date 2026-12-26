@@ -489,21 +489,27 @@ int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 int z_erofs_mixed_request_check(const struct z_erofs_mixed_cfgs *cfg,
 				const struct z_erofs_decompress_req *rq)
 {
-	unsigned int i, nr;
+	unsigned int i, j, nr, input_pages;
 
-	if (!z_erofs_mixed_runtime_allowed(cfg, rq->alg) ||
-	    rq->metadata_input || rq->inplace_io || rq->pageofs_in ||
-	    rq->inputsize != PAGE_SIZE || rq->pageofs_out >= PAGE_SIZE ||
+	if (rq->metadata_input || rq->inplace_io || rq->pageofs_in ||
+	    !PAGE_ALIGNED(rq->inputsize) || rq->pageofs_out >= PAGE_SIZE ||
+	    !z_erofs_mixed_physical_blocks_allowed(cfg, rq->alg,
+						rq->inputsize >> PAGE_SHIFT) ||
 	    !rq->outputsize || !rq->in || !*rq->in || !rq->out ||
 	    rq->outputsize > (u64)Z_EROFS_VMAP_GLOBAL_PAGES * PAGE_SIZE -
 			     rq->pageofs_out ||
 	    (rq->alg == Z_EROFS_COMPRESSION_SHIFTED &&
 	     rq->outputsize > PAGE_SIZE))
 		return -EOPNOTSUPP;
+	input_pages = rq->inputsize >> PAGE_SHIFT;
 	nr = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
-	for (i = 0; i < nr; ++i)
-		if (rq->out[i] == *rq->in)
+	for (i = 0; i < input_pages; ++i) {
+		if (!rq->in[i])
 			return -EOPNOTSUPP;
+		for (j = 0; j < nr; ++j)
+			if (rq->out[j] == rq->in[i])
+				return -EOPNOTSUPP;
+	}
 	return 0;
 }
 #endif
