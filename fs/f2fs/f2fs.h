@@ -3388,6 +3388,13 @@ int sanity_check_ckpt(struct f2fs_sb_info *sbi);
  */
 f2fs_hash_t f2fs_dentry_hash(const struct qstr *name_info,
 				struct fscrypt_name *fname);
+#ifdef CONFIG_UNICODE
+struct unicode_map;
+int f2fs_prepare_casefold_name(struct inode *dir, const struct unicode_map *um,
+				const struct qstr *name, unsigned char *buffer,
+				size_t size, struct qstr *folded, f2fs_hash_t *hash);
+#endif
+
 
 /*
  * node.c
