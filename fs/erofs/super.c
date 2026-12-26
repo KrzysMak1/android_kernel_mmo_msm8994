@@ -408,6 +408,19 @@ static int erofs_read_superblock(struct super_block *sb)
 	memcpy(sbi->volume_name, dsb->volume_name, ret + 1);
 
 	/* parse on-disk compression configurations */
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_ADMISSION
+	/* Only the narrowly qualified bounded four-codec profile is selected. */
+	if (sbi->feature_incompat == (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+				     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) &&
+	    le16_to_cpu(dsb->u1.available_compr_algs) ==
+		((1U << Z_EROFS_COMPRESSION_LZ4) | Z_EROFS_MICROLZMA_DISK_MASK |
+		 Z_EROFS_DEFLATE_DISK_MASK | Z_EROFS_ZSTD_DISK_MASK)) {
+		ret = -EROFS;
+		if (sb->s_flags & MS_RDONLY)
+			ret = erofs_install_checked_mixed_config(sb, data);
+		goto out;
+	}
+#endif
 	if (erofs_sb_has_compr_cfgs(sbi))
 		ret = erofs_load_compr_cfgs(sb, dsb);
 	else
@@ -448,6 +461,10 @@ static int erofs_build_cache_strategy(struct super_block *sb,
 		erofs_err(sb, "Unrecognized cache strategy \"%s\"", cs);
 		err = -EINVAL;
 	}
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_ADMISSION
+	if (!err && erofs_mixed_config(sb) && strategy != EROFS_ZIP_CACHE_DISABLED)
+		err = -EOPNOTSUPP;
+#endif
 	if (!err) {
 #ifdef CONFIG_EROFS_FS_LEGACY_DELAYED_CACHE
 		/* Do not change the cache policy of active collections. */
@@ -857,6 +874,10 @@ static int erofs_remount(struct super_block *sb, int *flags, char *data)
 	int err;
 
 	DBG_BUGON(!(sb->s_flags & MS_RDONLY));
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_ADMISSION
+	if (erofs_mixed_config(sb) && !(*flags & MS_RDONLY))
+		return -EROFS;
+#endif
 	err = erofs_parse_options(sb, data, true);
 	if (err)
 		goto out;
