@@ -572,6 +572,18 @@ static int z_erofs_attach_mapped_page(struct inode *inode,
 	if (cfg)
 		return z_erofs_mixed_attach_page(cfg, clt, page, type, pvec_safereuse);
 #endif
+	if (z_erofs_pure_stream_8k(EROFS_I_SB(inode))) {
+		struct z_erofs_pcluster *pcl = clt->pcl;
+		unsigned int i;
+
+		if (pcl->metadata_input || !z_erofs_pure_stream_8k_blocks(
+			EROFS_I_SB(inode), pcl->algorithmformat, pcl->pclusterpages))
+			return -EOPNOTSUPP;
+		for (i = 0; i < pcl->pclusterpages; ++i)
+			if (READ_ONCE(pcl->compressed_pages[i]) == page)
+				return -EOPNOTSUPP;
+		return z_erofs_attach_pagevec(clt, page, type, pvec_safereuse);
+	}
 	return z_erofs_attach_page(clt, page, type, pvec_safereuse);
 }
 
@@ -984,6 +996,15 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 {
 	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
 
+	if (z_erofs_pure_stream_8k(sbi)) {
+		if ((map->m_flags & EROFS_MAP_META) || !PAGE_ALIGNED(map->m_plen) ||
+		    !z_erofs_pure_stream_8k_blocks(sbi, map->m_algorithmformat,
+						map->m_plen >> PAGE_SHIFT))
+			return -EOPNOTSUPP;
+		return z_erofs_map_index_contract(inode, map, page, pos, index,
+			z_erofs_pure_runtime_format(sbi, !!(map->m_flags & EROFS_MAP_ZIPPED), 0),
+			map->m_plen == PAGE_SIZE, map->m_plen == 2 * PAGE_SIZE);
+	}
 	return z_erofs_map_index_contract(inode, map, page, pos, index,
 		z_erofs_pure_runtime_format(sbi,
 			!!(map->m_flags & EROFS_MAP_ZIPPED),
@@ -1896,6 +1917,8 @@ static void z_erofs_runqueue(struct super_block *sb,
 	if (erofs_mixed_config(sb))
 		force_fg = true;
 #endif
+	if (z_erofs_pure_stream_8k(EROFS_SB(sb)))
+		force_fg = true;
 	z_erofs_submit_queue(sb, f, pagepool, io, &force_fg);
 
 	/* handle bypass queue (no i/o pclusters) immediately */

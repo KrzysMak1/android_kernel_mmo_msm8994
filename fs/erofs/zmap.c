@@ -580,7 +580,11 @@ out:
 			return -EOPNOTSUPP;
 	} else
 #endif
-	if (!m->compressedlcs || m->compressedlcs >
+	if (z_erofs_pure_stream_8k(EROFS_I_SB(m->inode))) {
+		if (!z_erofs_pure_stream_8k_blocks(EROFS_I_SB(m->inode),
+				map->m_algorithmformat, m->compressedlcs))
+			return -EOPNOTSUPP;
+	} else if (!m->compressedlcs || m->compressedlcs >
 	    (erofs_sb_uses_single_codec(EROFS_I_SB(m->inode)) ? 1U :
 	     EROFS_I_SB(m->inode)->lz4.max_pclusterblks))
 		return -EOPNOTSUPP;

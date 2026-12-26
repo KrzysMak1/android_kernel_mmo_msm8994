@@ -10,6 +10,7 @@
 #include <linux/seq_file.h>
 #include <linux/crc32c.h>
 #include "xattr.h"
+#include "compress.h"
 #include "deflate.h"
 #include "microlzma.h"
 #include "zstd_workspace.h"
@@ -192,6 +193,37 @@ static bool erofs_single_codec_compat(struct erofs_sb_info *sbi)
 	       (IS_ENABLED(CONFIG_EROFS_FS_SINGLE_CODEC_XATTR_FILTER) &&
 		sbi->feature_compat == (compat | EROFS_FEATURE_COMPAT_XATTR_FILTER));
 }
+
+/*
+ * Dormant private owner: caller must hold the unpublished superblock after
+ * verified block 0/pure record loading and default/cache option selection.
+ * No current mount caller supplies this policy; no disk width is inferred.
+ */
+#ifdef CONFIG_EROFS_FS_ZIP
+int erofs_prepare_pure_stream_8k(struct super_block *sb, u8 runtime)
+{
+	struct erofs_sb_info *sbi = EROFS_SB(sb);
+
+	if (!IS_BUILTIN(CONFIG_EROFS_FS) ||
+	    !IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER) ||
+	    !IS_ENABLED(CONFIG_EROFS_FS_LEGACY_DONTALLOC) ||
+	    IS_ENABLED(CONFIG_EROFS_FS_DIO) || sb->s_root ||
+	    !(sb->s_flags & MS_RDONLY) || sbi->pure_stream_8k_runtime ||
+	    sbi->cache_strategy != EROFS_ZIP_CACHE_DISABLED ||
+	    !erofs_sb_uses_single_codec(sbi) ||
+	    runtime != z_erofs_pure_runtime_format(sbi, true, 0) ||
+	    !erofs_single_codec_compat(sbi) ||
+	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+				     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING))
+		return -EOPNOTSUPP;
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	if (READ_ONCE(sbi->mixed_cfg_ready))
+		return -EOPNOTSUPP;
+#endif
+	sbi->pure_stream_8k_runtime = runtime;
+	return 0;
+}
+#endif
 
 static int erofs_load_deflate_profile(struct super_block *sb,
 				     struct erofs_super_block *dsb)
