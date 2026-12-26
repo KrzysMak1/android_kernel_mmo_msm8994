@@ -20,6 +20,14 @@ int z_erofs_microlzma_decompress(const struct z_erofs_decompress_req *rq,
 int z_erofs_microlzma_decompress_8k(const struct z_erofs_decompress_req *rq,
 			       struct xz_dec_microlzma *state);
 
+/*
+ * Dormant private metadata entry. Caller owns the existing held metadata
+ * page, disjoint output vector and exclusive sleepable state. The input
+ * is the exact declared sub-page byte span; no page reference is transferred.
+ */
+int z_erofs_microlzma_decompress_metadata(const struct z_erofs_decompress_req *rq,
+			       struct xz_dec_microlzma *state);
+
 #ifdef CONFIG_EROFS_FS_ZIP_MICROLZMA_WORKSPACE
 void z_erofs_microlzma_context_init(void);
 void z_erofs_microlzma_context_exit(void);
