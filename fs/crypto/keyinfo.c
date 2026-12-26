@@ -263,6 +263,44 @@ out:
 	return err;
 }
 
+static int fscrypt_configure_inode_cipher(struct inode *inode,
+					  struct fscrypt_info *ci,
+					  const char *cipher_str,
+					  const u8 *raw_key, int keysize)
+{
+	struct crypto_ablkcipher *ctfm;
+	int res;
+
+	ctfm = crypto_alloc_ablkcipher(cipher_str, 0, 0);
+	if (!ctfm || IS_ERR(ctfm)) {
+		res = ctfm ? PTR_ERR(ctfm) : -ENOMEM;
+		pr_debug("%s: error %d (inode %lu) allocating crypto tfm\n",
+			 __func__, res, inode->i_ino);
+		return res;
+	}
+	ci->ci_ctfm = ctfm;
+	crypto_ablkcipher_clear_flags(ctfm, ~0);
+	crypto_ablkcipher_set_flags(ctfm, CRYPTO_TFM_REQ_WEAK_KEY);
+	/*
+	 * if the provided key is longer than keysize, we use the first
+	 * keysize bytes of the derived key only
+	 */
+	res = crypto_ablkcipher_setkey(ctfm, raw_key, keysize);
+	if (res)
+		return res;
+
+	if (S_ISREG(inode->i_mode) &&
+	    ci->ci_data_mode == FS_ENCRYPTION_MODE_AES_128_CBC) {
+		res = init_essiv_generator(ci, raw_key, keysize);
+		if (res) {
+			pr_debug("%s: error %d (inode %lu) allocating essiv tfm\n",
+				 __func__, res, inode->i_ino);
+			return res;
+		}
+	}
+	return 0;
+}
+
 void __exit fscrypt_essiv_cleanup(void)
 {
 	crypto_free_shash(essiv_hash_tfm);
@@ -277,7 +315,6 @@ int fscrypt_get_encryption_info(struct inode *inode)
 {
 	struct fscrypt_info *crypt_info;
 	struct fscrypt_context ctx;
-	struct crypto_ablkcipher *ctfm;
 	const char *cipher_str;
 	int keysize;
 	u8 *raw_key = NULL;
@@ -423,33 +460,10 @@ int fscrypt_get_encryption_info(struct inode *inode)
 #ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
 derived:
 #endif
-	ctfm = crypto_alloc_ablkcipher(cipher_str, 0, 0);
-	if (!ctfm || IS_ERR(ctfm)) {
-		res = ctfm ? PTR_ERR(ctfm) : -ENOMEM;
-		pr_debug("%s: error %d (inode %lu) allocating crypto tfm\n",
-			 __func__, res, inode->i_ino);
-		goto out;
-	}
-	crypt_info->ci_ctfm = ctfm;
-	crypto_ablkcipher_clear_flags(ctfm, ~0);
-	crypto_ablkcipher_set_flags(ctfm, CRYPTO_TFM_REQ_WEAK_KEY);
-	/*
-	 * if the provided key is longer than keysize, we use the first
-	 * keysize bytes of the derived key only
-	 */
-	res = crypto_ablkcipher_setkey(ctfm, raw_key, keysize);
+	res = fscrypt_configure_inode_cipher(inode, crypt_info, cipher_str,
+					     raw_key, keysize);
 	if (res)
 		goto out;
-
-	if (S_ISREG(inode->i_mode) &&
-	    crypt_info->ci_data_mode == FS_ENCRYPTION_MODE_AES_128_CBC) {
-		res = init_essiv_generator(crypt_info, raw_key, keysize);
-		if (res) {
-			pr_debug("%s: error %d (inode %lu) allocating essiv tfm\n",
-				 __func__, res, inode->i_ino);
-			goto out;
-		}
-	}
 #ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
 	if (local_mk) {
 		if (fscrypt_local_publish_inode(inode, crypt_info, local_mk))
@@ -500,6 +514,107 @@ int fscrypt_local_get_encryption_info_v1(struct inode *inode)
 {
 	return fscrypt_get_encryption_info_provider(inode, true);
 }
+
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+/*
+ * Dormant typed V2 default-context cipher preparation only. A future
+ * authorized filesystem caller supplies counted context bytes. Retain the
+ * structural and secret read references through private configuration;
+ * do not acquire an inode active ref or publish anything here.
+ */
+int fscrypt_local_prepare_v2_inode(struct inode *inode,
+				   const void *raw_context, size_t raw_size,
+				   struct fscrypt_local_v2_prepared *prepared)
+{
+	struct fscrypt_local_keyring *keyring;
+	struct fscrypt_local_master_key *mk = NULL;
+	struct fscrypt_info *ci;
+	struct fscrypt_v2_derived_key derived = { };
+	const char *cipher_str;
+	u8 *raw_key = NULL;
+	u8 mode;
+	int keysize, err;
+
+	if (WARN_ON_ONCE(prepared->ci || prepared->mk))
+		return -EINVAL;
+	if (!inode->i_sb->s_cop)
+		return -EINVAL;
+	err = fscrypt_initialize(inode->i_sb->s_cop->flags);
+	if (err)
+		return err;
+
+	ci = kmem_cache_zalloc(fscrypt_info_cachep, GFP_NOFS);
+	if (!ci)
+		return -ENOMEM;
+	ci->ci_inode = inode;
+	INIT_LIST_HEAD(&ci->ci_master_key_link);
+	fscrypt_local_inode_ref_init(&ci->ci_local_ref);
+	err = fscrypt_v2_init_inode_identity(ci, raw_context, raw_size);
+	if (err)
+		goto out;
+	err = determine_cipher_type(ci, inode, &cipher_str, &keysize);
+	if (err)
+		goto out;
+	mode = S_ISREG(inode->i_mode) ? ci->ci_data_mode : ci->ci_filename_mode;
+
+	keyring = smp_load_acquire(&inode->i_sb->s_local_master_keys);
+	err = -ENOKEY;
+	if (!keyring)
+		goto out;
+	mk = fscrypt_local_find_v2(keyring,
+				 ci->ci_v2_policy.master_key_identifier);
+	if (!mk)
+		goto out;
+	down_read(&mk->secret_sem);
+	if (!mk->v2_secret.size || !mk->v2_secret.hkdf.hmac_tfm)
+		goto out_unlock;
+	err = fscrypt_derive_v2_per_file_key(&mk->v2_secret, mode,
+					     ci->ci_v2_nonce, &derived);
+	if (err)
+		goto out_unlock;
+	if (WARN_ON_ONCE(derived.size != keysize)) {
+		err = -EINVAL;
+		goto out_unlock;
+	}
+	/* Preserve the native cipher setup's aligned heap-key storage. */
+	raw_key = kmalloc(FS_MAX_KEY_SIZE, GFP_NOFS);
+	if (!raw_key) {
+		err = -ENOMEM;
+		goto out_unlock;
+	}
+	memcpy(raw_key, derived.raw, keysize);
+	err = fscrypt_configure_inode_cipher(inode, ci, cipher_str,
+					     raw_key, keysize);
+	if (err)
+		goto out_unlock;
+
+	prepared->ci = ci;
+	prepared->mk = mk;
+	goto out_wipe;
+
+out_unlock:
+	up_read(&mk->secret_sem);
+	fscrypt_local_master_key_put(mk);
+out:
+	put_crypt_info(ci);
+out_wipe:
+	memzero_explicit(&derived, sizeof(derived));
+	kzfree(raw_key);
+	return err;
+}
+
+void fscrypt_local_discard_v2_inode(struct fscrypt_local_v2_prepared *prepared)
+{
+	if (!prepared->ci)
+		return;
+	up_read(&prepared->mk->secret_sem);
+	fscrypt_local_master_key_put(prepared->mk);
+	put_crypt_info(prepared->ci);
+	prepared->ci = NULL;
+	prepared->mk = NULL;
+}
+#endif
+
 #endif
 EXPORT_SYMBOL(fscrypt_get_encryption_info);
 
