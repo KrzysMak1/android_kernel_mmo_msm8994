@@ -14,6 +14,9 @@
 #include <crypto/aes.h>
 #include <crypto/sha.h>
 #include "fscrypt_private.h"
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+#include "local_owner.h"
+#endif
 
 static struct crypto_shash *essiv_hash_tfm;
 
@@ -193,6 +196,9 @@ static void put_crypt_info(struct fscrypt_info *ci)
 #ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
 	fscrypt_put_master_key(ci);
 #endif
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+	fscrypt_local_unlink_inode(&ci->ci_local_ref);
+#endif
 	kmem_cache_free(fscrypt_info_cachep, ci);
 }
 
@@ -318,6 +324,9 @@ int fscrypt_get_encryption_info(struct inode *inode)
 	INIT_LIST_HEAD(&crypt_info->ci_master_key_link);
 	crypt_info->ci_inode = inode;
 	crypt_info->ci_eviction_epoch = 0;
+#endif
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+	fscrypt_local_inode_ref_init(&crypt_info->ci_local_ref);
 #endif
 	memcpy(crypt_info->ci_master_key, ctx.master_key_descriptor,
 				sizeof(crypt_info->ci_master_key));

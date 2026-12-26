@@ -32,18 +32,10 @@ struct fscrypt_local_master_key {
 	struct list_head shutdown_link; /* private to final SB shutdown */
 };
 
-/*
- * This is a private token for a future fscrypt_info owner. Its embedding
- * inode and publication lifecycle remain the responsibility of that caller.
- */
-struct fscrypt_local_inode_ref {
-	struct fscrypt_local_master_key *mk;
-	struct list_head link;
-};
-
 static inline void fscrypt_local_inode_ref_init(struct fscrypt_local_inode_ref *ref)
 {
 	ref->mk = NULL;
+	ref->inode = NULL;
 	INIT_LIST_HEAD(&ref->link);
 }
 
@@ -60,9 +52,13 @@ struct fscrypt_local_master_key *
 fscrypt_local_find_v1(struct fscrypt_local_keyring *keyring, const u8 *descriptor);
 void fscrypt_local_master_key_put(struct fscrypt_local_master_key *mk);
 
-/* Caller holds a structural ref and the owner's secret read semaphore. */
-bool fscrypt_local_link_inode_locked(struct fscrypt_local_master_key *mk,
-				      struct fscrypt_local_inode_ref *ref);
+/*
+ * Caller holds a structural ref and the owner's secret read semaphore,
+ * and owns the fully prepared, unpublished actual ci. On success the
+ * inode owns ci; on failure the private ci remains with the caller.
+ */
+bool fscrypt_local_publish_inode(struct inode *inode, struct fscrypt_info *ci,
+				 struct fscrypt_local_master_key *mk);
 /* Caller owns the token exclusively; valid while the active ref exists. */
 void fscrypt_local_unlink_inode(struct fscrypt_local_inode_ref *ref);
 /* Caller holds a structural ref. Restores a secret only to a still-live key. */
