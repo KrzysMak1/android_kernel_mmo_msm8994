@@ -22,6 +22,9 @@
 #include <linux/f2fs_fs.h>
 #include <linux/security.h>
 #include "f2fs.h"
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) && defined(CONFIG_FS_ENCRYPTION_HKDF_V2)
+#include "node.h"
+#endif
 #include "xattr.h"
 
 static size_t f2fs_xattr_generic_list(struct dentry *dentry, char *list,
@@ -439,6 +442,98 @@ fail:
 	kzfree(txattr_addr);
 	return err;
 }
+
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) && defined(CONFIG_FS_ENCRYPTION_HKDF_V2)
+/*
+ * Stage the ordinary legacy inline-only xattr image in private memory.
+ * No external xattr node, extra-attribute or checksum profile is admitted.
+ * Context bytes must already have been validated by the V2 policy owner.
+ * This is preparation only; it is not an xattr writer or authority check.
+ */
+int f2fs_prepare_inline_v2_context(struct inode *inode, const void *context,
+				  size_t context_len,
+				  struct f2fs_inline_v2_context_plan *plan)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	struct f2fs_inline_v2_context_plan result;
+	struct f2fs_xattr_header *hdr;
+	struct f2fs_xattr_entry *entry;
+	struct f2fs_inode *ri;
+	struct page *page;
+	unsigned int off, step;
+	unsigned int capacity = sizeof(result.bytes);
+	unsigned int append = XATTR_ALIGN(sizeof(*entry) + 1 +
+					  F2FS_V2_INLINE_CONTEXT_SIZE);
+	int err = -EOPNOTSUPP;
+
+	lockdep_assert_held(&inode->i_mutex);
+	lockdep_assert_held(&sbi->cp_rwsem);
+	lockdep_assert_held(&F2FS_I(inode)->i_sem);
+	if (!context || context_len != F2FS_V2_INLINE_CONTEXT_SIZE ||
+	    *(const u8 *)context != 2 || !plan)
+		return -EINVAL;
+	if (le32_to_cpu(sbi->raw_super->feature) != F2FS_FEATURE_ENCRYPT ||
+	    F2FS_I(inode)->i_extra_isize || F2FS_I(inode)->i_xattr_nid ||
+	    inline_xattr_size(inode) != capacity)
+		return err;
+
+	page = get_node_page(sbi, inode->i_ino);
+	if (IS_ERR(page))
+		return PTR_ERR(page);
+	ri = F2FS_INODE(page);
+	if (page->mapping != NODE_MAPPING(sbi) || !PageLocked(page) ||
+	    !PageUptodate(page) || page->index != inode->i_ino ||
+	    !IS_INODE(page) || nid_of_node(page) != inode->i_ino ||
+	    ino_of_node(page) != inode->i_ino || ofs_of_node(page) ||
+	    le32_to_cpu(ri->i_xattr_nid) ||
+	    !(ri->i_inline & F2FS_INLINE_XATTR) ||
+	    (ri->i_inline & F2FS_EXTRA_ATTR))
+		goto out_page;
+	memcpy(result.bytes, inline_xattr_addr(page), capacity);
+	f2fs_put_page(page, 1);
+
+	hdr = XATTR_HDR(result.bytes);
+	if (!memchr_inv(result.bytes, 0, capacity)) {
+		hdr->h_magic = cpu_to_le32(F2FS_XATTR_MAGIC);
+		hdr->h_refcount = cpu_to_le32(1);
+	} else if (le32_to_cpu(hdr->h_magic) != F2FS_XATTR_MAGIC ||
+		   le32_to_cpu(hdr->h_refcount) != 1 ||
+		   memchr_inv(hdr->h_reserved, 0, sizeof(hdr->h_reserved))) {
+		return -EOPNOTSUPP;
+	}
+	/* Walk only the actual private inline image, including a terminator. */
+	for (off = sizeof(*hdr); ; off += step) {
+		if (off > capacity - sizeof(__u32))
+			return -EINVAL;
+		entry = XATTR_ENTRY(result.bytes + off);
+		if (IS_XATTR_LAST_ENTRY(entry))
+			break;
+		step = ENTRY_SIZE(entry);
+		if (step < sizeof(*entry) ||
+		    step > capacity - off - sizeof(__u32))
+			return -EINVAL;
+		if (entry->e_name_index == F2FS_XATTR_INDEX_ENCRYPTION &&
+		    entry->e_name_len == 1 &&
+		    entry->e_name[0] == F2FS_XATTR_NAME_ENCRYPTION_CONTEXT[0])
+			return -EEXIST;
+	}
+	if (append > capacity - off - sizeof(__u32))
+		return -ENOSPC;
+	memset(result.bytes + off, 0, capacity - off);
+	entry->e_name_index = F2FS_XATTR_INDEX_ENCRYPTION;
+	entry->e_name_len = 1;
+	entry->e_value_size = cpu_to_le16(F2FS_V2_INLINE_CONTEXT_SIZE);
+	entry->e_name[0] = F2FS_XATTR_NAME_ENCRYPTION_CONTEXT[0];
+	memcpy(entry->e_name + 1, context, context_len);
+	result.used = off + append;
+	*plan = result;
+	return 0;
+
+out_page:
+	f2fs_put_page(page, 1);
+	return err;
+}
+#endif
 
 static inline int write_all_xattrs(struct inode *inode, __u32 hsize,
 				void *txattr_addr, struct page *ipage)
