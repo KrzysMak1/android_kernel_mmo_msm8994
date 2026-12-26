@@ -4255,4 +4255,58 @@ static inline int f2fs_checksum12_layout_readonly(struct f2fs_sb_info *sbi,
 	return 0;
 }
 
+/* Decoded disk metadata only.  UID/GID are raw disk identifiers, not VFS
+ * credentials; blocks includes the inode itself in 4KiB disk units.
+ * first_direct_word is meaningful only if has_direct_word is true and is
+ * the raw first logical address word, not a validated physical block.
+ */
+struct f2fs_checksum12_metadata {
+	struct f2fs_checksum12_layout layout;
+	umode_t mode;
+	u32 uid;
+	u32 gid;
+	u32 links;
+	u64 size;
+	u64 blocks;
+	u32 generation;
+	u8 inline_flags;
+	bool has_direct_word;
+	block_t first_direct_word;
+};
+
+/* Caller owns stable valid node/superblock and checksum driver.  Decode
+ * only after the checksum-only 12-byte layout helper accepts the ordinary
+ * raw shape.  No VFS inode creation, permission/owner mapping, block access,
+ * inline payload read or feature admission follows from this metadata.
+ */
+static inline int f2fs_checksum12_metadata_readonly(struct f2fs_sb_info *sbi,
+					  const struct f2fs_super_block *raw,
+					  const struct f2fs_node *node,
+					  struct f2fs_checksum12_metadata *out)
+{
+	const struct f2fs_inode *ri = &node->i;
+	struct f2fs_checksum12_metadata result = { .layout = { 0 } };
+	int err;
+
+	err = f2fs_checksum12_layout_readonly(sbi, raw, node, &result.layout);
+	if (err)
+		return err;
+
+	result.mode = le16_to_cpu(ri->i_mode);
+	result.uid = le32_to_cpu(ri->i_uid);
+	result.gid = le32_to_cpu(ri->i_gid);
+	result.links = le32_to_cpu(ri->i_links);
+	result.size = le64_to_cpu(ri->i_size);
+	result.blocks = le64_to_cpu(ri->i_blocks);
+	result.generation = le32_to_cpu(ri->i_generation);
+	result.inline_flags = ri->i_inline;
+	if (!(result.inline_flags & F2FS_INLINE_DATA)) {
+		result.first_direct_word = le32_to_cpu(ri->i_addr[result.layout.first_addr]);
+		result.has_direct_word = true;
+	}
+
+	*out = result;
+	return 0;
+}
+
 #endif
