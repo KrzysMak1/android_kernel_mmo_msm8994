@@ -6,6 +6,7 @@
  */
 #include <linux/zlib.h>
 #include "deflate.h"
+#include "stream_input.h"
 
 static DEFINE_MUTEX(deflate_workspace_mutex);
 static struct z_erofs_deflate_ctx deflate_workspace;
@@ -48,8 +49,8 @@ void z_erofs_deflate_context_put(struct z_erofs_deflate_ctx *ctx)
 		mutex_unlock(&deflate_workspace_mutex);
 }
 
-int z_erofs_deflate_decompress(const struct z_erofs_decompress_req *rq,
-			      void *workspace, u8 *scratch)
+static int __z_erofs_deflate_decompress(const struct z_erofs_decompress_req *rq,
+			      void *workspace, u8 *scratch, bool wide)
 {
 	z_stream z = { .workspace = workspace };
 	u8 *input;
@@ -57,22 +58,31 @@ int z_erofs_deflate_decompress(const struct z_erofs_decompress_req *rq,
 	int ret = -EIO, state;
 
 	if (!workspace || !scratch || !rq->in || !*rq->in || !rq->out ||
-	    rq->inputsize != PAGE_SIZE || rq->pageofs_in ||
+	    rq->inputsize != (wide ? 2 : 1) * PAGE_SIZE || rq->pageofs_in ||
 	    !rq->outputsize || rq->pageofs_out >= PAGE_SIZE ||
 	    rq->outputsize > (8U << 20) - rq->pageofs_out ||
 	    rq->metadata_input || rq->inplace_io)
 		return -EINVAL;
 
 	might_sleep();
-	input = kmap(*rq->in);
-	while (pad < rq->inputsize && !input[pad])
+	if (wide) {
+		int err = z_erofs_stream_map_8k(rq,
+					Z_EROFS_COMPRESSION_DEFLATE_RUNTIME,
+					&input);
+
+		if (err)
+			return err;
+	} else {
+		input = kmap(*rq->in);
+	}
+	while (pad < PAGE_SIZE && !input[pad])
 		++pad;
-	if (pad == rq->inputsize)
+	if (pad == PAGE_SIZE)
 		goto out_input;
 
 	if (zlib_inflateInit2(&z, -MAX_WBITS) != Z_OK)
 		goto out_input;
-	/* Input is right-aligned in the zero-padded physical page. */
+	/* Input is right-aligned in the zero-padded physical cluster. */
 	z.next_in = input + pad;
 	z.avail_in = rq->inputsize - pad;
 	offset = rq->pageofs_out;
@@ -123,6 +133,22 @@ out_end:
 	if (zlib_inflateEnd(&z) != Z_OK)
 		ret = -EIO;
 out_input:
-	kunmap(*rq->in);
+	if (wide)
+		z_erofs_stream_unmap_8k(input);
+	else
+		kunmap(*rq->in);
 	return ret;
+}
+
+int z_erofs_deflate_decompress(const struct z_erofs_decompress_req *rq,
+			      void *workspace, u8 *scratch)
+{
+	return __z_erofs_deflate_decompress(rq, workspace, scratch, false);
+}
+
+/* Dormant lower-only entry; no current dispatcher or mount caller. */
+int z_erofs_deflate_decompress_8k(const struct z_erofs_decompress_req *rq,
+			      void *workspace, u8 *scratch)
+{
+	return __z_erofs_deflate_decompress(rq, workspace, scratch, true);
 }
