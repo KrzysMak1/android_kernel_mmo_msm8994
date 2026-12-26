@@ -197,6 +197,13 @@ int fscrypt_has_permitted_context(struct inode *parent, struct inode *child)
 	parent_ci = parent->i_crypt_info;
 	child_ci = child->i_crypt_info;
 
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+	/* The current permitted-context path is still V1 only. A future
+	 * V2 ci must never be compared through the V1 descriptor field. */
+	if ((parent_ci && parent_ci->ci_context_format != FS_ENCRYPTION_CONTEXT_FORMAT_V1) ||
+	    (child_ci && child_ci->ci_context_format != FS_ENCRYPTION_CONTEXT_FORMAT_V1))
+		return 0;
+#endif
 	if (parent_ci && child_ci) {
 		return memcmp(parent_ci->ci_master_key, child_ci->ci_master_key,
 			      FS_KEY_DESCRIPTOR_SIZE) == 0 &&
@@ -248,6 +255,11 @@ int fscrypt_inherit_context(struct inode *parent, struct inode *child,
 	ci = parent->i_crypt_info;
 	if (ci == NULL)
 		return -ENOKEY;
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+	/* Do not serialize a future private V2 ci as a V1 context. */
+	if (ci->ci_context_format != FS_ENCRYPTION_CONTEXT_FORMAT_V1)
+		return -EOPNOTSUPP;
+#endif
 
 	ctx.format = FS_ENCRYPTION_CONTEXT_FORMAT_V1;
 	ctx.contents_encryption_mode = ci->ci_data_mode;

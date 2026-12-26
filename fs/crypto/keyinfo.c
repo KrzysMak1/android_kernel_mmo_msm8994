@@ -328,6 +328,11 @@ int fscrypt_get_encryption_info(struct inode *inode)
 	crypt_info->ci_filename_mode = ctx.filenames_encryption_mode;
 	crypt_info->ci_ctfm = NULL;
 	crypt_info->ci_essiv_tfm = NULL;
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+	crypt_info->ci_context_format = FS_ENCRYPTION_CONTEXT_FORMAT_V1;
+	memset(&crypt_info->ci_v2_policy, 0, sizeof(crypt_info->ci_v2_policy));
+	memset(crypt_info->ci_v2_nonce, 0, sizeof(crypt_info->ci_v2_nonce));
+#endif
 #ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
 	crypt_info->ci_master_key_owner = NULL;
 	INIT_LIST_HEAD(&crypt_info->ci_master_key_link);

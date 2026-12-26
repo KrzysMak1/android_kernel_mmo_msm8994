@@ -128,3 +128,56 @@ bool fscrypt_v2_default_contexts_equal(const void *left, size_t left_size,
 		return false;
 	return fscrypt_v2_default_policies_equal(&left_policy, &right_policy);
 }
+
+
+/*
+ * The future V2 inode constructor owns the private ci exclusively and
+ * supplies its counted on-disk context, without yet publishing the ci.
+ */
+int fscrypt_v2_init_inode_identity(struct fscrypt_info *ci,
+				   const void *raw, size_t raw_size)
+{
+	struct fscrypt_v2_policy policy;
+	u8 nonce[FS_KEY_DERIVATION_NONCE_SIZE];
+	int err;
+
+	err = fscrypt_v2_policy_from_context(raw, raw_size, &policy, nonce);
+	if (err)
+		return err;
+
+	ci->ci_v2_policy = policy;
+	memcpy(ci->ci_v2_nonce, nonce, sizeof(ci->ci_v2_nonce));
+	ci->ci_data_mode = policy.contents_encryption_mode;
+	ci->ci_filename_mode = policy.filenames_encryption_mode;
+	ci->ci_flags = policy.flags;
+	memset(ci->ci_master_key, 0, sizeof(ci->ci_master_key));
+	ci->ci_context_format = FSCRYPT_V2_CONTEXT_VERSION;
+	return 0;
+}
+
+static bool local_v2_identity_valid(const struct fscrypt_info *ci)
+{
+	const struct fscrypt_v2_policy *policy = &ci->ci_v2_policy;
+
+	return ci->ci_context_format == FSCRYPT_V2_CONTEXT_VERSION &&
+	       ci->ci_data_mode == policy->contents_encryption_mode &&
+	       ci->ci_filename_mode == policy->filenames_encryption_mode &&
+	       ci->ci_flags == policy->flags &&
+	       fscrypt_v2_default_policy_valid(policy);
+}
+
+bool fscrypt_v2_inode_identities_equal(const struct fscrypt_info *left,
+				       const struct fscrypt_info *right)
+{
+	return local_v2_identity_valid(left) &&
+	       local_v2_identity_valid(right) &&
+	       fscrypt_v2_default_policies_equal(&left->ci_v2_policy,
+						 &right->ci_v2_policy);
+}
+
+bool fscrypt_v2_inode_identity_matches_context(const struct fscrypt_info *ci,
+					       const void *raw, size_t raw_size)
+{
+	return local_v2_identity_valid(ci) &&
+	       fscrypt_v2_policy_matches_context(&ci->ci_v2_policy, raw, raw_size);
+}
