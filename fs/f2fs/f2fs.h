@@ -4309,4 +4309,120 @@ static inline int f2fs_checksum12_metadata_readonly(struct f2fs_sb_info *sbi,
 	return 0;
 }
 
+/* A logical data location only; no physical block authorization.  An
+ * inline location is a byte offset within the caller-owned raw inode.
+ * An external location carries an unvalidated on-disk address word.
+ */
+struct f2fs_checksum12_location {
+	bool is_inline;
+	unsigned int inode_byte_offset;
+	block_t raw_addr;
+	unsigned int bytes;
+};
+
+/* Describe one populated logical block in the qualified 12B raw profile.
+ * No I/O, indirect traversal, hole decoding, or block-owner validation.
+ */
+static inline int f2fs_checksum12_data_location(struct f2fs_sb_info *sbi,
+					const struct f2fs_super_block *raw,
+					const struct f2fs_node *node,
+					u64 index,
+					struct f2fs_checksum12_location *out)
+{
+	struct f2fs_checksum12_metadata meta;
+	struct f2fs_checksum12_location result = { 0 };
+	u64 remain;
+	int err;
+
+	err = f2fs_checksum12_metadata_readonly(sbi, raw, node, &meta);
+	if (err)
+		return err;
+	if (!meta.size || index > ((meta.size - 1) >> F2FS_BLKSIZE_BITS))
+		return -ENODATA;
+	if (meta.inline_flags & F2FS_INLINE_DATA) {
+		if (index)
+			return -EOPNOTSUPP;
+		result.is_inline = true;
+		result.inode_byte_offset = F2FS_OLD_ATTRIBUTE_SIZE +
+				meta.layout.inline_data_word * sizeof(__le32);
+		result.bytes = meta.size;
+	} else {
+		if (index >= meta.layout.direct_addrs)
+			return -EOPNOTSUPP;
+		result.raw_addr = le32_to_cpu(node->i.i_addr[meta.layout.first_addr + index]);
+		if (result.raw_addr == NULL_ADDR || result.raw_addr == NEW_ADDR)
+			return -EOPNOTSUPP;
+		remain = meta.size - (index << F2FS_BLKSIZE_BITS);
+		result.bytes = min_t(u64, F2FS_BLKSIZE, remain);
+	}
+	*out = result;
+	return 0;
+}
+
+/* Ordinary external directory entry bytes, not a resolved inode/path.
+ * name_len counts raw bytes; name is not necessarily NUL terminated.
+ */
+struct f2fs_checksum12_dentry {
+	unsigned int slot;
+	u32 ino;
+	u32 hash;
+	u16 name_len;
+	u8 file_type;
+	u8 name[F2FS_NAME_LEN];
+};
+
+/* Caller owns a complete stable valid aligned directory block associated with the
+ * given stable valid raw inode.  The caller must establish that association
+ * separately; this helper does not read or authenticate the block address.
+ * Start cursor at zero; return 1 for an entry, 0 at end, or an error.
+ * No name lookup, casefold, encryption, or user-facing directory operation.
+ */
+static inline int f2fs_checksum12_dentry_next(struct f2fs_sb_info *sbi,
+					 const struct f2fs_super_block *raw,
+					 const struct f2fs_node *node,
+					 const struct f2fs_dentry_block *block,
+					 unsigned int *cursor,
+					 struct f2fs_checksum12_dentry *out)
+{
+	struct f2fs_checksum12_metadata meta;
+	struct f2fs_checksum12_dentry result = { 0 };
+	const struct f2fs_dir_entry *de;
+	unsigned int slot = *cursor;
+	unsigned int slots;
+	int err;
+
+	err = f2fs_checksum12_metadata_readonly(sbi, raw, node, &meta);
+	if (err)
+		return err;
+	if (!S_ISDIR(meta.mode) || !meta.has_direct_word)
+		return -EOPNOTSUPP;
+	while (slot < NR_DENTRY_IN_BLOCK) {
+		slot = find_next_bit_le(block->dentry_bitmap, NR_DENTRY_IN_BLOCK, slot);
+		if (slot >= NR_DENTRY_IN_BLOCK)
+			break;
+		de = &block->dentry[slot];
+		result.name_len = le16_to_cpu(de->name_len);
+		if (!result.name_len) {
+			slot++;
+			continue;
+		}
+		if (result.name_len > F2FS_NAME_LEN)
+			return -EINVAL;
+		slots = GET_DENTRY_SLOTS(result.name_len);
+		if (slots > NR_DENTRY_IN_BLOCK - slot)
+			return -EINVAL;
+		result.slot = slot;
+		result.ino = le32_to_cpu(de->ino);
+		result.hash = le32_to_cpu(de->hash_code);
+		result.file_type = de->file_type;
+		memcpy(result.name, (const u8 *)block->filename + slot * F2FS_SLOT_LEN,
+		       result.name_len);
+		*out = result;
+		*cursor = slot + slots;
+		return 1;
+	}
+	*cursor = NR_DENTRY_IN_BLOCK;
+	return 0;
+}
+
 #endif
