@@ -16,6 +16,15 @@ config F2FS_FS
 
 	  If unsure, say N.
 
+config F2FS_READDIR_NODE_RA
+	bool "F2FS speculative inode readahead during ordinary readdir"
+	depends on F2FS_FS
+	default n
+	help
+	  Readahead accepted child inode entries while reading ordinary
+	  unencrypted external directories on the legacy disk profile.
+	  This may help readdir followed by stat; no new filesystem feature.
+
 config F2FS_STAT_FS
 	bool "F2FS Status Information"
 	depends on F2FS_FS && DEBUG_FS

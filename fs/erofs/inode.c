@@ -222,11 +222,15 @@ static struct page *erofs_read_inode(struct inode *inode,
 			err = -EFSCORRUPTED;
 			goto err_out;
 		}
-		if (vi->nid == sbi->root_nid) {
+		err = 0;
+		if (vi->nid == sbi->root_nid)
 			err = erofs_mixed_root_geometry(inode);
-			if (err)
-				goto err_out;
-		}
+		else if (!erofs_inode_is_data_compressed(vi->datalayout) &&
+			 (S_ISREG(inode->i_mode) || S_ISDIR(inode->i_mode) ||
+			  S_ISLNK(inode->i_mode)))
+			err = erofs_mixed_flat_geometry(inode);
+		if (err)
+			goto err_out;
 	}
 #endif
 #ifdef CONFIG_EROFS_FS_CHUNKED_FILE
