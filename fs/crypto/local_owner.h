@@ -54,6 +54,8 @@ fscrypt_local_sb_get(struct super_block *sb);
 int fscrypt_local_add_master_key_v1(struct super_block *sb,
 				   const u8 *descriptor,
 				   const struct fscrypt_key *secret);
+int fscrypt_local_add_master_key_v1_by_id(struct super_block *sb,
+					 const u8 *descriptor, u32 key_id);
 int fscrypt_local_remove_master_key_v1(struct super_block *sb,
 				     const u8 *descriptor, bool *files_busy);
 int fscrypt_local_get_master_key_status_v1(struct super_block *sb,
