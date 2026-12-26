@@ -808,6 +808,18 @@ static void __remove_dirty_segment(struct f2fs_sb_info *sbi, unsigned int segno,
  * Adding dirty entry into seglist is not critical operation.
  * If a given segment is one of current working segments, it won't be added.
  */
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+static bool f2fs_hidden_por_warm_reserved_locked(struct f2fs_sb_info *sbi,
+						unsigned int segno)
+{
+	struct f2fs_hidden_por_warm_reservation *res = &sbi->hidden_por_warm;
+
+	lockdep_assert_held(&DIRTY_I(sbi)->seglist_lock);
+	return res->active &&
+		(segno == res->source_segno || segno == res->destination_segno);
+}
+#endif
+
 static void locate_dirty_segment(struct f2fs_sb_info *sbi, unsigned int segno)
 {
 	struct dirty_seglist_info *dirty_i = DIRTY_I(sbi);
@@ -817,6 +829,14 @@ static void locate_dirty_segment(struct f2fs_sb_info *sbi, unsigned int segno)
 		return;
 
 	mutex_lock(&dirty_i->seglist_lock);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+	/* A future unpublished owner must account these segments only at
+	 * its explicit checkpoint boundary, not from ordinary relocation. */
+	if (f2fs_hidden_por_warm_reserved_locked(sbi, segno)) {
+		mutex_unlock(&dirty_i->seglist_lock);
+		return;
+	}
+#endif
 
 	valid_blocks = get_valid_blocks(sbi, segno, false);
 
@@ -2320,6 +2340,234 @@ static unsigned int __get_next_segno(struct f2fs_sb_info *sbi, int type)
 		return SIT_I(sbi)->last_victim[ALLOC_NEXT];
 	return CURSEG_I(sbi, type)->segno;
 }
+
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+/*
+ * Lower reservation for a future single-inode metadata owner only. Keep
+ * the cursor and old summary untouched; an explicit subsequent owner
+ * must consume the reservation and qualify the checkpoint. No caller
+ * or replay admission is introduced by this layer.
+ */
+static bool f2fs_hidden_por_warm_context(struct f2fs_sb_info *sbi)
+{
+	struct super_block *sb = sbi->sb;
+	struct flush_cmd_control *fcc;
+
+	lockdep_assert_held(&sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	lockdep_assert_held(&sbi->cp_mutex);
+	if (!SM_I(sbi) || !FREE_I(sbi) || !SIT_I(sbi) || !DIRTY_I(sbi) ||
+	    !SM_I(sbi)->curseg_array || !sbi->ckpt || sbi->gc_thread ||
+	    IS_ERR_OR_NULL(sbi->node_inode) || IS_ERR_OR_NULL(sbi->meta_inode) ||
+	    !is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) ||
+	    f2fs_hidden_quota_required(sbi) != F2FS_HIDDEN_QUOTA_MASK ||
+	    sbi->hidden_mount_phase != F2FS_HIDDEN_MOUNT_UNPUBLISHED ||
+	    !is_sbi_flag_set(sbi, SBI_POR_DOING) ||
+	    is_sbi_flag_set(sbi, SBI_IS_DIRTY) ||
+	    is_sbi_flag_set(sbi, SBI_NEED_FSCK) ||
+	    is_sbi_flag_set(sbi, SBI_NEED_CP) ||
+	    is_sbi_flag_set(sbi, SBI_IS_CLOSE) ||
+	    is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
+	    is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) ||
+	    is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) ||
+	    f2fs_readonly(sb) || sb->s_root ||
+	    (sb->s_flags & (MS_BORN | MS_ACTIVE)) || f2fs_cp_error(sbi) ||
+	    !is_set_ckpt_flags(sbi, CP_CRC_RECOVERY_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_NOCRC_RECOVERY_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_UMOUNT_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_ORPHAN_PRESENT_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_FASTBOOT_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_FSCK_FLAG) ||
+	    sbi->im[ORPHAN_INO].ino_num ||
+	    sbi->segs_per_sec != 1 || sbi->secs_per_zone != 1 ||
+	    MAIN_SECS(sbi) != MAIN_SEGS(sbi) ||
+	    sbi->blocks_per_seg != SIT_VBLOCK_MAP_SIZE * 8 ||
+	    sbi->log_blocks_per_seg != 9)
+		return false;
+	fcc = SM_I(sbi)->fcc_info;
+	if (!fcc || fcc->f2fs_issue_flush || fcc->dispatch_list ||
+	    !llist_empty(&fcc->issue_list) ||
+	    atomic_read(&fcc->issing_flush))
+		return false;
+	return f2fs_hidden_por_cache_clean(sbi) &&
+		f2fs_hidden_por_discard_idle(sbi);
+}
+
+static bool f2fs_hidden_por_segment_unlisted(struct f2fs_sb_info *sbi,
+					unsigned int segno)
+{
+	struct dirty_seglist_info *dirty_i = DIRTY_I(sbi);
+	int i;
+
+	lockdep_assert_held(&dirty_i->seglist_lock);
+	for (i = 0; i < NR_DIRTY_TYPE; i++)
+		if (test_bit(segno, dirty_i->dirty_segmap[i]))
+			return false;
+	return !test_bit(GET_SEC_FROM_SEG(sbi, segno), dirty_i->victim_secmap);
+}
+
+/* Caller holds current segment, SIT and dirty-list locks. */
+static bool f2fs_hidden_por_source_pair(struct f2fs_sb_info *sbi,
+					block_t logged, block_t tail)
+{
+	struct curseg_info *curseg = CURSEG_I(sbi, CURSEG_WARM_NODE);
+	struct seg_entry *se;
+	unsigned int off;
+
+	lockdep_assert_held(&curseg->curseg_mutex);
+	lockdep_assert_held(&SIT_I(sbi)->sentry_lock);
+	lockdep_assert_held(&DIRTY_I(sbi)->seglist_lock);
+	if (curseg->alloc_type != LFS || curseg->next_segno != NULL_SEGNO ||
+	    curseg->segno >= MAIN_SEGS(sbi) ||
+	    (u64)curseg->next_blkoff + 1 >= sbi->blocks_per_seg ||
+	    logged != NEXT_FREE_BLKADDR(sbi, curseg) ||
+	    (u64)tail != (u64)logged + 1 ||
+	    !is_valid_blkaddr(sbi, logged, META_POR) ||
+	    !is_valid_blkaddr(sbi, tail, META_POR) ||
+	    GET_SEGNO(sbi, tail) != curseg->segno ||
+	    !f2fs_hidden_por_segment_unlisted(sbi, curseg->segno))
+		return false;
+	off = GET_BLKOFF_FROM_SEG0(sbi, logged);
+	se = get_seg_entry(sbi, curseg->segno);
+	return se->type == CURSEG_WARM_NODE &&
+		!f2fs_test_bit(off, se->cur_valid_map) &&
+		!f2fs_test_bit(off + 1, se->cur_valid_map) &&
+		!f2fs_test_bit(off, se->ckpt_valid_map) &&
+		!f2fs_test_bit(off + 1, se->ckpt_valid_map);
+}
+
+static bool f2fs_hidden_por_empty_destination(struct f2fs_sb_info *sbi,
+						unsigned int dest)
+{
+	struct seg_entry *se = get_seg_entry(sbi, dest);
+
+	lockdep_assert_held(&SIT_I(sbi)->sentry_lock);
+	lockdep_assert_held(&DIRTY_I(sbi)->seglist_lock);
+	return !IS_CURSEG(sbi, dest) &&
+		f2fs_hidden_por_segment_unlisted(sbi, dest) &&
+		!se->valid_blocks && !se->ckpt_valid_blocks &&
+		!memchr_inv(se->cur_valid_map, 0, SIT_VBLOCK_MAP_SIZE) &&
+		!memchr_inv(se->ckpt_valid_map, 0, SIT_VBLOCK_MAP_SIZE);
+}
+
+int f2fs_hidden_por_reserve_warm_locked(struct f2fs_sb_info *sbi,
+					block_t logged, block_t tail)
+{
+	struct f2fs_hidden_por_warm_reservation *res = &sbi->hidden_por_warm;
+	struct curseg_info *curseg;
+	struct sit_info *sit_i;
+	struct dirty_seglist_info *dirty_i;
+	struct free_segmap_info *free_i;
+	unsigned int dest;
+	int ret = -EINVAL;
+
+	if (!f2fs_hidden_por_warm_context(sbi))
+		return ret;
+	curseg = CURSEG_I(sbi, CURSEG_WARM_NODE);
+	sit_i = SIT_I(sbi);
+	dirty_i = DIRTY_I(sbi);
+	free_i = FREE_I(sbi);
+
+	mutex_lock(&curseg->curseg_mutex);
+	mutex_lock(&sit_i->sentry_lock);
+	mutex_lock(&dirty_i->seglist_lock);
+	if (res->active) {
+		ret = -EBUSY;
+		goto unlock_dirty;
+	}
+	if (!f2fs_hidden_por_source_pair(sbi, logged, tail))
+		goto unlock_dirty;
+	spin_lock(&free_i->segmap_lock);
+	if (!test_bit(curseg->segno, free_i->free_segmap) ||
+	    !test_bit(curseg->segno, free_i->free_secmap) ||
+	    free_i->free_segments != free_i->free_sections ||
+	    free_i->free_segments > MAIN_SEGS(sbi) ||
+	    free_i->free_sections > MAIN_SECS(sbi))
+		goto unlock_free;
+	/* On this geometry the normal warm-node hint is zero; a real
+	 * available section is required before invoking the allocator bit
+	 * and counter operation, not the void allocator's BUG fallback. */
+	dest = find_next_zero_bit(free_i->free_secmap, MAIN_SECS(sbi), 0);
+	if (dest >= MAIN_SECS(sbi)) {
+		ret = -ENOSPC;
+		goto unlock_free;
+	}
+	if (!free_i->free_segments || !free_i->free_sections ||
+	    test_bit(dest, free_i->free_segmap) ||
+	    !f2fs_hidden_por_empty_destination(sbi, dest))
+		goto unlock_free;
+	__set_inuse(sbi, dest);
+	res->source_segno = curseg->segno;
+	res->source_blkoff = curseg->next_blkoff;
+	res->destination_segno = dest;
+	res->active = true;
+	ret = 0;
+unlock_free:
+	spin_unlock(&free_i->segmap_lock);
+unlock_dirty:
+	mutex_unlock(&dirty_i->seglist_lock);
+	mutex_unlock(&sit_i->sentry_lock);
+	mutex_unlock(&curseg->curseg_mutex);
+	return ret;
+}
+
+int f2fs_hidden_por_cancel_warm_locked(struct f2fs_sb_info *sbi)
+{
+	struct f2fs_hidden_por_warm_reservation *res = &sbi->hidden_por_warm;
+	struct curseg_info *curseg;
+	struct sit_info *sit_i;
+	struct dirty_seglist_info *dirty_i;
+	struct free_segmap_info *free_i;
+	unsigned int dest;
+	block_t logged;
+	bool owned;
+	int ret = -EINVAL;
+
+	/* Cancellation is only before changing the cursor or writing media.
+	 * It is not a rollback of an attempted or committed checkpoint. */
+	if (!f2fs_hidden_por_warm_context(sbi))
+		return ret;
+	curseg = CURSEG_I(sbi, CURSEG_WARM_NODE);
+	sit_i = SIT_I(sbi);
+	dirty_i = DIRTY_I(sbi);
+	free_i = FREE_I(sbi);
+
+	mutex_lock(&curseg->curseg_mutex);
+	mutex_lock(&sit_i->sentry_lock);
+	mutex_lock(&dirty_i->seglist_lock);
+	if (!res->active || curseg->segno != res->source_segno ||
+	    curseg->next_blkoff != res->source_blkoff)
+		goto unlock_dirty;
+	logged = NEXT_FREE_BLKADDR(sbi, curseg);
+	dest = res->destination_segno;
+	if (!f2fs_hidden_por_source_pair(sbi, logged, logged + 1) ||
+	    dest >= MAIN_SEGS(sbi) || dest == res->source_segno ||
+	    !f2fs_hidden_por_empty_destination(sbi, dest))
+		goto unlock_dirty;
+	spin_lock(&free_i->segmap_lock);
+	owned = test_bit(res->source_segno, free_i->free_segmap) &&
+		test_bit(res->source_segno, free_i->free_secmap) &&
+		test_bit(dest, free_i->free_segmap) &&
+		test_bit(dest, free_i->free_secmap) &&
+		free_i->free_segments == free_i->free_sections &&
+		free_i->free_segments < MAIN_SEGS(sbi) &&
+		free_i->free_sections < MAIN_SECS(sbi);
+	spin_unlock(&free_i->segmap_lock);
+	if (!owned)
+		goto unlock_dirty;
+	/* Existing allocator paths take SIT or dirty-list ownership before
+	 * modifying the free map; both remain held across this real helper. */
+	__set_test_and_free(sbi, dest);
+	res->active = false;
+	ret = 0;
+unlock_dirty:
+	mutex_unlock(&dirty_i->seglist_lock);
+	mutex_unlock(&sit_i->sentry_lock);
+	mutex_unlock(&curseg->curseg_mutex);
+	return ret;
+}
+#endif
 
 /*
  * Allocate a current working segment.
