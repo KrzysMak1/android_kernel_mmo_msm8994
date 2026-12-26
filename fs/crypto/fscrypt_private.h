@@ -227,6 +227,13 @@ int fscrypt_v2_read_inode_context(struct inode *, struct fscrypt_v2_context *,
 int fscrypt_v2_inode_policy_matches(struct inode *, const struct fscrypt_v2_policy *,
 				  bool *matches);
 
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+/* Dormant privileged child context preparation, no writes. Caller owns
+ * active SB/inodes and holds parent inode_lock; child remains I_NEW. */
+int fscrypt_v2_prepare_inherited_context(struct inode *, struct inode *,
+					struct fscrypt_v2_context *);
+#endif
+
 /*
  * Private quota-backed V2 claim-ticket prerequisite. Do not initialize
  * its key type until the complete per-user claim owner is integrated.

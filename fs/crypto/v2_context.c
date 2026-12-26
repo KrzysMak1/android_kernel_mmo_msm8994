@@ -7,10 +7,15 @@
  * Private counted context I/O only; no policy ioctl, mutation or provider
  * selection in this file.
  */
+#include <linux/capability.h>
 #include <linux/fscrypt.h>
 #include <linux/kernel.h>
+#include <linux/random.h>
 #include <linux/string.h>
 #include "fscrypt_private.h"
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+#include "local_owner.h"
+#endif
 
 static void fscrypt_v2_check_layout(void)
 {
@@ -124,6 +129,47 @@ int fscrypt_v2_read_inode_context(struct inode *inode,
 	*policy = decoded;
 	return 0;
 }
+
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+/*
+ * Dormant, narrower privileged inheritance preparation only. Caller
+ * pins the active SB, parent and unexposed new child; parent inode_lock
+ * is held, and the normal VFS/LSM creation contract is still required.
+ * No xattr, flags, cipher, ci or provider state is changed here.
+ */
+int fscrypt_v2_prepare_inherited_context(struct inode *parent,
+					struct inode *child,
+					struct fscrypt_v2_context *context)
+{
+	struct fscrypt_v2_context parent_context;
+	struct fscrypt_v2_policy policy;
+	u8 nonce[FS_KEY_DERIVATION_NONCE_SIZE];
+	int err;
+
+	lockdep_assert_held(&parent->i_mutex);
+	if (!capable(CAP_SYS_ADMIN) || !inode_owner_or_capable(parent))
+		return -EACCES;
+	if (parent == child || parent->i_sb != child->i_sb)
+		return -EINVAL;
+	if (!S_ISDIR(parent->i_mode) || IS_DEADDIR(parent) ||
+	    !(READ_ONCE(child->i_state) & I_NEW))
+		return -EINVAL;
+	if (!S_ISREG(child->i_mode) && !S_ISDIR(child->i_mode) &&
+	    !S_ISLNK(child->i_mode))
+		return -EINVAL;
+	err = fscrypt_v2_read_inode_context(parent, &parent_context, &policy);
+	if (err)
+		return err;
+	/* Reuse the current strict actual own-policy authority snapshot. */
+	err = fscrypt_local_verify_v2_policy_owner(parent, &policy);
+	if (err)
+		return err;
+
+	/* Only the complete parent policy is inherited, never its nonce. */
+	get_random_bytes(nonce, sizeof(nonce));
+	return fscrypt_v2_context_from_policy(&policy, nonce, context);
+}
+#endif
 
 /* Return a counted policy identity result, not a VFS authorization. */
 int fscrypt_v2_inode_policy_matches(struct inode *inode,
