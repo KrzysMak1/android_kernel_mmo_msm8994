@@ -26,9 +26,12 @@ static int __erofs_prepare_mixed_config(struct super_block *sb,
 	if (publish_mask && lz4_8k)
 		return -EOPNOTSUPP;
 #endif
-	/* Stream physical width is explicit private owner policy only. */
-	if (stream_8k_mask &&
-	    (publish_mask || !IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER)))
+	/* Stream physical width is explicit owner policy, never disk width. */
+#ifndef CONFIG_EROFS_FS_MIXED_STREAM_8K_ADMISSION
+	if (publish_mask && stream_8k_mask)
+		return -EOPNOTSUPP;
+#endif
+	if (stream_8k_mask && !IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER))
 		return -EOPNOTSUPP;
 	if (READ_ONCE(sbi->mixed_cfg_ready) || sbi->sb_size != sizeof(*dsb) ||
 	    sbi->feature_compat != le32_to_cpu(dsb->feature_compat) ||
@@ -140,12 +143,43 @@ static bool erofs_mixed_lz4_8k_selected(const struct erofs_super_block *dsb)
 }
 #endif
 
+#ifdef CONFIG_EROFS_FS_MIXED_STREAM_8K_ADMISSION
+/* A selected mixed bitmap may authorize its present stream codecs.
+ * The checked parser still validates each record; no field encodes width.
+ */
+static unsigned int erofs_mixed_stream_8k_mask_selected(
+				const struct erofs_super_block *dsb)
+{
+	unsigned int mask = le16_to_cpu(dsb->u1.available_compr_algs);
+
+	switch (mask) {
+	case 0x03:
+	case 0x05:
+	case 0x06:
+	case 0x07:
+	case 0x09:
+	case 0x0a:
+	case 0x0b:
+	case 0x0c:
+	case 0x0d:
+	case 0x0e:
+	case 0x0f:
+		return mask & (Z_EROFS_MICROLZMA_DISK_MASK |
+			       Z_EROFS_DEFLATE_DISK_MASK |
+			       Z_EROFS_ZSTD_DISK_MASK);
+	default:
+		return 0;
+	}
+}
+#endif
+
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
 /* The future caller owns the still-unpublished SB and complete block 0. */
 int erofs_install_checked_mixed_config(struct super_block *sb, void *block0)
 {
 	struct erofs_sb_info *sbi = EROFS_SB(sb);
 	struct erofs_super_block *dsb = block0 + EROFS_SUPER_OFFSET;
+	unsigned int stream_8k_mask = 0;
 	int ret;
 
 	if (!sb->s_bdev || !sb->s_bdev->bd_inode ||
@@ -165,14 +199,21 @@ int erofs_install_checked_mixed_config(struct super_block *sb, void *block0)
 	ret = erofs_superblock_csum_verify(sb, block0);
 	if (ret)
 		return ret;
+#ifdef CONFIG_EROFS_FS_MIXED_STREAM_8K_ADMISSION
+	if (!(sb->s_flags & MS_RDONLY))
+		return -EROFS;
+	stream_8k_mask = erofs_mixed_stream_8k_mask_selected(dsb);
+#endif
 #ifdef CONFIG_EROFS_FS_MIXED_LZ4_8K_ADMISSION
 	if (erofs_mixed_lz4_8k_selected(dsb)) {
 		if (!(sb->s_flags & MS_RDONLY))
 			return -EROFS;
-		return __erofs_prepare_mixed_config(sb, dsb, true, true, 0);
+		return __erofs_prepare_mixed_config(sb, dsb, true, true,
+						   stream_8k_mask);
 	}
 #endif
-	return __erofs_prepare_mixed_config(sb, dsb, true, false, 0);
+	return __erofs_prepare_mixed_config(sb, dsb, true, false,
+					   stream_8k_mask);
 }
 bool erofs_mixed_inode_span_valid(struct erofs_sb_info *sbi,
 				  erofs_nid_t nid, u64 bytes)
@@ -302,7 +343,7 @@ int z_erofs_mixed_worker_decompress(struct z_erofs_mixed_worker *worker,
 	ret = z_erofs_mixed_request_check(worker->cfg, rq);
 	if (ret)
 		return ret;
-	/* Only the explicitly authorized dormant stream width reaches
+	/* Only the explicitly authorized stream width reaches
 	 * these private lower entries; pure and LZ4 routing stays unchanged.
 	 */
 	if (rq->inputsize == 2 * PAGE_SIZE) {

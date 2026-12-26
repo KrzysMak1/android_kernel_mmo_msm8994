@@ -328,3 +328,16 @@ config EROFS_FS_MIXED_LZ4_8K_ADMISSION
 	  disabled managed cache, one compressed codec per inode and
 	  foreground decoding constraints are unchanged. No HEAD2,
 	  compressed inline data or wider mixed clusters are admitted.
+
+config EROFS_FS_MIXED_STREAM_8K_ADMISSION
+	bool "EROFS bounded mixed 8 KiB stream codec physical clusters"
+	depends on EROFS_FS_MIXED_CODEC_ADMISSION && EROFS_FS_LZ4_8K_PCLUSTER
+	default n
+	help
+	  In an already selected mixed codec bitmap, explicitly permit
+	  one or two physical pages for present MicroLZMA, DEFLATE and
+	  Zstandard codecs. This is owner policy, not an on-disk width
+	  field. LZ4 width remains a separate qualified profile; literal
+	  PLAIN remains one page. Existing read-only, disabled managed
+	  cache, foreground decoding and one compressed codec per inode
+	  constraints remain. Pure codec loaders are unchanged.
