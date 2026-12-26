@@ -142,6 +142,25 @@ static inline bool d_is_negative(const struct dentry *dentry)
 	return (dentry->d_inode == NULL);
 }
 
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+struct fscrypt_hkdf {
+	struct crypto_shash *hmac_tfm;
+};
+
+#define HKDF_CONTEXT_KEY_IDENTIFIER	1
+#define HKDF_CONTEXT_PER_FILE_ENC_KEY	2
+#define HKDF_CONTEXT_DIRECT_KEY		3
+#define HKDF_CONTEXT_IV_INO_LBLK_64_KEY	4
+#define HKDF_CONTEXT_DIRHASH_KEY		5
+#define HKDF_CONTEXT_IV_INO_LBLK_32_KEY	6
+#define HKDF_CONTEXT_INODE_HASH_KEY	7
+
+int fscrypt_init_hkdf(struct fscrypt_hkdf *, const u8 *, unsigned int);
+int fscrypt_hkdf_expand(const struct fscrypt_hkdf *, u8, const u8 *,
+			unsigned int, u8 *, unsigned int);
+void fscrypt_destroy_hkdf(struct fscrypt_hkdf *);
+#endif
+
 /* crypto.c */
 extern int fscrypt_initialize(unsigned int cop_flags);
 extern struct workqueue_struct *fscrypt_read_workqueue;
