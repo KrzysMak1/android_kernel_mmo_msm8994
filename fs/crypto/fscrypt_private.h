@@ -174,8 +174,44 @@ int fscrypt_hkdf_expand(const struct fscrypt_hkdf *, u8, const u8 *,
 			unsigned int, u8 *, unsigned int);
 void fscrypt_destroy_hkdf(struct fscrypt_hkdf *);
 
-/* Only the normal raw V2 master-key and per-file derivation lower layer. */
+/*
+ * Private exact V2 policy/context layouts for the default per-file KDF
+ * subset. Merely defining the format does not admit a policy or expose
+ * any user API. The V1 on-disk context stays unchanged.
+ */
+#define FSCRYPT_V2_POLICY_VERSION 2
+#define FSCRYPT_V2_CONTEXT_VERSION 2
+#define FSCRYPT_V2_PAD_MASK 0x03
 #define FSCRYPT_V2_IDENTIFIER_SIZE 16
+
+struct fscrypt_v2_policy {
+	u8 version;
+	u8 contents_encryption_mode;
+	u8 filenames_encryption_mode;
+	u8 flags;
+	u8 __reserved[4];
+	u8 master_key_identifier[FSCRYPT_V2_IDENTIFIER_SIZE];
+};
+
+struct fscrypt_v2_context {
+	u8 version;
+	u8 contents_encryption_mode;
+	u8 filenames_encryption_mode;
+	u8 flags;
+	u8 __reserved[4];
+	u8 master_key_identifier[FSCRYPT_V2_IDENTIFIER_SIZE];
+	u8 nonce[FS_KEY_DERIVATION_NONCE_SIZE];
+};
+
+bool fscrypt_v2_default_policy_valid(const struct fscrypt_v2_policy *);
+int fscrypt_v2_context_from_policy(const struct fscrypt_v2_policy *,
+				  const u8 nonce[FS_KEY_DERIVATION_NONCE_SIZE],
+				  struct fscrypt_v2_context *);
+int fscrypt_v2_policy_from_context(const void *raw, size_t raw_size,
+				  struct fscrypt_v2_policy *,
+				  u8 nonce[FS_KEY_DERIVATION_NONCE_SIZE]);
+
+/* Only the normal raw V2 master-key and per-file derivation lower layer. */
 #define FSCRYPT_V2_MIN_RAW_KEY_SIZE 16
 
 struct fscrypt_v2_secret {
