@@ -715,6 +715,65 @@ int fscrypt_local_remove_master_key_v1(struct super_block *sb,
 	return err;
 }
 
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+/*
+ * Dormant private own-claim removal. Until the actual user management
+ * contract is integrated, require CAP_SYS_ADMIN as well as a real claim
+ * by current_fsuid(). Even a privileged caller cannot clear other claims
+ * through this helper. No filesystem/ioctl caller selects it.
+ */
+int fscrypt_local_remove_own_claim_v2(struct super_block *sb,
+				     const u8 *identifier, bool *files_busy)
+{
+	struct fscrypt_local_keyring *keyring;
+	struct fscrypt_local_master_key *mk;
+	bool removed_secret = false;
+	int err;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	if (!sb->s_cop)
+		return -EINVAL;
+	*files_busy = false;
+	keyring = smp_load_acquire(&sb->s_local_master_keys);
+	if (!keyring)
+		return -ENOKEY;
+	mutex_lock(&keyring->management_mutex);
+	mk = fscrypt_local_find_v2(keyring, identifier);
+	if (!mk) {
+		mutex_unlock(&keyring->management_mutex);
+		return -ENOKEY;
+	}
+	mutex_lock(&mk->lifecycle_mutex);
+	mutex_unlock(&keyring->management_mutex);
+
+	down_write(&mk->secret_sem);
+	err = fscrypt_local_v2_remove_claim_locked(mk);
+	if (!err && list_empty(&mk->v2_claims) && mk->v2_secret.size) {
+		fscrypt_destroy_v2_secret(&mk->v2_secret);
+		removed_secret = true;
+	}
+	up_write(&mk->secret_sem);
+
+	if (removed_secret) {
+		/* The structural lookup keeps mk alive through final unlink. */
+		local_put_activeref(mk);
+		if (refcount_read(&mk->active_refs)) {
+			down_read(&sb->s_umount);
+			err = sync_filesystem(sb);
+			up_read(&sb->s_umount);
+			local_evict_inodes_locked(mk);
+		}
+		spin_lock(&mk->inode_lock);
+		*files_busy = !list_empty(&mk->inodes);
+		spin_unlock(&mk->inode_lock);
+	}
+	mutex_unlock(&mk->lifecycle_mutex);
+	fscrypt_local_master_key_put(mk);
+	return err;
+}
+#endif
+
 int fscrypt_local_get_master_key_status_v1(struct super_block *sb,
 					  const u8 *descriptor,
 					  enum fscrypt_v1_key_status *status)

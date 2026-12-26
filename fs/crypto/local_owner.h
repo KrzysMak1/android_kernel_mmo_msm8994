@@ -96,6 +96,13 @@ bool fscrypt_local_v2_has_claim_locked(struct fscrypt_local_master_key *mk);
 unsigned int fscrypt_local_v2_claim_count_locked(struct fscrypt_local_master_key *mk);
 int fscrypt_local_v2_add_claim_locked(struct fscrypt_local_master_key *mk);
 int fscrypt_local_v2_remove_claim_locked(struct fscrypt_local_master_key *mk);
+/*
+ * Dormant privileged own-claim removal; current_fsuid must own a real
+ * claim. Pins SB, caller does not hold s_umount. No all-users operation,
+ * user dispatch, or re-add. files_busy describes last-claim eviction.
+ */
+int fscrypt_local_remove_own_claim_v2(struct super_block *sb,
+				     const u8 *identifier, bool *files_busy);
 #endif
 
 #ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
