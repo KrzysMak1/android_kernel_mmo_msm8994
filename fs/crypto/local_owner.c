@@ -216,13 +216,14 @@ local_alloc_v2_claim(const u8 *identifier)
  * The caller may transfer a private, already allocated first claim.
  * Neither the secret nor claim transfers until bucket insertion succeeds.
  */
-static int local_insert_v2_secret(struct fscrypt_local_keyring *keyring,
+static int local_insert_v2_secret_locked(struct fscrypt_local_keyring *keyring,
 				  struct fscrypt_v2_secret *secret,
 				  struct fscrypt_local_v2_claim *first_claim)
 {
 	struct fscrypt_local_master_key *mk, *existing;
 	struct hlist_head *bucket;
 
+	lockdep_assert_held(&keyring->management_mutex);
 	if (!capable(CAP_SYS_ADMIN))
 		return -EACCES;
 	if (!secret->hkdf.hmac_tfm ||
@@ -246,14 +247,12 @@ static int local_insert_v2_secret(struct fscrypt_local_keyring *keyring,
 	refcount_set(&mk->active_refs, 1);
 
 	bucket = local_bucket(keyring, mk->identifier);
-	mutex_lock(&keyring->management_mutex);
 	spin_lock(&keyring->lock);
 	hlist_for_each_entry(existing, bucket, node) {
 		if (existing->key_type == FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER &&
 		    !memcmp(existing->identifier, mk->identifier,
 			    sizeof(mk->identifier))) {
 			spin_unlock(&keyring->lock);
-			mutex_unlock(&keyring->management_mutex);
 			kzfree(mk);
 			return -EEXIST;
 		}
@@ -268,8 +267,21 @@ static int local_insert_v2_secret(struct fscrypt_local_keyring *keyring,
 	refcount_inc(&keyring->refs);
 	hlist_add_head_rcu(&mk->node, bucket);
 	spin_unlock(&keyring->lock);
-	mutex_unlock(&keyring->management_mutex);
 	return 0;
+}
+
+static int local_insert_v2_secret(struct fscrypt_local_keyring *keyring,
+				  struct fscrypt_v2_secret *secret,
+				  struct fscrypt_local_v2_claim *first_claim)
+{
+	int err;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	mutex_lock(&keyring->management_mutex);
+	err = local_insert_v2_secret_locked(keyring, secret, first_claim);
+	mutex_unlock(&keyring->management_mutex);
+	return err;
 }
 
 /* Original lower, still not selected as a user key manager. */
@@ -772,6 +784,21 @@ int fscrypt_local_remove_master_key_v1(struct super_block *sb,
 }
 
 #ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+static int local_add_present_v2_claim_locked(struct fscrypt_local_master_key *mk)
+{
+	int err = -ENOKEY;
+
+	lockdep_assert_held(&mk->lifecycle_mutex);
+	lockdep_assert_held(&mk->secret_sem);
+	if (mk->v2_secret.size && mk->v2_secret.hkdf.hmac_tfm) {
+		err = fscrypt_local_v2_add_claim_locked(mk);
+		/* A current-fsuid claim is idempotent, not another quota ticket. */
+		if (err == -EEXIST)
+			err = 0;
+	}
+	return err;
+}
+
 /*
  * Dormant present-owner claim only. The caller retains its actual
  * initialized private secret (identifier derived from its raw key).
@@ -803,16 +830,50 @@ int fscrypt_local_add_present_v2_claim(struct super_block *sb,
 	mutex_unlock(&keyring->management_mutex);
 	down_write(&mk->secret_sem);
 
-	err = -ENOKEY;
-	if (mk->v2_secret.size && mk->v2_secret.hkdf.hmac_tfm) {
-		err = fscrypt_local_v2_add_claim_locked(mk);
-		/* A current-fsuid claim is idempotent, not another quota ticket. */
-		if (err == -EEXIST)
-			err = 0;
-	}
+	err = local_add_present_v2_claim_locked(mk);
 	up_write(&mk->secret_sem);
 	mutex_unlock(&mk->lifecycle_mutex);
 	fscrypt_local_master_key_put(mk);
+	return err;
+}
+
+static int local_readd_v2_secret_locked(struct fscrypt_local_master_key *mk,
+					struct fscrypt_v2_secret *secret)
+{
+	struct fscrypt_local_v2_claim *claim;
+	int err;
+
+	lockdep_assert_held(&mk->lifecycle_mutex);
+	lockdep_assert_held(&mk->secret_sem);
+	err = -EEXIST;
+	if (mk->v2_secret.size)
+		goto done;
+	err = -EINVAL;
+	if (WARN_ON_ONCE(mk->v2_secret.hkdf.hmac_tfm ||
+			 !list_empty(&mk->v2_claims)))
+		goto done;
+	claim = local_alloc_v2_claim(mk->identifier);
+	if (IS_ERR(claim)) {
+		err = PTR_ERR(claim);
+		goto done;
+	}
+	if (!refcount_inc_not_zero(&mk->active_refs)) {
+		key_put(claim->quota_key);
+		kfree(claim);
+		err = -ENOKEY;
+		goto done;
+	}
+	/* The active anchor is secure; finish the owned, non-fallible transfer. */
+	mk->v2_secret.hkdf = secret->hkdf;
+	memcpy(mk->v2_secret.identifier, secret->identifier,
+	       sizeof(mk->v2_secret.identifier));
+	list_add(&claim->link, &mk->v2_claims);
+	WRITE_ONCE(mk->v2_secret.size, secret->size);
+	secret->hkdf.hmac_tfm = NULL;
+	secret->size = 0;
+	memzero_explicit(secret->identifier, sizeof(secret->identifier));
+	err = 0;
+done:
 	return err;
 }
 
@@ -827,7 +888,6 @@ int fscrypt_local_readd_v2_secret(struct super_block *sb,
 {
 	struct fscrypt_local_keyring *keyring;
 	struct fscrypt_local_master_key *mk;
-	struct fscrypt_local_v2_claim *claim;
 	int err;
 
 	if (!capable(CAP_SYS_ADMIN))
@@ -849,40 +909,70 @@ int fscrypt_local_readd_v2_secret(struct super_block *sb,
 	mutex_unlock(&keyring->management_mutex);
 	down_write(&mk->secret_sem);
 
-	err = -EEXIST;
-	if (mk->v2_secret.size)
-		goto out;
-	err = -EINVAL;
-	if (WARN_ON_ONCE(mk->v2_secret.hkdf.hmac_tfm ||
-			 !list_empty(&mk->v2_claims)))
-		goto out;
-	claim = local_alloc_v2_claim(mk->identifier);
-	if (IS_ERR(claim)) {
-		err = PTR_ERR(claim);
-		goto out;
-	}
-	if (!refcount_inc_not_zero(&mk->active_refs)) {
-		key_put(claim->quota_key);
-		kfree(claim);
-		err = -ENOKEY;
-		goto out;
-	}
-	/* The active anchor is secure; finish the owned, non-fallible transfer. */
-	mk->v2_secret.hkdf = secret->hkdf;
-	memcpy(mk->v2_secret.identifier, secret->identifier,
-	       sizeof(mk->v2_secret.identifier));
-	list_add(&claim->link, &mk->v2_claims);
-	WRITE_ONCE(mk->v2_secret.size, secret->size);
-	secret->hkdf.hmac_tfm = NULL;
-	secret->size = 0;
-	memzero_explicit(secret->identifier, sizeof(secret->identifier));
-	err = 0;
-out:
+	err = local_readd_v2_secret_locked(mk, secret);
 	up_write(&mk->secret_sem);
 	mutex_unlock(&mk->lifecycle_mutex);
 	fscrypt_local_master_key_put(mk);
 	return err;
 }
+
+/*
+ * Dormant unified mounted V2 add manager. The caller pins an active SB
+ * and owns a private raw-derived initialized secret. Existing-owner
+ * classification and first-claim insertion share the same management
+ * serialization: no unlocked state-dependent dispatch or V1 fallback.
+ * A present owner retains the proof secret with its caller; a new or
+ * incomplete owner takes it on success. No current user/provider caller.
+ */
+int fscrypt_local_add_v2_secret(struct super_block *sb,
+				struct fscrypt_v2_secret *secret)
+{
+	struct fscrypt_local_keyring *keyring;
+	struct fscrypt_local_master_key *mk;
+	struct fscrypt_local_v2_claim *claim;
+	int err;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	if (!sb->s_cop || !secret->hkdf.hmac_tfm ||
+	    secret->size < FSCRYPT_V2_MIN_RAW_KEY_SIZE ||
+	    secret->size > FS_MAX_KEY_SIZE)
+		return -EINVAL;
+	keyring = fscrypt_local_sb_get(sb);
+	if (!keyring)
+		return -ENOMEM;
+
+	mutex_lock(&keyring->management_mutex);
+	mk = fscrypt_local_find_v2(keyring, secret->identifier);
+	if (mk) {
+		mutex_lock(&mk->lifecycle_mutex);
+		down_write(&mk->secret_sem);
+		if (mk->v2_secret.size)
+			err = local_add_present_v2_claim_locked(mk);
+		else
+			err = local_readd_v2_secret_locked(mk, secret);
+		up_write(&mk->secret_sem);
+		mutex_unlock(&mk->lifecycle_mutex);
+		fscrypt_local_master_key_put(mk);
+		/* No implicit insertion after an existing owner failed to re-add. */
+		goto out;
+	}
+
+	claim = local_alloc_v2_claim(secret->identifier);
+	if (IS_ERR(claim)) {
+		err = PTR_ERR(claim);
+		goto out;
+	}
+	err = local_insert_v2_secret_locked(keyring, secret, claim);
+	if (err) {
+		key_put(claim->quota_key);
+		kfree(claim);
+	}
+out:
+	mutex_unlock(&keyring->management_mutex);
+	return err;
+}
+
 #endif
 
 #ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
