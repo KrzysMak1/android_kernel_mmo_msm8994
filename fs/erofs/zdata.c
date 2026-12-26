@@ -818,7 +818,7 @@ static bool z_erofs_collector_end(struct z_erofs_collector *clt)
 	return true;
 }
 
-#ifndef CONFIG_EROFS_FS_LEGACY_DONTALLOC
+#if !defined(CONFIG_EROFS_FS_LEGACY_DONTALLOC) || defined(CONFIG_EROFS_FS_LEGACY_DELAYED_CACHE)
 static bool should_alloc_managed_pages(struct z_erofs_decompress_frontend *fe,
 				       unsigned int cachestrategy,
 				       erofs_off_t la)
@@ -967,7 +967,13 @@ restart_now:
 		goto err_out;
 
 	/* preload all compressed pages (maybe downgrade role if necessary) */
-#ifdef CONFIG_EROFS_FS_LEGACY_DONTALLOC
+#ifdef CONFIG_EROFS_FS_LEGACY_DELAYED_CACHE
+	/* Cache only from the actual reserved input when submitting I/O. */
+	if (should_alloc_managed_pages(fe, sbi->cache_strategy, map->m_la))
+		cache_strategy = DELAYEDALLOC;
+	else
+		cache_strategy = DONTALLOC;
+#elif defined(CONFIG_EROFS_FS_LEGACY_DONTALLOC)
 	/* Existing donor disabled-cache policy: no speculative allocation. */
 	cache_strategy = DONTALLOC;
 #else
@@ -1492,6 +1498,11 @@ out_allocpage:
 	WRITE_ONCE(z_erofs_reserves(pcl)[nr], NULL);
 #endif
 out_tocache:
+#ifdef CONFIG_EROFS_FS_LEGACY_DELAYED_CACHE
+	/* 3.10 GFP_NOFS still permits direct reclaim. Cache is optional. */
+	gfp = (gfp & ~__GFP_WAIT) | __GFP_NORETRY |
+		__GFP_NOWARN | __GFP_NOMEMALLOC;
+#endif
 	if (!tocache || add_to_page_cache_lru(page, mc, index + nr, gfp)) {
 		/* turn into temporary page if fails (1 ref) */
 		set_page_private(page, Z_EROFS_SHORTLIVED_PAGE);

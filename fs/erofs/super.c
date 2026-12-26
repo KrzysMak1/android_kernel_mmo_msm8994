@@ -283,10 +283,11 @@ out:
 
 #ifdef CONFIG_EROFS_FS_ZIP
 static int erofs_build_cache_strategy(struct super_block *sb,
-				      substring_t *args)
+				      substring_t *args, bool remount)
 {
 	struct erofs_sb_info *sbi = EROFS_SB(sb);
 	const char *cs = match_strdup(args);
+	unsigned int strategy;
 	int err = 0;
 
 	if (!cs) {
@@ -295,27 +296,36 @@ static int erofs_build_cache_strategy(struct super_block *sb,
 	}
 
 	if (!strcmp(cs, "disabled")) {
-		sbi->cache_strategy = EROFS_ZIP_CACHE_DISABLED;
-#ifdef CONFIG_EROFS_FS_LEGACY_DONTALLOC
+		strategy = EROFS_ZIP_CACHE_DISABLED;
+#if defined(CONFIG_EROFS_FS_LEGACY_DONTALLOC) && !defined(CONFIG_EROFS_FS_LEGACY_DELAYED_CACHE)
 	} else if (!strcmp(cs, "readahead") || !strcmp(cs, "readaround")) {
 		erofs_err(sb, "legacy profile supports only cache_strategy=disabled");
 		err = -EOPNOTSUPP;
 #else
 	} else if (!strcmp(cs, "readahead")) {
-		sbi->cache_strategy = EROFS_ZIP_CACHE_READAHEAD;
+		strategy = EROFS_ZIP_CACHE_READAHEAD;
 	} else if (!strcmp(cs, "readaround")) {
-		sbi->cache_strategy = EROFS_ZIP_CACHE_READAROUND;
+		strategy = EROFS_ZIP_CACHE_READAROUND;
 #endif
 	} else {
 		erofs_err(sb, "Unrecognized cache strategy \"%s\"", cs);
 		err = -EINVAL;
+	}
+	if (!err) {
+#ifdef CONFIG_EROFS_FS_LEGACY_DELAYED_CACHE
+		/* Do not change the cache policy of active collections. */
+		if (remount && sbi->cache_strategy != strategy)
+			err = -EOPNOTSUPP;
+		else
+#endif
+			sbi->cache_strategy = strategy;
 	}
 	kfree(cs);
 	return err;
 }
 #else
 static int erofs_build_cache_strategy(struct super_block *sb,
-				      substring_t *args)
+				      substring_t *args, bool remount)
 {
 	erofs_info(sb, "EROFS compression is disabled, so cache strategy is ignored");
 	return 0;
@@ -360,7 +370,8 @@ static match_table_t erofs_tokens = {
 	{Opt_err, NULL}
 };
 
-static int erofs_parse_options(struct super_block *sb, char *options)
+static int erofs_parse_options(struct super_block *sb, char *options,
+			       bool remount)
 {
 	substring_t args[MAX_OPT_ARGS];
 	char *p;
@@ -410,7 +421,7 @@ static int erofs_parse_options(struct super_block *sb, char *options)
 			break;
 #endif
 		case Opt_cache_strategy:
-			err = erofs_build_cache_strategy(sb, args);
+			err = erofs_build_cache_strategy(sb, args, remount);
 			if (err)
 				return err;
 			break;
@@ -511,7 +522,7 @@ static int erofs_fill_super(struct super_block *sb, void *data, int silent)
 	/* set erofs default mount options */
 	erofs_default_options(sbi);
 
-	err = erofs_parse_options(sb, data);
+	err = erofs_parse_options(sb, data, false);
 	if (err)
 		return err;
 
@@ -709,7 +720,7 @@ static int erofs_remount(struct super_block *sb, int *flags, char *data)
 	int err;
 
 	DBG_BUGON(!(sb->s_flags & MS_RDONLY));
-	err = erofs_parse_options(sb, data);
+	err = erofs_parse_options(sb, data, true);
 	if (err)
 		goto out;
 

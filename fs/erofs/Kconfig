@@ -149,3 +149,14 @@ config EROFS_FS_LEGACY_DONTALLOC
 	  Reserve fallible input pages before collection ownership.
 	  Existing cached compressed pages and in-place I/O remain;
 	  speculative managed-cache allocation is unavailable.
+
+config EROFS_FS_LEGACY_DELAYED_CACHE
+	bool "EROFS optional reserved compressed-page cache"
+	depends on EROFS_FS_ZIP && EROFS_FS_LEGACY_DONTALLOC
+	default n
+	help
+	  Allow explicit mount-time cache_strategy=readahead or readaround.
+	  Keep the legacy disabled default and use the already reserved
+	  input page for cache insertion without direct reclaim or emergency
+	  reserves. If cache insertion cannot proceed, keep ordinary
+	  buffered I/O using its existing temporary input page.
