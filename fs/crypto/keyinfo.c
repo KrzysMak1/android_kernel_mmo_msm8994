@@ -456,6 +456,11 @@ int fscrypt_drop_inode(struct inode *inode)
 	if (!ci || !ci->ci_master_key_owner)
 		return 0;
 	mk = ci->ci_master_key_owner->payload.data;
+
+	/* Leave dirty inodes to ordinary writeback before eviction. */
+	if (inode->i_state & I_DIRTY)
+		return 0;
+
 	return !READ_ONCE(mk->mk_secret.size);
 }
 #endif
