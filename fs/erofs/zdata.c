@@ -906,7 +906,7 @@ static int z_erofs_map_index_contract(struct inode *inode,
 				     struct page *page, u64 pos,
 				     unsigned int *index,
 				     u8 expected_runtime,
-				     bool onepage_only)
+				     bool onepage_only, bool stream_8k)
 {
 	const u64 maxbytes = (u64)Z_EROFS_VMAP_GLOBAL_PAGES * PAGE_SIZE;
 	const unsigned int pageofs = map->m_la & ~PAGE_MASK;
@@ -947,7 +947,8 @@ static int z_erofs_map_index_contract(struct inode *inode,
 			return -EOPNOTSUPP;
 	} else if (map->m_plen != PAGE_SIZE &&
 		   (!(map->m_flags & EROFS_MAP_ZIPPED) ||
-		    !erofs_lz4_multiblock_supported(EROFS_I_SB(inode), map->m_plen))) {
+		    (!(stream_8k && map->m_plen == 2 * PAGE_SIZE) &&
+		     !erofs_lz4_multiblock_supported(EROFS_I_SB(inode), map->m_plen)))) {
 		erofs_err(inode->i_sb, "compressed mapping outside bounded profile");
 		return -EOPNOTSUPP;
 	} else if (erofs_sb_has_big_pcluster(EROFS_I_SB(inode))) {
@@ -987,7 +988,7 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 		z_erofs_pure_runtime_format(sbi,
 			!!(map->m_flags & EROFS_MAP_ZIPPED),
 			Z_EROFS_COMPRESSION_LZ4),
-		erofs_sb_uses_single_codec(sbi));
+		erofs_sb_uses_single_codec(sbi), false);
 }
 
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
@@ -1015,7 +1016,9 @@ int z_erofs_mixed_map_index(struct inode *inode,
 						runtime, map->m_plen >> PAGE_SHIFT))
 		return -EOPNOTSUPP;
 	return z_erofs_map_index_contract(inode, map, page, pos, index,
-					 runtime, map->m_plen == PAGE_SIZE);
+					 runtime, map->m_plen == PAGE_SIZE,
+					 runtime != Z_EROFS_COMPRESSION_LZ4 &&
+					 map->m_plen == 2 * PAGE_SIZE);
 }
 #endif
 
