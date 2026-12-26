@@ -4535,6 +4535,97 @@ static inline int f2fs_checksum12_direct_witness_readonly(
 	return 0;
 }
 
+/* Geometry for a future ordinary checksum12 inode import. This is a
+ * private preparation result, not a VFS inode publication or permission
+ * to read raw blocks. The caller still needs a qualified clean RO volume
+ * and NAT/SIT/summary ownership before using this result.
+ */
+struct f2fs_checksum12_inode_geometry {
+	int extra_isize;
+	kprojid_t projid;
+	unsigned int address_words;
+	unsigned int direct_addrs;
+	size_t inline_data_bytes;
+	struct f2fs_checksum12_direct_witness witness;
+};
+
+/* The caller owns an unpublished I_NEW inode and its locked node page.
+ * Do not change either, populate the extent cache, or rely on MS_RDONLY
+ * alone as proof that the volume is clean. No current call site.
+ */
+static inline int f2fs_checksum12_prepare_inode_geometry(
+			struct inode *inode, struct page *node_page,
+			struct f2fs_checksum12_inode_geometry *out)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	const struct f2fs_node *node;
+	const struct f2fs_inode *ri;
+	struct f2fs_checksum12_inode_geometry result = { 0 };
+	nid_t nid = inode->i_ino;
+	umode_t mode;
+	u8 flags;
+	int err;
+
+	if (!(inode->i_state & I_NEW) || !f2fs_readonly(inode->i_sb) ||
+	    inode->i_ino != nid || check_nid_range(sbi, nid) ||
+	    !PageLocked(node_page) || !PageUptodate(node_page) ||
+	    PageDirty(node_page) || PageWriteback(node_page) ||
+	    node_page->mapping != NODE_MAPPING(sbi) || node_page->index != nid)
+		return -EINVAL;
+	node = F2FS_NODE(node_page);
+	ri = &node->i;
+	if (le32_to_cpu(node->footer.nid) != nid ||
+	    le32_to_cpu(node->footer.ino) != nid ||
+	    le32_to_cpu(node->footer.flag) >> OFFSET_BIT_SHIFT)
+		return -EINVAL;
+
+	err = f2fs_checksum12_direct_witness_readonly(sbi, sbi->raw_super,
+						      node, &result.witness);
+	if (err)
+		return err;
+
+	/* Only fixture-qualified ordinary root, external directory, direct
+	 * regular file and inline regular file layouts. No project, encrypted,
+	 * verity, special inode or no-xattr inline profile inferred here.
+	 */
+	mode = le16_to_cpu(ri->i_mode);
+	flags = ri->i_inline;
+	if (ri->i_advise || le32_to_cpu(ri->i_flags) ||
+	    le32_to_cpu(ri->i_projid) != F2FS_DEF_PROJID)
+		return -EOPNOTSUPP;
+	if (nid == F2FS_ROOT_INO(sbi)) {
+		if (!S_ISDIR(mode) || flags != F2FS_EXTRA_ATTR ||
+		    le32_to_cpu(ri->i_pino))
+			return -EOPNOTSUPP;
+	} else if (check_nid_range(sbi, le32_to_cpu(ri->i_pino)) ||
+		   le32_to_cpu(ri->i_pino) == nid) {
+		return -EINVAL;
+	} else if (flags != (F2FS_EXTRA_ATTR | F2FS_INLINE_XATTR) &&
+		   !(S_ISREG(mode) && flags == (F2FS_EXTRA_ATTR |
+			     F2FS_INLINE_XATTR | F2FS_INLINE_DATA | F2FS_DATA_EXIST))) {
+		return -EOPNOTSUPP;
+	}
+	if ((S_ISREG(mode) && le32_to_cpu(ri->i_links) != 1) ||
+	    (S_ISDIR(mode) && le32_to_cpu(ri->i_links) < 2))
+		return -EOPNOTSUPP;
+
+	/* Match existing in-memory units and ordinary geometry helpers.
+	 * Project IDs are not selected by this checksum-only feature word.
+	 */
+	result.extra_isize = F2FS_EXTRA_ATTR_CHKSUM_12B_SIZE;
+	err = f2fs_project_id_from_raw(ri, result.extra_isize, &result.projid);
+	if (err)
+		return err;
+	result.address_words = result.extra_isize / sizeof(__le32);
+	result.direct_addrs = f2fs_direct_addrs(result.address_words,
+					       flags & F2FS_INLINE_XATTR);
+	if (result.witness.is_inline)
+		result.inline_data_bytes = f2fs_inline_data_bytes(sbi,
+					result.extra_isize, mode, true);
+	*out = result;
+	return 0;
+}
+
 /* Raw compression metadata identity only; not a supported mount feature. */
 #define F2FS_FEATURE_COMPRESSION_RAW	0x2000
 #define F2FS_COMPR_FL_RAW		0x00000004

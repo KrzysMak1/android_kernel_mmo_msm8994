@@ -303,4 +303,16 @@ config EROFS_FS_MIXED_CODEC_ADMISSION
 	  literal PLAIN extents. Require a read-only mount and disabled
 	  managed cache; decoding stays in the foreground. HEAD2, compressed
 	  inline data, multi-page pclusters and other mixed masks are not
-	  admitted. Existing pure loaders and default builds are unchanged.
+	  admitted by this option alone. Existing pure loaders and default
+	  builds are unchanged.
+
+config EROFS_FS_MIXED_CODEC_SUBSETS
+	bool "EROFS bounded mixed codec subset profiles"
+	depends on EROFS_FS_MIXED_CODEC_ADMISSION
+	default n
+	help
+	  In addition to the selected four-codec bitmap, allow the ten
+	  qualified two- and three-codec bitmaps. Retain the same feature-3,
+	  single physical page, one compressed codec per inode, read-only
+	  and disabled cache constraints. No HEAD2 or compressed inline
+	  support is added. Existing pure loaders are unchanged.
