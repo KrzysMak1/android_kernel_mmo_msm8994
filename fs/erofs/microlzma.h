@@ -4,6 +4,8 @@
 
 #include "compress.h"
 
+#define Z_EROFS_MICROLZMA_DICT_SIZE	32768U
+
 struct xz_dec_microlzma;
 
 /*

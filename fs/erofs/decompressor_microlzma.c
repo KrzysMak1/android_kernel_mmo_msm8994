@@ -7,8 +7,6 @@
 #include <linux/xz_microlzma.h>
 #include "microlzma.h"
 
-#define Z_EROFS_MICROLZMA_DICT_SIZE	32768U
-
 static DEFINE_MUTEX(microlzma_workspace_mutex);
 static struct xz_dec_microlzma *microlzma_workspace;
 
