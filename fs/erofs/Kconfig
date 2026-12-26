@@ -257,3 +257,14 @@ config EROFS_FS_SINGLE_CODEC_XATTR_FILTER
 	  full xattr lookup and enumeration, including security labels.
 	  All existing codec configuration and reserved-byte checks remain.
 	  No other image profile or default is changed.
+
+config EROFS_FS_MIXED_CODEC_CONFIG_HELPER
+	bool "EROFS mixed codec configuration parsing groundwork"
+	depends on EROFS_FS_ZIP
+	default n
+	help
+	  Build an isolated parser for the ordered, length-prefixed on-disk
+	  configuration records of bounded single-page mixed codec images.
+	  No mount, mapping, decompressor or filesystem caller uses it yet.
+	  Existing pure codec loaders, image admission and defaults remain
+	  unchanged.
