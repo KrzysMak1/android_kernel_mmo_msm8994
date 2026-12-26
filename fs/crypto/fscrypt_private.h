@@ -68,6 +68,7 @@ struct fscrypt_local_inode_ref {
 	struct fscrypt_local_master_key *mk;
 	struct inode *inode;
 	struct list_head link;
+	bool eviction_epoch;
 };
 #endif
 

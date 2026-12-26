@@ -11,6 +11,8 @@
 #include <linux/capability.h>
 #include <linux/kernel.h>
 #include <linux/fs.h>
+#include <linux/dcache.h>
+#include <linux/writeback.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/rculist.h>
@@ -184,6 +186,7 @@ bool fscrypt_local_publish_inode(struct inode *inode, struct fscrypt_info *ci,
 	spin_lock(&mk->inode_lock);
 	ref->mk = mk;
 	ref->inode = inode;
+	ref->eviction_epoch = mk->eviction_epoch;
 	list_add(&ref->link, &mk->inodes);
 	published = cmpxchg(&inode->i_crypt_info, NULL, ci) == NULL;
 	if (!published) {
@@ -235,7 +238,7 @@ static int local_readd_v1(struct fscrypt_local_master_key *mk,
 		err = -ENOKEY;
 	else {
 		memcpy(mk->secret.raw, secret->raw, secret->size);
-		mk->secret.size = secret->size;
+		WRITE_ONCE(mk->secret.size, secret->size);
 	}
 	up_write(&mk->secret_sem);
 	mutex_unlock(&mk->lifecycle_mutex);
@@ -246,20 +249,29 @@ static int local_readd_v1(struct fscrypt_local_master_key *mk,
  * Secret ownership lower layer only. Caller holds a structural reference;
  * the independent active reference is released after clearing the secret.
  * Ordinary existing inode owners remain live until their own detach.
- * Actual inode cache eviction still requires the embedding inode owner.
+ * Caller holds the lifecycle mutex through any subsequent eviction.
  */
-static void local_wipe_secret(struct fscrypt_local_master_key *mk)
+static void local_wipe_secret_locked(struct fscrypt_local_master_key *mk)
 {
 	bool present;
 
-	mutex_lock(&mk->lifecycle_mutex);
+	lockdep_assert_held(&mk->lifecycle_mutex);
 	down_write(&mk->secret_sem);
 	present = mk->secret.size != 0;
-	if (present)
-		memzero_explicit(&mk->secret, sizeof(mk->secret));
+	if (present) {
+		memzero_explicit(mk->secret.raw, sizeof(mk->secret.raw));
+		mk->secret.mode = 0;
+		WRITE_ONCE(mk->secret.size, 0);
+	}
 	up_write(&mk->secret_sem);
 	if (present)
 		local_put_activeref(mk);
+}
+
+static void local_wipe_secret(struct fscrypt_local_master_key *mk)
+{
+	mutex_lock(&mk->lifecycle_mutex);
+	local_wipe_secret_locked(mk);
 	mutex_unlock(&mk->lifecycle_mutex);
 }
 
@@ -364,11 +376,78 @@ out:
 	return err;
 }
 
-int fscrypt_local_clear_master_key_v1(struct super_block *sb,
-				     const u8 *descriptor, bool *files_busy)
+/*
+ * The target F2FS may detach ci early in I_SYNC.  Never retain a token
+ * across dropping the owner list lock; pin only its inode under i_lock.
+ * Re-add cannot repopulate the list until this lifecycle sweep completes.
+ */
+#define FSCRYPT_LOCAL_EVICT_BATCH 16
+
+static void local_prune_inode_aliases(struct inode *inode)
+{
+	struct dentry *dentry;
+
+	if (S_ISDIR(inode->i_mode)) {
+		dentry = d_find_any_alias(inode);
+		if (dentry) {
+			shrink_dcache_parent(dentry);
+			dput(dentry);
+		}
+	}
+	d_prune_aliases(inode);
+}
+
+static void local_evict_inodes_locked(struct fscrypt_local_master_key *mk)
+{
+	struct inode *batch[FSCRYPT_LOCAL_EVICT_BATCH];
+	struct fscrypt_local_inode_ref *ref;
+	struct inode *inode;
+	bool epoch;
+	unsigned int nr, scanned, i;
+
+	lockdep_assert_held(&mk->lifecycle_mutex);
+	spin_lock(&mk->inode_lock);
+	epoch = mk->eviction_epoch = !mk->eviction_epoch;
+	spin_unlock(&mk->inode_lock);
+
+	for (;;) {
+		nr = 0;
+		scanned = 0;
+		spin_lock(&mk->inode_lock);
+		while (scanned < ARRAY_SIZE(batch) && !list_empty(&mk->inodes)) {
+			ref = list_first_entry(&mk->inodes,
+					       struct fscrypt_local_inode_ref, link);
+			if (ref->eviction_epoch == epoch)
+				break;
+			/* Visited tokens form a suffix, even as detach removes any. */
+			scanned++;
+			ref->eviction_epoch = epoch;
+			list_move_tail(&ref->link, &mk->inodes);
+			inode = ref->inode;
+			spin_lock(&inode->i_lock);
+			if (!(inode->i_state & (I_FREEING | I_WILL_FREE | I_NEW))) {
+				__iget(inode);
+				batch[nr++] = inode;
+			}
+			spin_unlock(&inode->i_lock);
+		}
+		spin_unlock(&mk->inode_lock);
+		if (!scanned)
+			break;
+		for (i = 0; i < nr; i++) {
+			local_prune_inode_aliases(batch[i]);
+			iput(batch[i]);
+		}
+		cond_resched();
+	}
+}
+
+int fscrypt_local_remove_master_key_v1(struct super_block *sb,
+				      const u8 *descriptor, bool *files_busy)
 {
 	struct fscrypt_local_keyring *keyring;
 	struct fscrypt_local_master_key *mk;
+	int err = 0;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EACCES;
@@ -384,13 +463,22 @@ int fscrypt_local_clear_master_key_v1(struct super_block *sb,
 		mutex_unlock(&keyring->management_mutex);
 		return -ENOKEY;
 	}
-	local_wipe_secret(mk);
+	mutex_lock(&mk->lifecycle_mutex);
+	mutex_unlock(&keyring->management_mutex);
+	local_wipe_secret_locked(mk);
+	if (refcount_read(&mk->active_refs)) {
+		/* Do not hold the secret semaphore or a spinlock over sync/iput. */
+		down_read(&sb->s_umount);
+		err = sync_filesystem(sb);
+		up_read(&sb->s_umount);
+		local_evict_inodes_locked(mk);
+	}
 	spin_lock(&mk->inode_lock);
 	*files_busy = !list_empty(&mk->inodes);
 	spin_unlock(&mk->inode_lock);
+	mutex_unlock(&mk->lifecycle_mutex);
 	fscrypt_local_master_key_put(mk);
-	mutex_unlock(&keyring->management_mutex);
-	return 0;
+	return err;
 }
 
 int fscrypt_local_get_master_key_status_v1(struct super_block *sb,
