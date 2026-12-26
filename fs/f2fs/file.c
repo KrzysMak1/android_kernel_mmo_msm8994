@@ -135,9 +135,11 @@ static int get_parent_ino(struct inode *inode, nid_t *pino)
 {
 	struct dentry *dentry;
 
-	inode = igrab(inode);
-	dentry = d_find_any_alias(inode);
-	iput(inode);
+	/*
+	 * Use a linked alias for the already pinned fsync inode.
+	 * The caller owns the inode via the live file.
+	 */
+	dentry = d_find_alias(inode);
 	if (!dentry)
 		return 0;
 
