@@ -88,6 +88,8 @@ int fscrypt_add_master_key_v1(struct super_block *, const u8 *,
 bool fscrypt_publish_master_key(struct inode *, struct fscrypt_info *,
 				struct key *);
 void fscrypt_put_master_key(struct fscrypt_info *);
+int fscrypt_add_master_key_v1_by_id(struct super_block *, const u8 *, u32);
+int __init fscrypt_init_provisioning_keyring_v1(void);
 int fscrypt_remove_master_key_v1(struct super_block *, const u8 *, bool *);
 enum fscrypt_v1_key_status {
 	FSCRYPT_V1_KEY_ABSENT,
