@@ -11,6 +11,9 @@
 #include <linux/fs.h>
 #include <linux/namei.h>
 #include <linux/f2fs_fs.h>
+#ifdef CONFIG_UNICODE
+#include <linux/unicode.h>
+#endif
 #include "f2fs.h"
 #include "node.h"
 #include "acl.h"
@@ -147,6 +150,101 @@ found:
 		*max_slots = max_len;
 	return de;
 }
+
+#ifdef CONFIG_UNICODE
+/*
+ * Read-only matching over a caller-owned stable directory snapshot.
+ * Use the real inline/block bitmap and name-slot geometry, and the same
+ * hash-first then Unicode equality order as newer F2FS. Do not retain
+ * a page/entry pointer or switch the existing raw/encrypted lookup.
+ *
+ * The folded qstr must be from successful plain name preparation for
+ * Unicode 12.1. No opaque fallback or casefold policy is selected here.
+ * Return a slot index, -ENOENT for no match, or an observation error.
+ */
+int f2fs_find_casefold_dentry(const struct f2fs_dentry_ptr *d,
+			     const struct unicode_map *um,
+			     const struct qstr *folded, f2fs_hash_t hash)
+{
+	struct inode *dir;
+	unsigned int bit_pos = 0;
+	int ret;
+
+	if (!d || !d->inode || !d->bitmap || !d->dentry || !d->filename ||
+	    !um || um->version != UNICODE_AGE(12, 1, 0) ||
+	    !folded || !folded->name || !folded->len ||
+	    folded->len >= F2FS_NAME_LEN)
+		return -EINVAL;
+	dir = d->inode;
+	if (!S_ISDIR(dir->i_mode) || f2fs_encrypted_inode(dir) ||
+	    d->max <= 0 || d->max > NR_DENTRY_IN_BLOCK)
+		return -EINVAL;
+	if (d->max == NR_DENTRY_IN_BLOCK) {
+		if (d->nr_bitmap != SIZE_OF_DENTRY_BITMAP)
+			return -EINVAL;
+	} else if (!f2fs_has_inline_dentry(dir) ||
+		   d->max != NR_INLINE_DENTRY(dir) ||
+		   d->nr_bitmap != INLINE_DENTRY_BITMAP_SIZE(dir)) {
+		return -EINVAL;
+	}
+
+	if (memchr(folded->name, 0, folded->len) ||
+	    memchr(folded->name, '/', folded->len) ||
+	    f2fs_dentry_hash(folded, NULL) != hash)
+		return -EINVAL;
+	if (!is_dot_dotdot(folded)) {
+		/* A genuine prepared name is already in the folded form. */
+		ret = utf8_strncasecmp_folded(um, folded, folded);
+		if (ret)
+			return ret < 0 ? ret : -EINVAL;
+	}
+
+	while (bit_pos < d->max) {
+		const struct f2fs_dir_entry *de;
+		struct qstr entry = {};
+		unsigned int len, slots, i;
+
+		if (!test_bit_le(bit_pos, d->bitmap)) {
+			bit_pos++;
+			continue;
+		}
+		de = &d->dentry[bit_pos];
+		len = le16_to_cpu(de->name_len);
+		if (!len || len > F2FS_NAME_LEN)
+			return -EINVAL;
+		slots = GET_DENTRY_SLOTS(len);
+		if (slots > d->max - bit_pos)
+			return -EINVAL;
+		for (i = 1; i < slots; i++)
+			if (!test_bit_le(bit_pos + i, d->bitmap))
+				return -EINVAL;
+
+		if (de->hash_code != hash)
+			goto next;
+		entry.name = d->filename[bit_pos];
+		entry.len = len;
+		if (memchr(entry.name, 0, entry.len) ||
+		    memchr(entry.name, '/', entry.len))
+			return -EINVAL;
+
+		/* Original special entries are byte comparisons only. */
+		if (is_dot_dotdot(folded) || is_dot_dotdot(&entry)) {
+			if (folded->len == entry.len &&
+			    !memcmp(folded->name, entry.name, entry.len))
+				return bit_pos;
+			goto next;
+		}
+		ret = utf8_strncasecmp_folded(um, folded, &entry);
+		if (ret < 0)
+			return ret;
+		if (!ret)
+			return bit_pos;
+next:
+		bit_pos += slots;
+	}
+	return -ENOENT;
+}
+#endif
 
 static struct f2fs_dir_entry *find_in_level(struct inode *dir,
 					unsigned int level,

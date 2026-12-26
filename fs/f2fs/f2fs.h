@@ -2997,11 +2997,11 @@ static inline size_t f2fs_max_inline_data(struct inode *inode)
 				      inode->i_mode, f2fs_has_inline_xattr(inode));
 }
 
+static inline unsigned int f2fs_direct_addrs(unsigned int words, bool xattr);
 static inline unsigned int addrs_per_inode(struct inode *inode)
 {
-	if (f2fs_has_inline_xattr(inode))
-		return CUR_ADDRS_PER_INODE(inode) - F2FS_INLINE_XATTR_ADDRS;
-	return CUR_ADDRS_PER_INODE(inode);
+	return f2fs_direct_addrs(get_extra_isize(inode),
+				f2fs_has_inline_xattr(inode));
 }
 
 /*
@@ -3388,6 +3388,16 @@ int sanity_check_ckpt(struct f2fs_sb_info *sbi);
  */
 f2fs_hash_t f2fs_dentry_hash(const struct qstr *name_info,
 				struct fscrypt_name *fname);
+#ifdef CONFIG_UNICODE
+struct unicode_map;
+int f2fs_prepare_casefold_name(struct inode *dir, const struct unicode_map *um,
+				const struct qstr *name, unsigned char *buffer,
+				size_t size, struct qstr *folded, f2fs_hash_t *hash);
+int f2fs_find_casefold_dentry(const struct f2fs_dentry_ptr *d,
+			     const struct unicode_map *um,
+			     const struct qstr *folded, f2fs_hash_t hash);
+#endif
+
 
 /*
  * node.c
@@ -4059,6 +4069,190 @@ static inline bool f2fs_post_read_required(struct inode *inode)
 {
 	return S_ISREG(inode->i_mode) &&
 		(f2fs_encrypted_inode(inode) || f2fs_verity_raw_owner(inode));
+}
+
+/* Seed-aware counterpart to the existing magic-seeded checkpoint CRC.
+ * Keep the established checkpoint entrypoint unchanged until a separate
+ * lifecycle integration is qualified.
+ */
+static inline u32 f2fs_chksum(struct f2fs_sb_info *sbi, u32 seed,
+			      const void *address, unsigned int length)
+{
+	SHASH_DESC_ON_STACK(shash, sbi->s_chksum_driver);
+	u32 *ctx = (u32 *)shash_desc_ctx(shash);
+	int err;
+
+	shash->tfm = sbi->s_chksum_driver;
+	shash->flags = 0;
+	*ctx = seed;
+
+	err = crypto_shash_update(shash, address, length);
+	BUG_ON(err);
+
+	return *ctx;
+}
+
+/* Canonical inode metadata checksum arithmetic only.  No feature admission
+ * or inode read/write/recovery path is enabled by these dormant helpers.
+ * Callers must establish valid inode geometry/lifetime separately.
+ */
+static inline u32 f2fs_inode_chksum_seed(struct f2fs_sb_info *sbi,
+					 const struct f2fs_super_block *raw)
+{
+	return f2fs_chksum(sbi, ~0U, raw->uuid, sizeof(raw->uuid));
+}
+
+static inline u32 f2fs_inode_chksum_raw(struct f2fs_sb_info *sbi, u32 seed,
+				       const struct f2fs_node *node)
+{
+	const struct f2fs_inode *ri = &node->i;
+	__le32 ino = node->footer.ino;
+	__le32 gen = ri->i_generation;
+	u32 dummy_cs = 0;
+	unsigned int offset = offsetof(struct f2fs_inode, i_inode_checksum);
+	u32 chksum;
+
+	BUILD_BUG_ON(sizeof(struct f2fs_node) != F2FS_BLKSIZE);
+	chksum = f2fs_chksum(sbi, seed, &ino, sizeof(ino));
+	seed = f2fs_chksum(sbi, chksum, &gen, sizeof(gen));
+	chksum = f2fs_chksum(sbi, seed, ri, offset);
+	chksum = f2fs_chksum(sbi, chksum, &dummy_cs, sizeof(dummy_cs));
+	offset += sizeof(dummy_cs);
+	return f2fs_chksum(sbi, chksum, (const u8 *)ri + offset,
+			   F2FS_BLKSIZE - offset);
+}
+
+/* Canonical field offsets are bytes of the extra-attribute overlay. */
+#define F2FS_TOTAL_EXTRA_ATTR_SIZE			\
+	(offsetof(struct f2fs_inode, i_extra_end) -	\
+	 offsetof(struct f2fs_inode, i_extra_isize))
+#define F2FS_OLD_ATTRIBUTE_SIZE	(offsetof(struct f2fs_inode, i_addr))
+#define F2FS_FITS_IN_INODE(f2fs_inode, extra_isize, field)	\
+	((offsetof(typeof(*(f2fs_inode)), field) +		\
+	  sizeof((f2fs_inode)->field)) <=			\
+	 (F2FS_OLD_ATTRIBUTE_SIZE + (extra_isize)))
+
+/* Raw metadata identity only; not a supported mount feature. */
+#define F2FS_FEATURE_INODE_CHKSUM	0x0020
+#define F2FS_EXTRA_ATTR_CHKSUM_12B_SIZE			\
+	(offsetof(struct f2fs_inode, i_inode_checksum) +	\
+	 sizeof(((struct f2fs_inode *)0)->i_inode_checksum) -	\
+	 F2FS_OLD_ATTRIBUTE_SIZE)
+
+/* Read-only checksum comparison for the qualified 12-byte raw inode
+ * layout only.  The caller must own a complete stable valid inode node
+ * and its corresponding superblock and CRC driver.  This is not a node
+ * validator, filesystem feature admission, or a read/replay hook.
+ * Unsupported formats do not report checksum success.
+ */
+static inline int f2fs_inode_chksum_match_12b(struct f2fs_sb_info *sbi,
+					    const struct f2fs_super_block *raw,
+					    const struct f2fs_node *node)
+{
+	const struct f2fs_inode *ri = &node->i;
+	const u32 required = F2FS_FEATURE_EXTRA_ATTR | F2FS_FEATURE_INODE_CHKSUM;
+	u16 extra;
+	u32 seed;
+
+	BUILD_BUG_ON(F2FS_EXTRA_ATTR_CHKSUM_12B_SIZE != 12);
+	if ((le32_to_cpu(raw->feature) & required) != required)
+		return -EOPNOTSUPP;
+	if (node->footer.nid != node->footer.ino)
+		return -EINVAL;
+	if (!(ri->i_inline & F2FS_EXTRA_ATTR))
+		return -EOPNOTSUPP;
+	extra = le16_to_cpu(ri->i_extra_isize);
+	if (extra != F2FS_EXTRA_ATTR_CHKSUM_12B_SIZE ||
+	    !F2FS_FITS_IN_INODE(ri, extra, i_inode_checksum))
+		return -EOPNOTSUPP;
+
+	seed = f2fs_inode_chksum_seed(sbi, raw);
+	return f2fs_inode_chksum_raw(sbi, seed, node) ==
+		le32_to_cpu(ri->i_inode_checksum) ? 0 : -EIO;
+}
+
+/* Canonical direct-address capacity from already validated geometry.
+ * The caller owns validation/admission and byte-to-word conversion.
+ * Inline data and inline directory reserved space are separate.
+ */
+static inline unsigned int f2fs_direct_addrs(unsigned int words, bool xattr)
+{
+	unsigned int addrs = DEF_ADDRS_PER_INODE - words;
+
+	if (xattr)
+		addrs -= F2FS_INLINE_XATTR_ADDRS;
+	return addrs;
+}
+
+/* Read-only address-overlay descriptor for the independently qualified
+ * checksum-only 12-byte producer.  Counts are words except *_bytes.
+ * direct_addrs is the address capacity, not a license to interpret inline
+ * contents as data block addresses.  Zero inline_*_bytes means absent.
+ */
+struct f2fs_checksum12_layout {
+	unsigned int first_addr;
+	unsigned int direct_addrs;
+	unsigned int inline_data_word;
+	unsigned int inline_data_bytes;
+	unsigned int inline_xattr_word;
+	unsigned int inline_xattr_bytes;
+};
+
+/* The caller owns a complete stable valid raw inode and its superblock and
+ * checksum driver.  This describes a deliberately narrow producer layout;
+ * no node, block-address, xattr-content, or filesystem admission follows.
+ * In particular inline directories, external xattrs and other features
+ * remain outside this qualified profile.
+ */
+static inline int f2fs_checksum12_layout_readonly(struct f2fs_sb_info *sbi,
+					 const struct f2fs_super_block *raw,
+					 const struct f2fs_node *node,
+					 struct f2fs_checksum12_layout *layout)
+{
+	const struct f2fs_inode *ri = &node->i;
+	struct f2fs_checksum12_layout result = { 0 };
+	const u32 features = F2FS_FEATURE_EXTRA_ATTR | F2FS_FEATURE_INODE_CHKSUM;
+	u8 flags;
+	umode_t mode;
+	bool xattr;
+	int err;
+
+	if (le32_to_cpu(raw->feature) != features)
+		return -EOPNOTSUPP;
+	err = f2fs_inode_chksum_match_12b(sbi, raw, node);
+	if (err)
+		return err;
+
+	flags = ri->i_inline;
+	mode = le16_to_cpu(ri->i_mode);
+	if ((!S_ISREG(mode) && !S_ISDIR(mode)) ||
+	    (flags & ~(F2FS_EXTRA_ATTR | F2FS_INLINE_XATTR |
+		       F2FS_INLINE_DATA | F2FS_DATA_EXIST)) ||
+	    le16_to_cpu(ri->i_inline_xattr_size) ||
+	    le32_to_cpu(ri->i_xattr_nid))
+		return -EOPNOTSUPP;
+	if ((flags & F2FS_INLINE_DATA) && !S_ISREG(mode))
+		return -EOPNOTSUPP;
+	if ((flags & F2FS_DATA_EXIST) && !(flags & F2FS_INLINE_DATA))
+		return -EINVAL;
+
+	result.first_addr = F2FS_EXTRA_ATTR_CHKSUM_12B_SIZE / sizeof(__le32);
+	xattr = flags & F2FS_INLINE_XATTR;
+	result.direct_addrs = f2fs_direct_addrs(result.first_addr, xattr);
+	if (xattr) {
+		result.inline_xattr_word = DEF_ADDRS_PER_INODE - F2FS_INLINE_XATTR_ADDRS;
+		result.inline_xattr_bytes = F2FS_INLINE_XATTR_ADDRS * sizeof(__le32);
+	}
+	if (flags & F2FS_INLINE_DATA) {
+		result.inline_data_word = result.first_addr + DEF_INLINE_RESERVED_SIZE;
+		result.inline_data_bytes = (result.direct_addrs - DEF_INLINE_RESERVED_SIZE) *
+					   sizeof(__le32);
+		if (le64_to_cpu(ri->i_size) > result.inline_data_bytes)
+			return -EINVAL;
+	}
+
+	*layout = result;
+	return 0;
 }
 
 #endif

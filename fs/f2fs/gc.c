@@ -647,9 +647,9 @@ static int f2fs_gc_data_addr(struct f2fs_sb_info *sbi, struct page *page,
 	if (extra < 0)
 		return extra;
 	extra /= sizeof(__le32);
-	direct = DEF_ADDRS_PER_INODE - extra;
-	if (ri->i_inline & F2FS_INLINE_XATTR)
-		direct -= F2FS_INLINE_XATTR_ADDRS;
+	direct = f2fs_direct_addrs(extra,
+				 ri->i_inline & F2FS_INLINE_XATTR);
+	/* The raw layout was validated before computing capacity. */
 	if (ofs >= direct || ri->i_inline & (F2FS_INLINE_DATA | F2FS_INLINE_DENTRY))
 		return -EINVAL;
 	*addr = le32_to_cpu(ri->i_addr[extra + ofs]);

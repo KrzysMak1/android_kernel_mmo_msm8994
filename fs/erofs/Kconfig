@@ -52,6 +52,16 @@ config EROFS_FS_XATTR
 
 	  If unsure, say N.
 
+config EROFS_FS_XATTR_FILTER_HELPER
+	bool "EROFS xattr name filter decoding groundwork"
+	depends on EROFS_FS_XATTR
+	select XXHASH
+	default n
+	help
+	  Make available only the optional on-disk filter decoding helper. No xattr
+	  lookup, listing, permission, or image admission policy uses it yet.
+	  Existing xattr handling and the mounted format policy are unchanged.
+
 config EROFS_FS_POSIX_ACL
 	bool "EROFS Access Control Lists"
 	depends on EROFS_FS_XATTR
@@ -234,3 +244,16 @@ config EROFS_FS_ZIP_ZSTD_SINGLE
 	  profile with its exact fixed 32 KiB window. Compressed input
 	  uses separate reserved pages and cannot use in-place I/O.
 	  Combined formats and other compression algorithms are not selected.
+
+config EROFS_FS_SINGLE_CODEC_XATTR_FILTER
+	bool "EROFS pure single-codec images with xattr name filter metadata"
+	depends on EROFS_FS_XATTR && EROFS_FS_SECURITY
+	depends on EROFS_FS_ZIP_DEFLATE_SINGLE || EROFS_FS_ZIP_MICROLZMA_SINGLE || EROFS_FS_ZIP_ZSTD_SINGLE
+	default n
+	help
+	  Allow the standard compatible xattr name-filter bit in the
+	  separately selected pure single-page DEFLATE, MicroLZMA or
+	  Zstandard profile. The filter remains ignored by the existing
+	  full xattr lookup and enumeration, including security labels.
+	  All existing codec configuration and reserved-byte checks remain.
+	  No other image profile or default is changed.

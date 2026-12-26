@@ -169,6 +169,24 @@ static bool check_layout_compatibility(struct super_block *sb,
 }
 
 #ifdef CONFIG_EROFS_FS_ZIP
+/*
+ * The standard name filter occupies the existing xattr ibody header
+ * and is only an optional lookup acceleration. Our xattr reader still
+ * visits the real inline and shared entries; no negative filter lookup
+ * is performed. Keep the existing stricter pure codec admission policy
+ * unless explicitly selected, and retain every reserved-byte check in
+ * the respective profile loader.
+ */
+static bool erofs_single_codec_compat(struct erofs_sb_info *sbi)
+{
+	const unsigned int compat = EROFS_FEATURE_COMPAT_SB_CHKSUM |
+				    EROFS_FEATURE_COMPAT_MTIME;
+
+	return sbi->feature_compat == compat ||
+	       (IS_ENABLED(CONFIG_EROFS_FS_SINGLE_CODEC_XATTR_FILTER) &&
+		sbi->feature_compat == (compat | EROFS_FEATURE_COMPAT_XATTR_FILTER));
+}
+
 static int erofs_load_deflate_profile(struct super_block *sb,
 				     struct erofs_super_block *dsb)
 {
@@ -182,8 +200,7 @@ static int erofs_load_deflate_profile(struct super_block *sb,
 		     sizeof(cfg) > EROFS_BLKSIZ);
 	if (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_DEFLATE_SINGLE) ||
 	    !z_erofs_deflate_context_ready() ||
-	    sbi->feature_compat != (EROFS_FEATURE_COMPAT_SB_CHKSUM |
-				   EROFS_FEATURE_COMPAT_MTIME) ||
+	    !erofs_single_codec_compat(sbi) ||
 	    le16_to_cpu(dsb->u1.available_compr_algs) != Z_EROFS_DEFLATE_DISK_MASK ||
 	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
 				     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) ||
@@ -213,8 +230,7 @@ static int erofs_load_microlzma_profile(struct super_block *sb,
 		     sizeof(cfg) > EROFS_BLKSIZ);
 	if (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_MICROLZMA_SINGLE) ||
 	    !z_erofs_microlzma_context_ready() ||
-	    sbi->feature_compat != (EROFS_FEATURE_COMPAT_SB_CHKSUM |
-				   EROFS_FEATURE_COMPAT_MTIME) ||
+	    !erofs_single_codec_compat(sbi) ||
 	    le16_to_cpu(dsb->u1.available_compr_algs) != Z_EROFS_MICROLZMA_DISK_MASK ||
 	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
 				     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) ||
@@ -246,8 +262,7 @@ static int erofs_load_zstd_profile(struct super_block *sb,
 		     sizeof(cfg) > EROFS_BLKSIZ);
 	if (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_ZSTD_SINGLE) ||
 	    !z_erofs_zstd_context_ready() ||
-	    sbi->feature_compat != (EROFS_FEATURE_COMPAT_SB_CHKSUM |
-				   EROFS_FEATURE_COMPAT_MTIME) ||
+	    !erofs_single_codec_compat(sbi) ||
 	    le16_to_cpu(dsb->u1.available_compr_algs) != Z_EROFS_ZSTD_DISK_MASK ||
 	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
 				     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) ||
