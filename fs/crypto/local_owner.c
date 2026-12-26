@@ -10,6 +10,7 @@
  */
 #include <linux/capability.h>
 #include <linux/kernel.h>
+#include <linux/fs.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/rculist.h>
@@ -33,7 +34,7 @@ struct fscrypt_local_keyring *fscrypt_local_keyring_alloc(void)
 
 /*
  * Table references pin the table independently of temporary master-key
- * structural references, even after an entry has been removed. The future
+ * structural references, even after an entry has been removed. The
  * mount owner must stop lookups before dropping its own reference.
  */
 void fscrypt_local_keyring_put(struct fscrypt_local_keyring *keyring)
@@ -88,7 +89,7 @@ static void local_put_activeref(struct fscrypt_local_master_key *mk)
 /*
  * The V1 descriptor and raw secret have a privileged management contract.
  * This standalone lower layer accepts a newly allocated descriptor only.
- * Re-add/eviction and actual filesystem owner selection are separate stages.
+ * Existing entries are handled by a separate held-reference re-add helper.
  */
 int fscrypt_local_add_v1(struct fscrypt_local_keyring *keyring,
 			 const u8 *descriptor, const struct fscrypt_key *secret)
@@ -112,6 +113,7 @@ int fscrypt_local_add_v1(struct fscrypt_local_keyring *keyring,
 	mutex_init(&mk->lifecycle_mutex);
 	spin_lock_init(&mk->inode_lock);
 	INIT_LIST_HEAD(&mk->inodes);
+	INIT_LIST_HEAD(&mk->shutdown_link);
 	INIT_HLIST_NODE(&mk->node);
 	refcount_set(&mk->struct_refs, 1);
 	refcount_set(&mk->active_refs, 1);
@@ -182,17 +184,46 @@ void fscrypt_local_unlink_inode(struct fscrypt_local_inode_ref *ref)
 }
 
 /*
- * Secret ownership lower layer only. Caller holds a structural reference;
- * the independent active reference is released after clearing the secret.
- * Ordinary existing inode owners remain live until their own detach.
- * Actual inode eviction and re-add serialization will be integrated later.
+ * Re-add is serialized with removal through the lifecycle mutex and secret
+ * write semaphore. Never resurrect an active count that has reached zero.
+ * A caller may use normal insertion once the old entry is fully removed.
+ * The current owner and user-management paths do not call this helper.
  */
-int fscrypt_local_wipe_secret_v1(struct fscrypt_local_master_key *mk)
+int fscrypt_local_readd_v1(struct fscrypt_local_master_key *mk,
+			  const struct fscrypt_key *secret)
 {
-	bool present;
+	int err = 0;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EACCES;
+	if (!secret->size || secret->size > FS_MAX_KEY_SIZE ||
+	    secret->size % FS_CRYPTO_BLOCK_SIZE)
+		return -EINVAL;
+	mutex_lock(&mk->lifecycle_mutex);
+	down_write(&mk->secret_sem);
+	if (mk->secret.size)
+		err = -EEXIST;
+	else if (!refcount_inc_not_zero(&mk->active_refs))
+		err = -ENOKEY;
+	else {
+		memcpy(mk->secret.raw, secret->raw, secret->size);
+		mk->secret.size = secret->size;
+	}
+	up_write(&mk->secret_sem);
+	mutex_unlock(&mk->lifecycle_mutex);
+	return err;
+}
+
+/*
+ * Secret ownership lower layer only. Caller holds a structural reference;
+ * the independent active reference is released after clearing the secret.
+ * Ordinary existing inode owners remain live until their own detach.
+ * Actual inode cache eviction still requires the embedding inode owner.
+ */
+static void local_wipe_secret(struct fscrypt_local_master_key *mk)
+{
+	bool present;
+
 	mutex_lock(&mk->lifecycle_mutex);
 	down_write(&mk->secret_sem);
 	present = mk->secret.size != 0;
@@ -202,5 +233,74 @@ int fscrypt_local_wipe_secret_v1(struct fscrypt_local_master_key *mk)
 	if (present)
 		local_put_activeref(mk);
 	mutex_unlock(&mk->lifecycle_mutex);
+}
+
+int fscrypt_local_wipe_secret_v1(struct fscrypt_local_master_key *mk)
+{
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	local_wipe_secret(mk);
 	return 0;
+}
+
+/*
+ * Lazy allocation is for a future mounted-filesystem operation retaining
+ * an active SB reference. The table publication owns the initial ref.
+ * No table is allocated during mount construction or the current key path.
+ */
+struct fscrypt_local_keyring *fscrypt_local_sb_get(struct super_block *sb)
+{
+	struct fscrypt_local_keyring *keyring, *existing;
+
+	keyring = smp_load_acquire(&sb->s_local_master_keys);
+	if (keyring)
+		return keyring;
+	keyring = fscrypt_local_keyring_alloc();
+	if (!keyring)
+		return NULL;
+	existing = cmpxchg(&sb->s_local_master_keys, NULL, keyring);
+	if (existing) {
+		fscrypt_local_keyring_put(keyring);
+		return existing;
+	}
+	return keyring;
+}
+
+/*
+ * Called with exclusive s_umount after VFS inode eviction, before put_super.
+ * No mounted operation can initiate another lookup or add. Collect held
+ * structural references under the bucket lock; then drop that lock before
+ * acquiring the individual lifecycle mutex and secret semaphore.
+ *
+ * The table holds no SB pointer. Remaining deferred callbacks retain their
+ * own table refs, so neither the SB nor its final spinlocked free is needed.
+ */
+void fscrypt_local_sb_shutdown(struct super_block *sb)
+{
+	struct fscrypt_local_keyring *keyring = sb->s_local_master_keys;
+	struct fscrypt_local_master_key *mk, *next;
+	unsigned int i;
+	LIST_HEAD(keys);
+
+	if (!keyring)
+		return;
+	sb->s_local_master_keys = NULL;
+
+	spin_lock(&keyring->lock);
+	for (i = 0; i < ARRAY_SIZE(keyring->buckets); i++) {
+		hlist_for_each_entry(mk, &keyring->buckets[i], node) {
+			refcount_inc(&mk->struct_refs);
+			list_add(&mk->shutdown_link, &keys);
+		}
+	}
+	spin_unlock(&keyring->lock);
+
+	list_for_each_entry_safe(mk, next, &keys, shutdown_link) {
+		list_del_init(&mk->shutdown_link);
+		local_wipe_secret(mk);
+		/* Normal VFS eviction has released every inode active ref. */
+		WARN_ON_ONCE(refcount_read(&mk->active_refs) != 0);
+		fscrypt_local_master_key_put(mk);
+	}
+	fscrypt_local_keyring_put(keyring);
 }

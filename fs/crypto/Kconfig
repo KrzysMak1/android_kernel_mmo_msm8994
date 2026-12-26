@@ -43,6 +43,7 @@ config FS_ENCRYPTION_LOCAL_OWNER
 	default n
 	help
 	  Build an internal filesystem-local master-key table with separate
-	  structural and active references. This lower layer is not connected
-	  to the existing owner, superblock, inode or user management path.
+	  structural and active references and superblock lifetime. This lower
+	  layer is not connected to the existing owner, inode or user
+	  management path.
 	  Existing key permissions and user interfaces remain unchanged.

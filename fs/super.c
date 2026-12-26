@@ -399,6 +399,7 @@ void generic_shutdown_super(struct super_block *sb)
 		fsnotify_unmount_inodes(&sb->s_inodes);
 
 		evict_inodes(sb);
+		fscrypt_local_sb_shutdown(sb);
 
 		if (sop->put_super)
 			sop->put_super(sb);
@@ -408,6 +409,8 @@ void generic_shutdown_super(struct super_block *sb)
 			   "Self-destruct in 5 seconds.  Have a nice day...\n",
 			   sb->s_id);
 		}
+	} else {
+		fscrypt_local_sb_shutdown(sb);
 	}
 	spin_lock(&sb_lock);
 	/* should be initialized for __put_super_and_need_restart() */

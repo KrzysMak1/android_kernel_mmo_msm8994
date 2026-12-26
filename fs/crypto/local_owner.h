@@ -29,6 +29,7 @@ struct fscrypt_local_master_key {
 	refcount_t active_refs; /* present secret plus linked inode owners */
 	spinlock_t inode_lock;
 	struct list_head inodes;
+	struct list_head shutdown_link; /* private to final SB shutdown */
 };
 
 /*
@@ -46,6 +47,10 @@ static inline void fscrypt_local_inode_ref_init(struct fscrypt_local_inode_ref *
 	INIT_LIST_HEAD(&ref->link);
 }
 
+/* Caller pins an active mounted superblock for the entire operation. */
+struct fscrypt_local_keyring *
+fscrypt_local_sb_get(struct super_block *sb);
+
 /* Caller retains a live table owner for the entire lookup/add operation. */
 struct fscrypt_local_keyring *fscrypt_local_keyring_alloc(void);
 void fscrypt_local_keyring_put(struct fscrypt_local_keyring *keyring);
@@ -60,6 +65,9 @@ bool fscrypt_local_link_inode_locked(struct fscrypt_local_master_key *mk,
 				      struct fscrypt_local_inode_ref *ref);
 /* Caller owns the token exclusively; valid while the active ref exists. */
 void fscrypt_local_unlink_inode(struct fscrypt_local_inode_ref *ref);
+/* Caller holds a structural ref. Restores a secret only to a still-live key. */
+int fscrypt_local_readd_v1(struct fscrypt_local_master_key *mk,
+			  const struct fscrypt_key *secret);
 /* Caller holds a structural ref. Secret removal only, not inode eviction. */
 int fscrypt_local_wipe_secret_v1(struct fscrypt_local_master_key *mk);
 
