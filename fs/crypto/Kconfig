@@ -36,3 +36,13 @@ config FS_ENCRYPTION_HKDF_V2
 	  Build the canonical fscrypt HMAC-SHA512 extract-and-expand
 	  primitive. This does not add a v2 key owner, policy, key
 	  management interface, or change existing v1 key derivation.
+
+config FS_ENCRYPTION_LOCAL_OWNER
+	bool "Experimental private fscrypt master-key table prerequisite"
+	depends on FS_ENCRYPTION_MASTER_KEY_OWNER
+	default n
+	help
+	  Build an internal filesystem-local master-key table with separate
+	  structural and active references. This lower layer is not connected
+	  to the existing owner, superblock, inode or user management path.
+	  Existing key permissions and user interfaces remain unchanged.
