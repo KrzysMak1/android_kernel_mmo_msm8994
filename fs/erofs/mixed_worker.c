@@ -24,11 +24,15 @@ static int __erofs_prepare_mixed_config(struct super_block *sb,
 	int ret;
 
 #ifndef CONFIG_EROFS_FS_MIXED_LZ4_8K_ADMISSION
-	if (publish_mask && lz4_blocks != 1)
+	if (publish_mask && lz4_blocks == 2)
 		return -EOPNOTSUPP;
 #endif
-	/* Cap4 is private preparation only; no active installer can select it. */
-	if (lz4_blocks == 4 && (publish_mask || stream_8k_mask ||
+#ifndef CONFIG_EROFS_FS_MIXED_LZ4_16K_ADMISSION
+	if (publish_mask && lz4_blocks == 4)
+		return -EOPNOTSUPP;
+#endif
+	/* Cap4 has its own exact policy; stream input remains one page. */
+	if (lz4_blocks == 4 && (stream_8k_mask ||
 	    !IS_ENABLED(CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP) ||
 	    !IS_ENABLED(CONFIG_EROFS_FS_LZ4_64K_PCLUSTER) ||
 	    !IS_ENABLED(CONFIG_EROFS_FS_LEGACY_DONTALLOC) ||
@@ -165,6 +169,28 @@ static bool erofs_mixed_lz4_8k_selected(const struct erofs_super_block *dsb)
 }
 #endif
 
+#ifdef CONFIG_EROFS_FS_MIXED_LZ4_16K_ADMISSION
+/* Select only the exact qualified first LZ4 record in bitmap 0x0f.
+ * The parser still validates every field and the checked caller owns block 0.
+ */
+static bool erofs_mixed_lz4_16k_selected(const struct erofs_super_block *dsb)
+{
+	const u8 *record = (const u8 *)dsb + sizeof(*dsb);
+	struct z_erofs_lz4_cfgs lz4;
+	__le16 len;
+
+	if (dsb->sb_extslots ||
+	    le16_to_cpu(dsb->u1.available_compr_algs) != Z_EROFS_MIXED_DISK_MASK)
+		return false;
+	memcpy(&len, record, sizeof(len));
+	if (le16_to_cpu(len) != sizeof(lz4))
+		return false;
+	memcpy(&lz4, record + sizeof(len), sizeof(lz4));
+	return le16_to_cpu(lz4.max_pclusterblks) == 4 &&
+	       le16_to_cpu(lz4.max_distance) == 65535;
+}
+#endif
+
 #ifdef CONFIG_EROFS_FS_MIXED_STREAM_8K_ADMISSION
 /* A selected mixed bitmap may authorize its present stream codecs.
  * The checked parser still validates each record; no field encodes width.
@@ -221,6 +247,14 @@ int erofs_install_checked_mixed_config(struct super_block *sb, void *block0)
 	ret = erofs_superblock_csum_verify(sb, block0);
 	if (ret)
 		return ret;
+#ifdef CONFIG_EROFS_FS_MIXED_LZ4_16K_ADMISSION
+	/* Cap4 is a disjoint qualified profile; do not inherit stream8K. */
+	if (erofs_mixed_lz4_16k_selected(dsb)) {
+		if (!(sb->s_flags & MS_RDONLY))
+			return -EROFS;
+		return __erofs_prepare_mixed_config(sb, dsb, true, 4, 0);
+	}
+#endif
 #ifdef CONFIG_EROFS_FS_MIXED_STREAM_8K_ADMISSION
 	if (!(sb->s_flags & MS_RDONLY))
 		return -EROFS;
