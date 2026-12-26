@@ -4440,6 +4440,101 @@ static inline int f2fs_checksum12_dentry_next(struct f2fs_sb_info *sbi,
 	return 0;
 }
 
+/* An ordinary immutable-data layout witness for a future 12B inode read
+ * owner. Extent metadata must not bypass the actual direct address words.
+ * This does not establish SIT/NAT/summary ownership, mount admission or
+ * permission to read even a range-qualified physical address.
+ */
+struct f2fs_checksum12_direct_witness {
+	unsigned int logical_blocks;
+	bool is_inline;
+	struct f2fs_extent extent;
+};
+
+static inline int f2fs_checksum12_direct_witness_readonly(
+			struct f2fs_sb_info *sbi,
+			const struct f2fs_super_block *raw,
+			const struct f2fs_node *node,
+			struct f2fs_checksum12_direct_witness *out)
+{
+	const struct f2fs_inode *ri = &node->i;
+	struct f2fs_checksum12_metadata meta;
+	struct f2fs_checksum12_direct_witness result = { .extent = { 0 } };
+	unsigned int i, logical, fofs, len;
+	u64 blocks, main_start, end, addr, first;
+	int err;
+
+	err = f2fs_checksum12_metadata_readonly(sbi, raw, node, &meta);
+	if (err)
+		return err;
+	if (!meta.size)
+		return -EOPNOTSUPP;
+	for (i = 0; i < DEF_NIDS_PER_INODE; i++)
+		if (le32_to_cpu(ri->i_nid[i]))
+			return -EOPNOTSUPP;
+
+	len = le32_to_cpu(ri->i_ext.len);
+	if (meta.inline_flags & F2FS_INLINE_DATA) {
+		/* Nonempty inline data must already have its data-status bit;
+		 * do not ask the ordinary inode load to repair it on this path.
+		 */
+		if (!(meta.inline_flags & F2FS_DATA_EXIST) ||
+		    meta.blocks != 1 || len)
+			return -EOPNOTSUPP;
+		result.logical_blocks = 1;
+		result.is_inline = true;
+		*out = result;
+		return 0;
+	}
+
+	/* First support only fully populated direct files/directories with
+	 * no allocation beyond EOF, no holes, and no indirect nodes.
+	 */
+	blocks = ((meta.size - 1) >> F2FS_BLKSIZE_BITS) + 1;
+	if (blocks > meta.layout.direct_addrs || meta.blocks != blocks + 1 ||
+	    (S_ISDIR(meta.mode) && (meta.size & (F2FS_BLKSIZE - 1))))
+		return -EOPNOTSUPP;
+	logical = blocks;
+
+	/* Exact ordinary producer geometry: 4KiB block, 512-block segment.
+	 * Use wide arithmetic; a raw main-range candidate is not a block owner.
+	 */
+	if (le32_to_cpu(raw->log_blocksize) != F2FS_BLKSIZE_BITS ||
+	    le32_to_cpu(raw->log_blocks_per_seg) != 9)
+		return -EOPNOTSUPP;
+	main_start = le32_to_cpu(raw->main_blkaddr);
+	end = main_start + ((u64)le32_to_cpu(raw->segment_count_main) << 9);
+	if (!main_start || end <= main_start || end > le64_to_cpu(raw->block_count) ||
+	    end >= (u64)NEW_ADDR)
+		return -EINVAL;
+	for (i = 0; i < logical; i++) {
+		addr = le32_to_cpu(ri->i_addr[meta.layout.first_addr + i]);
+		if (addr < main_start || addr >= end)
+			return -EOPNOTSUPP;
+	}
+	for (; i < meta.layout.direct_addrs; i++)
+		if (le32_to_cpu(ri->i_addr[meta.layout.first_addr + i]))
+			return -EOPNOTSUPP;
+
+	/* The existing extent cache only treats nonzero len as a witness.
+	 * An empty cached extent is canonicalized to all-zero in the result.
+	 */
+	if (len) {
+		fofs = le32_to_cpu(ri->i_ext.fofs);
+		first = le32_to_cpu(ri->i_ext.blk);
+		if (!S_ISREG(meta.mode) || fofs >= logical || len > logical - fofs ||
+		    first < main_start || first >= end || (u64)len > end - first)
+			return -EOPNOTSUPP;
+		for (i = 0; i < len; i++)
+			if (le32_to_cpu(ri->i_addr[meta.layout.first_addr + fofs + i]) != first + i)
+				return -EOPNOTSUPP;
+		result.extent = ri->i_ext;
+	}
+	result.logical_blocks = logical;
+	*out = result;
+	return 0;
+}
+
 /* Raw compression metadata identity only; not a supported mount feature. */
 #define F2FS_FEATURE_COMPRESSION_RAW	0x2000
 #define F2FS_COMPR_FL_RAW		0x00000004

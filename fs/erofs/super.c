@@ -13,6 +13,9 @@
 #include "deflate.h"
 #include "microlzma.h"
 #include "zstd_workspace.h"
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+#include "mixed_worker.h"
+#endif
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/erofs.h>
@@ -49,7 +52,10 @@ void _erofs_info(struct super_block *sb, const char *function,
 	va_end(args);
 }
 
-static int erofs_superblock_csum_verify(struct super_block *sb, void *sbdata)
+#ifndef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+static
+#endif
+int erofs_superblock_csum_verify(struct super_block *sb, void *sbdata)
 {
 	struct erofs_super_block *dsb;
 	u32 expected_crc, crc;

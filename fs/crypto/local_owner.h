@@ -83,6 +83,10 @@ void fscrypt_local_master_key_put(struct fscrypt_local_master_key *mk);
  */
 int fscrypt_local_insert_v2_secret(struct fscrypt_local_keyring *keyring,
 				   struct fscrypt_v2_secret *secret);
+/* Dormant new owner and first real current-fsuid claim transfer together,
+ * after CAP_SYS_ADMIN; caller pins mounted SB and retains secret on error. */
+int fscrypt_local_insert_v2_secret_with_claim(struct super_block *sb,
+				      struct fscrypt_v2_secret *secret);
 struct fscrypt_local_master_key *
 fscrypt_local_find_v2(struct fscrypt_local_keyring *keyring, const u8 *identifier);
 
@@ -103,10 +107,29 @@ int fscrypt_local_v2_remove_claim_locked(struct fscrypt_local_master_key *mk);
  */
 int fscrypt_local_remove_own_claim_v2(struct super_block *sb,
 				     const u8 *identifier, bool *files_busy);
+/*
+ * Private policy owner/own-claim snapshot only. Caller pins SB and inode
+ * and holds inode_lock. Mount write, empty-dir and context operations
+ * remain the future outer policy path's responsibility.
+ */
+int fscrypt_local_verify_v2_policy_owner(struct inode *inode,
+					const struct fscrypt_v2_policy *policy);
+/* Private privileged status snapshot only, not the user ioctl contract. */
+struct fscrypt_local_v2_status {
+	u32 status;
+	u32 status_flags;
+	u32 user_count;
+};
+int fscrypt_local_get_v2_status(struct super_block *sb, const u8 *identifier,
+			       struct fscrypt_local_v2_status *status);
 /* Dormant privileged present-owner own claim; input secret stays private
  * with the caller, no secret replacement or user dispatch. */
 int fscrypt_local_add_present_v2_claim(struct super_block *sb,
 				const struct fscrypt_v2_secret *secret);
+/* Dormant unified add; caller pins SB and owns the initialized private
+ * raw-derived secret. New/incomplete transfer on success; present retains. */
+int fscrypt_local_add_v2_secret(struct super_block *sb,
+				struct fscrypt_v2_secret *secret);
 /* Dormant privileged re-add of existing incomplete owner; transfer only
  * on success, real current-fsuid quota. No fallback or user dispatch. */
 int fscrypt_local_readd_v2_secret(struct super_block *sb,

@@ -6,6 +6,7 @@
 #include "compress.h"
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
 #include "mixed_identity.h"
+#include "mixed_worker.h"
 #endif
 #include <asm/unaligned.h>
 #include <trace/events/erofs.h>
@@ -79,6 +80,17 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 	vi->z_algorithmtype[0] = h->h_algorithmtype & 15;
 	vi->z_algorithmtype[1] = h->h_algorithmtype >> 4;
 
+	#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	if (erofs_mixed_config(sb)) {
+		struct z_erofs_mixed_inode_identity identity;
+
+		err = z_erofs_mixed_decode_inode_identity(erofs_mixed_config(sb),
+					h, vi->datalayout, &identity);
+		if (err)
+			goto unmap_done;
+		vi->z_logical_clusterbits = LOG_BLOCK_SIZE;
+	} else
+#endif
 	if (erofs_sb_uses_single_codec(EROFS_SB(sb))) {
 		if (h->h_algorithmtype !=
 		    (erofs_sb_is_deflate(EROFS_SB(sb)) ?
@@ -560,6 +572,12 @@ static int z_erofs_get_extent_compressedlen(struct z_erofs_maprecorder *m,
 		return -EFSCORRUPTED;
 	}
 out:
+	#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	if (erofs_mixed_config(m->inode->i_sb)) {
+		if (m->compressedlcs != 1)
+			return -EOPNOTSUPP;
+	} else
+#endif
 	if (!m->compressedlcs || m->compressedlcs >
 	    (erofs_sb_uses_single_codec(EROFS_I_SB(m->inode)) ? 1U :
 	     EROFS_I_SB(m->inode)->lz4.max_pclusterblks))
@@ -658,7 +676,19 @@ static int z_erofs_do_map_blocks(struct inode *inode,
 	}
 
 	/* The resolved extent head, including lookback, owns the codec. */
-	map->m_algorithmformat = z_erofs_pure_runtime_format(EROFS_I_SB(inode),
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	if (erofs_mixed_config(inode->i_sb)) {
+		struct z_erofs_mixed_inode_identity identity;
+
+		err = z_erofs_mixed_identity_from_disk(erofs_mixed_config(inode->i_sb),
+					vi->z_algorithmtype[0], &identity);
+		if (!err)
+			err = z_erofs_mixed_map_format(&identity, m.type, map);
+		if (err)
+			goto unmap_out;
+	} else
+#endif
+		map->m_algorithmformat = z_erofs_pure_runtime_format(EROFS_I_SB(inode),
 				!!(map->m_flags & EROFS_MAP_ZIPPED),
 				vi->z_algorithmtype[0]);
 
@@ -719,7 +749,7 @@ int z_erofs_map_blocks_iter(struct inode *inode,
 /*
  * Dormant mixed map identity. The caller must already own the resolved
  * HEAD1 or PLAIN head, before subsequent lookahead changes its type.
- * No mount, map walker or collector calls this helper.
+ * Only the immutable mixed-config mapper calls this helper.
  */
 int z_erofs_mixed_map_format(const struct z_erofs_mixed_inode_identity *identity,
 			    unsigned int headtype, struct erofs_map_blocks *map)

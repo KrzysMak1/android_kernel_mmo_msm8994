@@ -9,10 +9,12 @@
  * Dormant immutable config owner. A future mount caller must own the
  * pinned, not-yet-published SB, its verified block 0 and its pure admission
  * checks. On any failure it must abort, never fall back to another format.
- * This function does not publish available_compr_algs or admit an image.
+ * Only the checked installer may also publish available_compr_algs.
+ * Neither entry point has a current mount caller.
  */
-int erofs_prepare_mixed_config(struct super_block *sb,
-			      struct erofs_super_block *dsb)
+static int __erofs_prepare_mixed_config(struct super_block *sb,
+					struct erofs_super_block *dsb,
+					bool publish_mask)
 {
 	struct erofs_sb_info *sbi = EROFS_SB(sb);
 	struct z_erofs_mixed_cfgs cfg;
@@ -57,9 +59,85 @@ int erofs_prepare_mixed_config(struct super_block *sb,
 
 	/* Embedded storage survives until SB teardown and is never replaced. */
 	sbi->mixed_cfg = cfg;
+	if (publish_mask)
+		sbi->available_compr_algs = cfg.disk_mask;
 	smp_store_release(&sbi->mixed_cfg_ready, 1UL);
 	return 0;
 }
+
+int erofs_prepare_mixed_config(struct super_block *sb,
+			      struct erofs_super_block *dsb)
+{
+	return __erofs_prepare_mixed_config(sb, dsb, false);
+}
+
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+/* The future caller owns the still-unpublished SB and complete block 0. */
+int erofs_install_checked_mixed_config(struct super_block *sb, void *block0)
+{
+	struct erofs_sb_info *sbi = EROFS_SB(sb);
+	struct erofs_super_block *dsb = block0 + EROFS_SUPER_OFFSET;
+	int ret;
+
+	if (!sb->s_bdev || !sb->s_bdev->bd_inode ||
+	    le32_to_cpu(dsb->magic) != EROFS_SUPER_MAGIC_V1 ||
+	    !(le32_to_cpu(dsb->feature_compat) & EROFS_FEATURE_COMPAT_SB_CHKSUM) ||
+	    sbi->available_compr_algs ||
+	    sbi->root_nid != le16_to_cpu(dsb->root_nid) ||
+	    sbi->blocks != le32_to_cpu(dsb->blocks) ||
+	    sbi->meta_blkaddr != le32_to_cpu(dsb->meta_blkaddr) ||
+	    !sbi->blocks || blknr_to_addr((u64)sbi->blocks) >
+				i_size_read(sb->s_bdev->bd_inode) ||
+	    !erofs_mixed_inode_span_valid(sbi, sbi->root_nid,
+					 sizeof(struct erofs_inode_compact)))
+		return -EOPNOTSUPP;
+	ret = erofs_superblock_csum_verify(sb, block0);
+	if (ret)
+		return ret;
+	return __erofs_prepare_mixed_config(sb, dsb, true);
+}
+bool erofs_mixed_inode_span_valid(struct erofs_sb_info *sbi,
+				  erofs_nid_t nid, u64 bytes)
+{
+	u64 base = blknr_to_addr((u64)sbi->meta_blkaddr);
+	u64 end = blknr_to_addr((u64)sbi->blocks);
+	u64 pos;
+
+	if (!bytes || sbi->islotbits != 5 || base >= end ||
+	    nid > ((end - base - 1) >> sbi->islotbits))
+		return false;
+	pos = iloc(sbi, nid);
+	return bytes <= end - pos;
+}
+
+/* The genuine mixed producer keeps the root as a normal raw directory. */
+int erofs_mixed_root_geometry(struct inode *inode)
+{
+	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
+	struct erofs_inode *vi = EROFS_I(inode);
+	u64 size = i_size_read(inode), rawbytes, pos;
+	u64 meta = (u64)vi->inode_isize + vi->xattr_isize;
+	u64 end = blknr_to_addr((u64)sbi->blocks);
+
+	if (!S_ISDIR(inode->i_mode) || !size ||
+	    (vi->datalayout != EROFS_INODE_FLAT_PLAIN &&
+	     vi->datalayout != EROFS_INODE_FLAT_INLINE) ||
+	    !erofs_mixed_inode_span_valid(sbi, vi->nid, meta))
+		return -EOPNOTSUPP;
+	rawbytes = round_up(size, (u64)EROFS_BLKSIZ);
+	if (vi->datalayout == EROFS_INODE_FLAT_INLINE) {
+		rawbytes -= EROFS_BLKSIZ;
+		pos = iloc(sbi, vi->nid) + meta;
+		if (!erofs_mixed_inode_span_valid(sbi, vi->nid, meta + size - rawbytes) ||
+		    size - rawbytes > EROFS_BLKSIZ - erofs_blkoff(pos))
+			return -EOPNOTSUPP;
+	}
+	pos = blknr_to_addr((u64)vi->raw_blkaddr);
+	if (rawbytes && (pos >= end || rawbytes > end - pos))
+		return -EOPNOTSUPP;
+	return 0;
+}
+#endif
 
 const struct z_erofs_mixed_cfgs *erofs_mixed_config(struct super_block *sb)
 {

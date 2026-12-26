@@ -279,3 +279,14 @@ config EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
 	  helper for bounded mixed codec configurations. No mount, map,
 	  caller, decoder or read path uses it yet. HEAD2 and dual compressed
 	  codecs within one file are not selected.
+
+config EROFS_FS_MIXED_CODEC_OWNER_PREP
+	bool "EROFS checked mixed codec owner groundwork"
+	depends on EROFS_FS = y && EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	depends on EROFS_FS_LZ4_8K_PCLUSTER && EROFS_FS_ZIP_DEFLATE_SINGLE
+	depends on EROFS_FS_ZIP_MICROLZMA_SINGLE && EROFS_FS_ZIP_ZSTD_SINGLE
+	default n
+	help
+	  Build a checked owner installer and inode/root geometry contract for
+	  bounded mixed codec images. The filesystem must be built in; no
+	  mount caller selects this installer. Existing admission is unchanged.

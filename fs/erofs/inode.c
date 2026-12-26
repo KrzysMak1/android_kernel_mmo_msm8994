@@ -4,6 +4,9 @@
  *             https://www.huawei.com/
  */
 #include "xattr.h"
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+#include "mixed_worker.h"
+#endif
 #include <linux/namei.h>
 
 #include <trace/events/erofs.h>
@@ -28,6 +31,12 @@ static struct page *erofs_read_inode(struct inode *inode,
 	unsigned int ifmt;
 	int err;
 
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+	if (erofs_mixed_config(sb) &&
+	    !erofs_mixed_inode_span_valid(sbi, vi->nid,
+					 sizeof(struct erofs_inode_compact)))
+		return ERR_PTR(-EFSCORRUPTED);
+#endif
 #ifdef CONFIG_EROFS_FS_CHUNKED_FILE
 	if (erofs_sb_has_chunked_file(sbi) &&
 	    !erofs_chunk_inode_slot_valid(sbi, vi->nid))
@@ -71,6 +80,13 @@ static struct page *erofs_read_inode(struct inode *inode,
 	switch (erofs_inode_version(ifmt)) {
 	case EROFS_INODE_LAYOUT_EXTENDED:
 		vi->inode_isize = sizeof(struct erofs_inode_extended);
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+		if (erofs_mixed_config(sb) &&
+		    !erofs_mixed_inode_span_valid(sbi, vi->nid, vi->inode_isize)) {
+			err = -EFSCORRUPTED;
+			goto err_out;
+		}
+#endif
 		/* check if the inode acrosses page boundary */
 		if (*ofs + vi->inode_isize <= PAGE_SIZE) {
 			*ofs += vi->inode_isize;
@@ -191,6 +207,28 @@ static struct page *erofs_read_inode(struct inode *inode,
 		goto err_out;
 	}
 
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+	if (erofs_mixed_config(sb)) {
+		u64 meta = (u64)vi->inode_isize + vi->xattr_isize;
+
+		if (erofs_inode_is_data_compressed(vi->datalayout)) {
+			if (!S_ISREG(inode->i_mode)) {
+				err = -EOPNOTSUPP;
+				goto err_out;
+			}
+			meta = ALIGN(meta, 8) + sizeof(struct z_erofs_map_header);
+		}
+		if (!erofs_mixed_inode_span_valid(sbi, vi->nid, meta)) {
+			err = -EFSCORRUPTED;
+			goto err_out;
+		}
+		if (vi->nid == sbi->root_nid) {
+			err = erofs_mixed_root_geometry(inode);
+			if (err)
+				goto err_out;
+		}
+	}
+#endif
 #ifdef CONFIG_EROFS_FS_CHUNKED_FILE
 	if (vi->datalayout == EROFS_INODE_CHUNK_BASED) {
 		u32 summary;
