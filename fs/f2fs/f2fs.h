@@ -3390,8 +3390,12 @@ f2fs_hash_t f2fs_dentry_hash(const struct qstr *name_info,
 				struct fscrypt_name *fname);
 #ifdef CONFIG_UNICODE
 #define F2FS_FEATURE_CASEFOLD	0x1000	/* raw layout only */
+#define F2FS_CASEFOLD_FL	0x40000000	/* raw directory flag only */
 #define F2FS_ENC_UTF8_12_1	1
 #define F2FS_ENC_STRICT_MODE_FL	(1 << 0)
+bool f2fs_raw_casefold_dir(const struct f2fs_super_block *raw,
+			   const struct f2fs_inode *ri);
+u32 f2fs_casefold_inherited_flag(umode_t child_mode, u32 parent_flags);
 struct unicode_map;
 /* Caller-owned, private to a dormant encoding probe.  Start zeroed. */
 struct f2fs_casefold_encoding {
