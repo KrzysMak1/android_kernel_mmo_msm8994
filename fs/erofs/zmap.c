@@ -574,7 +574,9 @@ static int z_erofs_get_extent_compressedlen(struct z_erofs_maprecorder *m,
 out:
 	#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
 	if (erofs_mixed_config(m->inode->i_sb)) {
-		if (m->compressedlcs != 1)
+		if (!z_erofs_mixed_physical_blocks_allowed(
+			erofs_mixed_config(m->inode->i_sb),
+			map->m_algorithmformat, m->compressedlcs))
 			return -EOPNOTSUPP;
 	} else
 #endif

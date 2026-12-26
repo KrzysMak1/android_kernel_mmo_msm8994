@@ -26,6 +26,8 @@ int erofs_superblock_csum_verify(struct super_block *sb, void *sbdata);
 
 int erofs_prepare_mixed_config(struct super_block *sb,
 			      struct erofs_super_block *dsb);
+int erofs_prepare_mixed_config_8k(struct super_block *sb,
+			      struct erofs_super_block *dsb);
 const struct z_erofs_mixed_cfgs *erofs_mixed_config(struct super_block *sb);
 int z_erofs_mixed_worker_get(struct super_block *sb, unsigned int runtime,
 			    struct z_erofs_mixed_worker *worker);

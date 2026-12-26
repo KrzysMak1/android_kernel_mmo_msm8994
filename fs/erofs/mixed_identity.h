@@ -22,4 +22,7 @@ int z_erofs_mixed_resolved_runtime(
 		unsigned int headtype, u8 *runtime);
 bool z_erofs_mixed_runtime_allowed(const struct z_erofs_mixed_cfgs *cfg,
 				  unsigned int runtime);
+bool z_erofs_mixed_physical_blocks_allowed(const struct z_erofs_mixed_cfgs *cfg,
+					  unsigned int runtime,
+					  u64 blocks);
 #endif

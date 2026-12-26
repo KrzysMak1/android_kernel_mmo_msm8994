@@ -546,11 +546,15 @@ int z_erofs_mixed_attach_page(const struct z_erofs_mixed_cfgs *cfg,
 			      bool pvec_safereuse)
 {
 	struct z_erofs_pcluster *pcl = clt->pcl;
+	unsigned int i;
 
-	if (!z_erofs_mixed_runtime_allowed(cfg, pcl->algorithmformat) ||
-	    pcl->pclusterpages != 1 || pcl->metadata_input ||
-	    READ_ONCE(pcl->compressed_pages[0]) == page)
+	if (pcl->metadata_input ||
+	    !z_erofs_mixed_physical_blocks_allowed(cfg, pcl->algorithmformat,
+						 pcl->pclusterpages))
 		return -EOPNOTSUPP;
+	for (i = 0; i < pcl->pclusterpages; ++i)
+		if (READ_ONCE(pcl->compressed_pages[i]) == page)
+			return -EOPNOTSUPP;
 	return z_erofs_attach_pagevec(clt, page, type, pvec_safereuse);
 }
 #endif
@@ -988,8 +992,8 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
 /*
- * Dormant one-page mixed collector contract. The resolved head and inode
- * identity must be owned by the map caller. No collection or page
+ * Mixed collector contract; the 8 KiB preparation has no mount caller.
+ * The resolved head and inode identity must be owned by the map caller. No collection or page
  * reference is created here; the existing pure path is unchanged.
  */
 int z_erofs_mixed_map_index(struct inode *inode,
@@ -1006,8 +1010,12 @@ int z_erofs_mixed_map_index(struct inode *inode,
 	if (!!(map->m_flags & EROFS_MAP_ZIPPED) !=
 	    (headtype == Z_EROFS_VLE_CLUSTER_TYPE_HEAD))
 		return -EOPNOTSUPP;
+	if ((map->m_flags & EROFS_MAP_META) || !PAGE_ALIGNED(map->m_plen) ||
+	    !z_erofs_mixed_physical_blocks_allowed(erofs_mixed_config(inode->i_sb),
+						runtime, map->m_plen >> PAGE_SHIFT))
+		return -EOPNOTSUPP;
 	return z_erofs_map_index_contract(inode, map, page, pos, index,
-					 runtime, true);
+					 runtime, map->m_plen == PAGE_SIZE);
 }
 #endif
 

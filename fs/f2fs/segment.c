@@ -1851,28 +1851,18 @@ skip:
 	wake_up(&SM_I(sbi)->dcc_info->discard_wait_queue);
 }
 
-#ifdef CONFIG_QUOTA
-static int create_discard_cmd_control(struct f2fs_sb_info *sbi, bool defer_start)
-#else
-static int create_discard_cmd_control(struct f2fs_sb_info *sbi)
-#endif
+/* Allocate and initialize the control without publishing or starting a
+ * discard worker. The caller retains the existing ownership transitions.
+ */
+static struct discard_cmd_control *alloc_discard_cmd_control(
+					struct f2fs_sb_info *sbi)
 {
-	dev_t dev = sbi->sb->s_bdev->bd_dev;
 	struct discard_cmd_control *dcc;
-	int err = 0, i;
-
-	if (SM_I(sbi)->dcc_info) {
-		dcc = SM_I(sbi)->dcc_info;
-#ifdef CONFIG_QUOTA
-		if (defer_start)
-			return -EBUSY;
-#endif
-		goto init_thread;
-	}
+	int i;
 
 	dcc = kzalloc(sizeof(struct discard_cmd_control), GFP_KERNEL);
 	if (!dcc)
-		return -ENOMEM;
+		return NULL;
 
 	INIT_LIST_HEAD(&dcc->entry_list);
 	for (i = 0; i < MAX_PLIST_NUM; i++)
@@ -1891,6 +1881,32 @@ static int create_discard_cmd_control(struct f2fs_sb_info *sbi)
 	dcc->root = RB_ROOT;
 
 	init_waitqueue_head(&dcc->discard_wait_queue);
+	return dcc;
+}
+
+#ifdef CONFIG_QUOTA
+static int create_discard_cmd_control(struct f2fs_sb_info *sbi, bool defer_start)
+#else
+static int create_discard_cmd_control(struct f2fs_sb_info *sbi)
+#endif
+{
+	dev_t dev = sbi->sb->s_bdev->bd_dev;
+	struct discard_cmd_control *dcc;
+	int err = 0;
+
+	if (SM_I(sbi)->dcc_info) {
+		dcc = SM_I(sbi)->dcc_info;
+#ifdef CONFIG_QUOTA
+		if (defer_start)
+			return -EBUSY;
+#endif
+		goto init_thread;
+	}
+
+	dcc = alloc_discard_cmd_control(sbi);
+	if (!dcc)
+		return -ENOMEM;
+
 	SM_I(sbi)->dcc_info = dcc;
 #ifdef CONFIG_QUOTA
 	if (defer_start) {
