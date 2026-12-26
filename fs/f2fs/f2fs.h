@@ -1082,6 +1082,16 @@ struct f2fs_hidden_por_warm_reservation {
 	unsigned int source_blkoff;
 	bool active;
 };
+
+/* Caller-owned snapshot; no page or allocation ownership is transferred. */
+struct f2fs_hidden_por_warm_ssa_snapshot {
+	unsigned long long cp_version;
+	int cp_pack;
+	block_t old_node;
+	block_t retained;
+	block_t ssa_blkaddr;
+	struct f2fs_summary_block persisted;
+};
 #endif
 
 struct f2fs_sb_info {
@@ -3459,6 +3469,9 @@ int f2fs_hidden_por_reserve_warm_locked(struct f2fs_sb_info *sbi,
 					block_t logged, block_t tail);
 int f2fs_hidden_por_check_warm_handoff_locked(struct f2fs_sb_info *sbi,
 				   block_t old_node, block_t *retained);
+int f2fs_hidden_por_read_warm_ssa_locked(struct f2fs_sb_info *sbi,
+				block_t old_node,
+				struct f2fs_hidden_por_warm_ssa_snapshot *snapshot);
 int f2fs_hidden_por_cancel_warm_locked(struct f2fs_sb_info *sbi);
 #endif
 int f2fs_trim_fs(struct f2fs_sb_info *sbi, struct fstrim_range *range);
@@ -3513,6 +3526,8 @@ struct page *get_tmp_page(struct f2fs_sb_info *sbi, pgoff_t index);
 struct page *f2fs_get_summary_page(struct f2fs_sb_info *sbi, pgoff_t index,
 						bool is_meta);
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+struct page *f2fs_read_quiet_checkpoint_page(struct f2fs_sb_info *sbi,
+						block_t blkaddr, bool is_meta);
 bool f2fs_valid_quiet_hidden_quota_node(struct f2fs_sb_info *sbi,
 						nid_t nid, const struct f2fs_node *node);
 int f2fs_verify_quiet_checkpoint_locked(struct f2fs_sb_info *sbi,
