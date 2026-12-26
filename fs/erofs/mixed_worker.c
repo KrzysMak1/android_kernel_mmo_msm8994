@@ -15,7 +15,7 @@
  */
 static int __erofs_prepare_mixed_config(struct super_block *sb,
 					struct erofs_super_block *dsb,
-					bool publish_mask, bool lz4_8k,
+					bool publish_mask, unsigned int lz4_blocks,
 					unsigned int stream_8k_mask)
 {
 	struct erofs_sb_info *sbi = EROFS_SB(sb);
@@ -24,9 +24,20 @@ static int __erofs_prepare_mixed_config(struct super_block *sb,
 	int ret;
 
 #ifndef CONFIG_EROFS_FS_MIXED_LZ4_8K_ADMISSION
-	if (publish_mask && lz4_8k)
+	if (publish_mask && lz4_blocks != 1)
 		return -EOPNOTSUPP;
 #endif
+	/* Cap4 is private preparation only; no active installer can select it. */
+	if (lz4_blocks == 4 && (publish_mask || stream_8k_mask ||
+	    !IS_ENABLED(CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP) ||
+	    !IS_ENABLED(CONFIG_EROFS_FS_LZ4_64K_PCLUSTER) ||
+	    !IS_ENABLED(CONFIG_EROFS_FS_LEGACY_DONTALLOC) ||
+	    IS_ENABLED(CONFIG_EROFS_FS_DIO) || sb->s_root ||
+	    !(sb->s_flags & MS_RDONLY) || sbi->available_compr_algs ||
+	    sbi->pure_stream_8k_runtime))
+		return -EOPNOTSUPP;
+	if (lz4_blocks != 1 && lz4_blocks != 2 && lz4_blocks != 4)
+		return -EOPNOTSUPP;
 	/* Stream physical width is explicit owner policy, never disk width. */
 #ifndef CONFIG_EROFS_FS_MIXED_STREAM_8K_ADMISSION
 	if (publish_mask && stream_8k_mask)
@@ -40,7 +51,10 @@ static int __erofs_prepare_mixed_config(struct super_block *sb,
 	    ((sbi->feature_compat & EROFS_FEATURE_COMPAT_XATTR_FILTER) &&
 	     !IS_ENABLED(CONFIG_EROFS_FS_SINGLE_CODEC_XATTR_FILTER)))
 		return -EOPNOTSUPP;
-	if (lz4_8k)
+	if (lz4_blocks == 4)
+		ret = z_erofs_parse_mixed_cfg_records_16k(dsb,
+				EROFS_BLKSIZ - EROFS_SUPER_OFFSET, &cfg);
+	else if (lz4_blocks == 2)
 		ret = z_erofs_parse_mixed_cfg_records_8k(dsb,
 				EROFS_BLKSIZ - EROFS_SUPER_OFFSET, &cfg);
 	else
@@ -91,14 +105,21 @@ static int __erofs_prepare_mixed_config(struct super_block *sb,
 int erofs_prepare_mixed_config(struct super_block *sb,
 			      struct erofs_super_block *dsb)
 {
-	return __erofs_prepare_mixed_config(sb, dsb, false, false, 0);
+	return __erofs_prepare_mixed_config(sb, dsb, false, 1, 0);
 }
 
 /* Dormant private owner preparation: no checked installer/mount caller. */
 int erofs_prepare_mixed_config_8k(struct super_block *sb,
 			      struct erofs_super_block *dsb)
 {
-	return __erofs_prepare_mixed_config(sb, dsb, false, true, 0);
+	return __erofs_prepare_mixed_config(sb, dsb, false, 2, 0);
+}
+
+/* Dormant exact mask15 cap4 LZ4 owner; other streams only one page. */
+int erofs_prepare_mixed_config_16k(struct super_block *sb,
+			      struct erofs_super_block *dsb)
+{
+	return __erofs_prepare_mixed_config(sb, dsb, false, 4, 0);
 }
 
 /* Dormant explicit stream authority; no checked mount caller or disk field. */
@@ -108,7 +129,7 @@ int erofs_prepare_mixed_stream_8k_config(struct super_block *sb,
 {
 	if (!stream_8k_mask)
 		return -EOPNOTSUPP;
-	return __erofs_prepare_mixed_config(sb, dsb, false, lz4_8k,
+	return __erofs_prepare_mixed_config(sb, dsb, false, lz4_8k ? 2 : 1,
 					   stream_8k_mask);
 }
 
@@ -209,11 +230,11 @@ int erofs_install_checked_mixed_config(struct super_block *sb, void *block0)
 	if (erofs_mixed_lz4_8k_selected(dsb)) {
 		if (!(sb->s_flags & MS_RDONLY))
 			return -EROFS;
-		return __erofs_prepare_mixed_config(sb, dsb, true, true,
+		return __erofs_prepare_mixed_config(sb, dsb, true, 2,
 						   stream_8k_mask);
 	}
 #endif
-	return __erofs_prepare_mixed_config(sb, dsb, true, false,
+	return __erofs_prepare_mixed_config(sb, dsb, true, 1,
 					   stream_8k_mask);
 }
 

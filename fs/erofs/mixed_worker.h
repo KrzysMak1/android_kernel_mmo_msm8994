@@ -24,6 +24,8 @@ int erofs_prepare_mixed_config(struct super_block *sb,
 			      struct erofs_super_block *dsb);
 int erofs_prepare_mixed_config_8k(struct super_block *sb,
 			      struct erofs_super_block *dsb);
+int erofs_prepare_mixed_config_16k(struct super_block *sb,
+			      struct erofs_super_block *dsb);
 int erofs_prepare_mixed_stream_8k_config(struct super_block *sb,
 			      struct erofs_super_block *dsb, bool lz4_8k,
 			      unsigned int stream_8k_mask);

@@ -2,11 +2,6 @@
 #include "mixed_config.h"
 #include "microlzma.h"
 
-/* Do not broaden Z_EROFS_ALL_COMPR_ALGS or the existing pure loaders. */
-#define Z_EROFS_MIXED_DISK_MASK ((1U << Z_EROFS_COMPRESSION_LZ4) | \
-				 Z_EROFS_MICROLZMA_DISK_MASK | \
-				 Z_EROFS_DEFLATE_DISK_MASK | \
-				 Z_EROFS_ZSTD_DISK_MASK)
 
 /*
  * Canonical Linux v6.18 and erofs-utils v1.8.4 serialize one length-prefixed
@@ -23,7 +18,7 @@
 static int __z_erofs_parse_mixed_cfg_records(const struct erofs_super_block *dsb,
 				   size_t sb_bytes,
 				   struct z_erofs_mixed_cfgs *out,
-				   bool lz4_8k)
+				   unsigned int lz4_blocks)
 {
 	struct z_erofs_mixed_cfgs parsed = { 0 };
 	const unsigned int compat = EROFS_FEATURE_COMPAT_SB_CHKSUM |
@@ -45,7 +40,8 @@ static int __z_erofs_parse_mixed_cfg_records(const struct erofs_super_block *dsb
 	BUILD_BUG_ON(sizeof(cfg.deflate) != 6);
 	BUILD_BUG_ON(sizeof(cfg.zstd) != 6);
 
-	if (sb_bytes < sizeof(*dsb) ||
+	if ((lz4_blocks != 1 && lz4_blocks != 2 && lz4_blocks != 4) ||
+	    sb_bytes < sizeof(*dsb) ||
 	    sb_bytes > EROFS_BLKSIZ - EROFS_SUPER_OFFSET)
 		return -EOPNOTSUPP;
 	feature_compat = le32_to_cpu(dsb->feature_compat);
@@ -62,7 +58,8 @@ static int __z_erofs_parse_mixed_cfg_records(const struct erofs_super_block *dsb
 	bits = parsed.disk_mask;
 	if (!bits || !(bits & (bits - 1)) ||
 	    (bits & ~Z_EROFS_MIXED_DISK_MASK) ||
-	    (lz4_8k && !(bits & (1U << Z_EROFS_COMPRESSION_LZ4))))
+	    (lz4_blocks != 1 && !(bits & (1U << Z_EROFS_COMPRESSION_LZ4))) ||
+	    (lz4_blocks == 4 && bits != Z_EROFS_MIXED_DISK_MASK))
 		return -EOPNOTSUPP;
 
 	record = (const u8 *)dsb + sizeof(*dsb);
@@ -97,11 +94,12 @@ static int __z_erofs_parse_mixed_cfg_records(const struct erofs_super_block *dsb
 
 		switch (alg) {
 		case Z_EROFS_COMPRESSION_LZ4:
-			if (le16_to_cpu(cfg.lz4.max_pclusterblks) != (lz4_8k ? 2 : 1) ||
+			if (le16_to_cpu(cfg.lz4.max_pclusterblks) != lz4_blocks ||
+			    (lz4_blocks == 4 && le16_to_cpu(cfg.lz4.max_distance) != 65535) ||
 			    memchr_inv(cfg.lz4.reserved, 0, sizeof(cfg.lz4.reserved)))
 				return -EOPNOTSUPP;
 			parsed.lz4_distance = le16_to_cpu(cfg.lz4.max_distance);
-			parsed.lz4_pcluster_blocks = lz4_8k ? 2 : 1;
+			parsed.lz4_pcluster_blocks = lz4_blocks;
 			break;
 		case Z_EROFS_COMPRESSION_MICROLZMA_DISK:
 			if (le32_to_cpu(cfg.microlzma.dict_size) != Z_EROFS_MICROLZMA_DICT_SIZE ||
@@ -137,7 +135,7 @@ int z_erofs_parse_mixed_cfg_records(const struct erofs_super_block *dsb,
 				   size_t sb_bytes,
 				   struct z_erofs_mixed_cfgs *out)
 {
-	return __z_erofs_parse_mixed_cfg_records(dsb, sb_bytes, out, false);
+	return __z_erofs_parse_mixed_cfg_records(dsb, sb_bytes, out, 1);
 }
 
 /* Dormant 8 KiB LZ4-only width preparation; no disk admission caller. */
@@ -145,5 +143,13 @@ int z_erofs_parse_mixed_cfg_records_8k(const struct erofs_super_block *dsb,
 				   size_t sb_bytes,
 				   struct z_erofs_mixed_cfgs *out)
 {
-	return __z_erofs_parse_mixed_cfg_records(dsb, sb_bytes, out, true);
+	return __z_erofs_parse_mixed_cfg_records(dsb, sb_bytes, out, 2);
+}
+
+/* Dormant exact mask15, four-page LZ4 record; no checked mount caller. */
+int z_erofs_parse_mixed_cfg_records_16k(const struct erofs_super_block *dsb,
+				   size_t sb_bytes,
+				   struct z_erofs_mixed_cfgs *out)
+{
+	return __z_erofs_parse_mixed_cfg_records(dsb, sb_bytes, out, 4);
 }
