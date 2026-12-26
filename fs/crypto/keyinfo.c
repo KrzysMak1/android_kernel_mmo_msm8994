@@ -15,6 +15,7 @@
 #include <crypto/sha.h>
 #include "fscrypt_private.h"
 #ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+#include <linux/fscrypt.h>
 #include "local_owner.h"
 #endif
 
@@ -613,6 +614,28 @@ void fscrypt_local_discard_v2_inode(struct fscrypt_local_v2_prepared *prepared)
 	prepared->ci = NULL;
 	prepared->mk = NULL;
 }
+/*
+ * Consume a private preparation. The future caller must already have
+ * completed ordinary inode authorization and V2 policy selection.
+ * No filesystem or generic provider currently calls this helper.
+ */
+bool fscrypt_local_publish_prepared_v2_inode(struct inode *inode,
+				    struct fscrypt_local_v2_prepared *prepared)
+{
+	if (!prepared->ci)
+		return false;
+	if (!fscrypt_local_publish_inode_v2(inode, prepared->ci, prepared->mk)) {
+		fscrypt_local_discard_v2_inode(prepared);
+		return false;
+	}
+	/* The inode now owns ci; the embedded token owns its active ref. */
+	up_read(&prepared->mk->secret_sem);
+	fscrypt_local_master_key_put(prepared->mk);
+	prepared->ci = NULL;
+	prepared->mk = NULL;
+	return true;
+}
+
 #endif
 
 #endif
@@ -653,6 +676,10 @@ int fscrypt_drop_inode(struct inode *inode)
 	if (ci->ci_local_ref.mk) {
 		if (inode->i_state & I_DIRTY)
 			return 0;
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+		if (ci->ci_local_ref.mk->key_type == FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER)
+			return !READ_ONCE(ci->ci_local_ref.mk->v2_secret.size);
+#endif
 		return !READ_ONCE(ci->ci_local_ref.mk->secret.size);
 	}
 #endif
