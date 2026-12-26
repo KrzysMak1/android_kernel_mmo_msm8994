@@ -316,3 +316,15 @@ config EROFS_FS_MIXED_CODEC_SUBSETS
 	  single physical page, one compressed codec per inode, read-only
 	  and disabled cache constraints. No HEAD2 or compressed inline
 	  support is added. Existing pure loaders are unchanged.
+
+config EROFS_FS_MIXED_LZ4_8K_ADMISSION
+	bool "EROFS bounded mixed 8 KiB LZ4 physical clusters"
+	depends on EROFS_FS_MIXED_CODEC_ADMISSION && EROFS_FS_LZ4_8K_PCLUSTER
+	default n
+	help
+	  In an already selected mixed codec bitmap that includes LZ4,
+	  accept its qualified two-physical-page LZ4 profile. Other
+	  codecs and literal PLAIN remain one physical page. Read-only,
+	  disabled managed cache, one compressed codec per inode and
+	  foreground decoding constraints are unchanged. No HEAD2,
+	  compressed inline data or wider mixed clusters are admitted.

@@ -132,3 +132,16 @@ bool z_erofs_mixed_runtime_allowed(const struct z_erofs_mixed_cfgs *cfg,
 			return true;
 	return false;
 }
+
+/* Only the immutable LZ4 record may authorize a second physical page. */
+bool z_erofs_mixed_physical_blocks_allowed(const struct z_erofs_mixed_cfgs *cfg,
+					  unsigned int runtime,
+					  u64 blocks)
+{
+	if (!cfg || !z_erofs_mixed_runtime_allowed(cfg, runtime))
+		return false;
+	if (blocks == 1)
+		return true;
+	return blocks == 2 && runtime == Z_EROFS_COMPRESSION_LZ4 &&
+	       cfg->lz4_pcluster_blocks == 2;
+}

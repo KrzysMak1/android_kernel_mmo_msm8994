@@ -10,24 +10,32 @@
  * pinned, not-yet-published SB, its verified block 0 and its pure admission
  * checks. On any failure it must abort, never fall back to another format.
  * Only the checked installer may also publish available_compr_algs.
- * Neither entry point has a current mount caller.
+ * Only the checked installer has a current mount caller.
  */
 static int __erofs_prepare_mixed_config(struct super_block *sb,
 					struct erofs_super_block *dsb,
-					bool publish_mask)
+					bool publish_mask, bool lz4_8k)
 {
 	struct erofs_sb_info *sbi = EROFS_SB(sb);
 	struct z_erofs_mixed_cfgs cfg;
 	unsigned int mask;
 	int ret;
 
+#ifndef CONFIG_EROFS_FS_MIXED_LZ4_8K_ADMISSION
+	if (publish_mask && lz4_8k)
+		return -EOPNOTSUPP;
+#endif
 	if (READ_ONCE(sbi->mixed_cfg_ready) || sbi->sb_size != sizeof(*dsb) ||
 	    sbi->feature_compat != le32_to_cpu(dsb->feature_compat) ||
 	    sbi->feature_incompat != le32_to_cpu(dsb->feature_incompat) ||
 	    ((sbi->feature_compat & EROFS_FEATURE_COMPAT_XATTR_FILTER) &&
 	     !IS_ENABLED(CONFIG_EROFS_FS_SINGLE_CODEC_XATTR_FILTER)))
 		return -EOPNOTSUPP;
-	ret = z_erofs_parse_mixed_cfg_records(dsb,
+	if (lz4_8k)
+		ret = z_erofs_parse_mixed_cfg_records_8k(dsb,
+				EROFS_BLKSIZ - EROFS_SUPER_OFFSET, &cfg);
+	else
+		ret = z_erofs_parse_mixed_cfg_records(dsb,
 				EROFS_BLKSIZ - EROFS_SUPER_OFFSET, &cfg);
 	if (ret)
 		return ret;
@@ -68,8 +76,47 @@ static int __erofs_prepare_mixed_config(struct super_block *sb,
 int erofs_prepare_mixed_config(struct super_block *sb,
 			      struct erofs_super_block *dsb)
 {
-	return __erofs_prepare_mixed_config(sb, dsb, false);
+	return __erofs_prepare_mixed_config(sb, dsb, false, false);
 }
+
+/* Dormant private owner preparation: no checked installer/mount caller. */
+int erofs_prepare_mixed_config_8k(struct super_block *sb,
+			      struct erofs_super_block *dsb)
+{
+	return __erofs_prepare_mixed_config(sb, dsb, false, true);
+}
+
+#ifdef CONFIG_EROFS_FS_MIXED_LZ4_8K_ADMISSION
+/* The checked caller owns block 0. LZ4, if present, is its first record.
+ * This only selects the exact parser; all fields are checked there.
+ */
+static bool erofs_mixed_lz4_8k_selected(const struct erofs_super_block *dsb)
+{
+	const u8 *record = (const u8 *)dsb + sizeof(*dsb);
+	struct z_erofs_lz4_cfgs lz4;
+	__le16 len;
+
+	if (dsb->sb_extslots)
+		return false;
+	switch (le16_to_cpu(dsb->u1.available_compr_algs)) {
+	case 0x03:
+	case 0x05:
+	case 0x07:
+	case 0x09:
+	case 0x0b:
+	case 0x0d:
+	case 0x0f:
+		break;
+	default:
+		return false;
+	}
+	memcpy(&len, record, sizeof(len));
+	if (le16_to_cpu(len) != sizeof(lz4))
+		return false;
+	memcpy(&lz4, record + sizeof(len), sizeof(lz4));
+	return le16_to_cpu(lz4.max_pclusterblks) == 2;
+}
+#endif
 
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
 /* The future caller owns the still-unpublished SB and complete block 0. */
@@ -96,7 +143,14 @@ int erofs_install_checked_mixed_config(struct super_block *sb, void *block0)
 	ret = erofs_superblock_csum_verify(sb, block0);
 	if (ret)
 		return ret;
-	return __erofs_prepare_mixed_config(sb, dsb, true);
+#ifdef CONFIG_EROFS_FS_MIXED_LZ4_8K_ADMISSION
+	if (erofs_mixed_lz4_8k_selected(dsb)) {
+		if (!(sb->s_flags & MS_RDONLY))
+			return -EROFS;
+		return __erofs_prepare_mixed_config(sb, dsb, true, true);
+	}
+#endif
+	return __erofs_prepare_mixed_config(sb, dsb, true, false);
 }
 bool erofs_mixed_inode_span_valid(struct erofs_sb_info *sbi,
 				  erofs_nid_t nid, u64 bytes)
