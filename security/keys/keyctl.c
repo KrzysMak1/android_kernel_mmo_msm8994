@@ -26,6 +26,21 @@
 #include <asm/uaccess.h>
 #include "internal.h"
 
+/*
+ * The key type has consumed or copied the temporary payload by the time
+ * the syscall returns. Clear its owned input bytes before freeing it,
+ * keeping the original allocation-family handling for this kernel.
+ */
+static void keyctl_free_payload(void *payload, size_t plen, bool vm)
+{
+	if (payload && plen)
+		memzero_explicit(payload, plen);
+	if (vm)
+		vfree(payload);
+	else
+		kfree(payload);
+}
+
 static int key_get_type_from_user(char *type,
 				  const char __user *_type,
 				  unsigned len)
@@ -132,10 +147,7 @@ SYSCALL_DEFINE5(add_key, const char __user *, _type,
 
 	key_ref_put(keyring_ref);
  error3:
-	if (!vm)
-		kfree(payload);
-	else
-		vfree(payload);
+	keyctl_free_payload(payload, plen, vm);
  error2:
 	kfree(description);
  error:
@@ -350,7 +362,7 @@ long keyctl_update_key(key_serial_t id,
 
 	key_ref_put(key_ref);
 error2:
-	kfree(payload);
+	keyctl_free_payload(payload, plen, false);
 error:
 	return ret;
 }
@@ -1081,10 +1093,7 @@ long keyctl_instantiate_key_common(key_serial_t id,
 		keyctl_change_reqkey_auth(NULL);
 
 error2:
-	if (!vm)
-		kfree(payload);
-	else
-		vfree(payload);
+	keyctl_free_payload(payload, plen, vm);
 error:
 	return ret;
 }
