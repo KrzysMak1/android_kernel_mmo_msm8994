@@ -83,6 +83,19 @@ struct f2fs_xattr_entry {
 				sizeof(struct f2fs_xattr_header) -	\
 				sizeof(struct f2fs_xattr_entry))
 
+#if defined(CONFIG_F2FS_FS_ENCRYPTION) && defined(CONFIG_FS_ENCRYPTION_HKDF_V2)
+/* Dormant inline-only V2 context preparation; never writes the inode. */
+#define F2FS_V2_INLINE_CONTEXT_SIZE 40
+struct f2fs_inline_v2_context_plan {
+	u8 bytes[F2FS_INLINE_XATTR_ADDRS << 2] __aligned(4);
+	unsigned int used;
+};
+/* Caller pins inode/SB and holds inode_lock, cp_rwsem and i_sem. */
+int f2fs_prepare_inline_v2_context(struct inode *inode, const void *context,
+				  size_t context_len,
+				  struct f2fs_inline_v2_context_plan *plan);
+#endif
+
 /*
  * On-disk structure of f2fs_xattr
  * We use inline xattrs space + 1 block for xattr.
