@@ -107,6 +107,13 @@ int fscrypt_local_v2_remove_claim_locked(struct fscrypt_local_master_key *mk);
  */
 int fscrypt_local_remove_own_claim_v2(struct super_block *sb,
 				     const u8 *identifier, bool *files_busy);
+/*
+ * Private policy owner/own-claim snapshot only. Caller pins SB and inode
+ * and holds inode_lock. Mount write, empty-dir and context operations
+ * remain the future outer policy path's responsibility.
+ */
+int fscrypt_local_verify_v2_policy_owner(struct inode *inode,
+					const struct fscrypt_v2_policy *policy);
 /* Private privileged status snapshot only, not the user ioctl contract. */
 struct fscrypt_local_v2_status {
 	u32 status;

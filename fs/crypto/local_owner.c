@@ -1033,6 +1033,50 @@ int fscrypt_local_remove_own_claim_v2(struct super_block *sb,
 	return err;
 }
 /*
+ * Dormant narrower policy authority prerequisite. Do not select a
+ * provider or authorize a context mutation here. The future caller
+ * holds inode_lock, as the real policy setter does.
+ */
+int fscrypt_local_verify_v2_policy_owner(struct inode *inode,
+					const struct fscrypt_v2_policy *policy)
+{
+	struct super_block *sb = inode->i_sb;
+	struct fscrypt_local_keyring *keyring;
+	struct fscrypt_local_master_key *mk;
+	int err = -ENOKEY;
+
+	lockdep_assert_held(&inode->i_mutex);
+	if (!capable(CAP_SYS_ADMIN) || !inode_owner_or_capable(inode))
+		return -EACCES;
+	if (!sb->s_cop || !fscrypt_v2_default_policy_valid(policy))
+		return -EINVAL;
+	if (!S_ISDIR(inode->i_mode))
+		return -ENOTDIR;
+	if (IS_DEADDIR(inode))
+		return -ENOENT;
+	keyring = smp_load_acquire(&sb->s_local_master_keys);
+	if (!keyring)
+		return -ENOKEY;
+	mk = fscrypt_local_find_v2(keyring, policy->master_key_identifier);
+	if (!mk)
+		return -ENOKEY;
+
+	/*
+	 * Own-claim and present-secret snapshot only, under secret_sem.
+	 * Do not wait on lifecycle_mutex while holding inode_lock: removal
+	 * retains lifecycle_mutex through ordinary sync/eviction. Unlike
+	 * status, this helper does not inspect the active-anchor count.
+	 */
+	down_read(&mk->secret_sem);
+	if (mk->v2_secret.size && mk->v2_secret.hkdf.hmac_tfm &&
+	    fscrypt_local_v2_has_claim_locked(mk))
+		err = 0;
+	up_read(&mk->secret_sem);
+	fscrypt_local_master_key_put(mk);
+	return err;
+}
+
+/*
  * Private current-UID/status snapshot. Retain the stricter management
  * gate until the actual filesystem and user-facing LSM contract exists.
  * No table allocation, provider change, or user ioctl is performed here.
