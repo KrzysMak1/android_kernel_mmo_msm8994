@@ -268,3 +268,13 @@ config EROFS_FS_MIXED_CODEC_CONFIG_HELPER
 	  No mount, mapping, decompressor or filesystem caller uses it yet.
 	  Existing pure codec loaders, image admission and defaults remain
 	  unchanged.
+
+config EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	bool "EROFS mixed codec inode identity groundwork"
+	depends on EROFS_FS_MIXED_CODEC_CONFIG_HELPER
+	default n
+	help
+	  Build an isolated per-inode HEAD1 and literal PLAIN identity
+	  helper for bounded mixed codec configurations. No mount, map,
+	  caller, decoder or read path uses it yet. HEAD2 and dual compressed
+	  codecs within one file are not selected.
