@@ -431,6 +431,66 @@ int fscrypt_get_master_key_status_v1(struct super_block *sb, const u8 *descripto
 
 
 /*
+ * Private typed provisioning payload contract. V1 retains its old
+ * block-multiple raw length, V2 accepts ordinary raw lengths 16..64.
+ * The current registered type still instantiates descriptor payloads
+ * only; recognizing the V2 layout here does not admit it to a keyring.
+ */
+static int fscrypt_validate_provisioning_payload(
+		const struct fscrypt_provisioning_key_payload *input,
+		size_t len, u32 type, size_t *raw_size)
+{
+	size_t size;
+
+	if (!input || len < sizeof(*input) + FS_CRYPTO_BLOCK_SIZE ||
+	    len > sizeof(*input) + FS_MAX_KEY_SIZE ||
+	    input->type != type || input->__reserved)
+		return -EINVAL;
+	size = len - sizeof(*input);
+	switch (type) {
+	case FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR:
+		if (size % FS_CRYPTO_BLOCK_SIZE)
+			return -EINVAL;
+		break;
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+	case FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER:
+		if (size < FSCRYPT_V2_MIN_RAW_KEY_SIZE)
+			return -EINVAL;
+		break;
+#endif
+	default:
+		return -EINVAL;
+	}
+	*raw_size = size;
+	return 0;
+}
+
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+/* Dormant ordinary raw V2 preparse check only, no type registration. */
+int fscrypt_validate_v2_provisioning_payload(const void *payload, size_t len)
+{
+	size_t raw_size;
+
+	return fscrypt_validate_provisioning_payload(payload, len,
+					FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER,
+					&raw_size);
+}
+#endif
+
+static int fscrypt_copy_provisioning_payload(
+		const struct fscrypt_provisioning_key_payload *payload,
+		size_t len, u32 type, struct fscrypt_key *secret)
+{
+	size_t size;
+
+	if (fscrypt_validate_provisioning_payload(payload, len, type, &size))
+		return -EKEYREJECTED;
+	secret->size = size;
+	memcpy(secret->raw, payload->raw, size);
+	return 0;
+}
+
+/*
  * Dormant v1 provisioning-key owner, from Linux v5.10's fscrypt keyring.
  * This payload matches Android's fixed 8-byte provisioning header.
  * Registering the type is deliberately a separate integration step.
@@ -443,14 +503,10 @@ static int fscrypt_provisioning_v1_instantiate(struct key *key,
 	size_t size;
 	int err;
 
-	if (!input || prep->datalen < sizeof(*input) + FS_CRYPTO_BLOCK_SIZE ||
-	    prep->datalen > sizeof(*input) + FS_MAX_KEY_SIZE ||
-	    input->type != FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR ||
-	    input->__reserved)
-		return -EINVAL;
-	size = prep->datalen - sizeof(*input);
-	if (size % FS_CRYPTO_BLOCK_SIZE)
-		return -EINVAL;
+	err = fscrypt_validate_provisioning_payload(input, prep->datalen,
+					FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR, &size);
+	if (err)
+		return err;
 
 	err = key_payload_reserve(key, prep->datalen);
 	if (err)
@@ -483,8 +539,8 @@ static struct key_type key_type_fscrypt_provisioning_v1 = {
  * secret and must erase it before returning, including incomplete copies.
  * This helper is not exported. Current generic caller remains unchanged.
  */
-static int fscrypt_copy_provisioning_key_v1(u32 key_id,
-					  struct fscrypt_key *secret)
+static int fscrypt_copy_provisioning_key_typed(u32 key_id, u32 type,
+					     struct fscrypt_key *secret)
 {
 	const struct fscrypt_provisioning_key_payload *payload;
 	key_ref_t ref;
@@ -508,21 +564,44 @@ static int fscrypt_copy_provisioning_key_v1(u32 key_id,
 	if (key->type != &key_type_fscrypt_provisioning_v1)
 		goto out_unlock;
 	payload = key->payload.data;
-	if (!payload || key->datalen < sizeof(*payload) + FS_CRYPTO_BLOCK_SIZE ||
-	    key->datalen > sizeof(*payload) + FS_MAX_KEY_SIZE ||
-	    payload->type != FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR ||
-	    payload->__reserved)
-		goto out_unlock;
-	secret->size = key->datalen - sizeof(*payload);
-	if (secret->size % FS_CRYPTO_BLOCK_SIZE)
-		goto out_unlock;
-	memcpy(secret->raw, payload->raw, secret->size);
-	err = 0;
+	err = fscrypt_copy_provisioning_payload(payload, key->datalen, type,
+					       secret);
 out_unlock:
 	up_read(&key->sem);
 	key_ref_put(ref);
 	return err;
 }
+
+static int fscrypt_copy_provisioning_key_v1(u32 key_id,
+					  struct fscrypt_key *secret)
+{
+	return fscrypt_copy_provisioning_key_typed(key_id,
+					FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR,
+					secret);
+}
+
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+/*
+ * Dormant typed serial-to-private-secret preparation only. This cannot
+ * succeed with today's descriptor-only key registration. A future
+ * authorized integration must extend that single type coherently.
+ * The same current SEARCH/key LSM and strict privilege checks run.
+ * Caller owns zero-initialized V2 secret and any successful HKDF result.
+ */
+int fscrypt_prepare_v2_provisioning_key(u32 key_id,
+				       struct fscrypt_v2_secret *secret)
+{
+	struct fscrypt_key raw = { };
+	int err;
+
+	err = fscrypt_copy_provisioning_key_typed(key_id,
+					FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER, &raw);
+	if (!err)
+		err = fscrypt_init_v2_secret(secret, &raw);
+	memzero_explicit(&raw, sizeof(raw));
+	return err;
+}
+#endif
 
 int fscrypt_add_master_key_v1_by_id(struct super_block *sb,
 				   const u8 *descriptor, u32 key_id)
