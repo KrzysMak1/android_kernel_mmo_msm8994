@@ -267,6 +267,10 @@ struct fscrypt_v2_derived_key {
 /* Caller owns a zero-initialized secret and a mutable private raw input. */
 int fscrypt_init_v2_secret(struct fscrypt_v2_secret *secret,
 			  struct fscrypt_key *raw);
+/* Dormant V2 typed provisioning checks; current registered type is V1. */
+int fscrypt_validate_v2_provisioning_payload(const void *payload, size_t len);
+int fscrypt_prepare_v2_provisioning_key(u32 key_id,
+				       struct fscrypt_v2_secret *secret);
 void fscrypt_destroy_v2_secret(struct fscrypt_v2_secret *secret);
 /* Default per-file nonce only; caller holds active secret ownership. */
 int fscrypt_derive_v2_per_file_key(const struct fscrypt_v2_secret *secret,
