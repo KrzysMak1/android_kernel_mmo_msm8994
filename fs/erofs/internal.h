@@ -107,6 +107,8 @@ struct erofs_sb_info {
 
 	/* current strategy of how to use managed cache */
 	unsigned char cache_strategy;
+	/* Private pure stream runtime authority; zero for every current mount. */
+	u8 pure_stream_8k_runtime;
 
 	/* pseudo inode to manage cached pages */
 	struct inode *managed_cache;

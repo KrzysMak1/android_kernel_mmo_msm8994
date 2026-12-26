@@ -37,6 +37,23 @@ static inline u8 z_erofs_pure_runtime_format(struct erofs_sb_info *sbi,
 	return lz4_identity;
 }
 
+/* Private two-page policy is distinct from disk compression records and LZ4. */
+static inline bool z_erofs_pure_stream_8k(struct erofs_sb_info *sbi)
+{
+	return sbi->pure_stream_8k_runtime && erofs_sb_uses_single_codec(sbi) &&
+	       sbi->pure_stream_8k_runtime == z_erofs_pure_runtime_format(sbi, true, 0);
+}
+
+static inline bool z_erofs_pure_stream_8k_blocks(struct erofs_sb_info *sbi,
+						 unsigned int runtime, unsigned int blocks)
+{
+	return z_erofs_pure_stream_8k(sbi) &&
+	       ((runtime == Z_EROFS_COMPRESSION_SHIFTED && blocks == 1) ||
+		(runtime == sbi->pure_stream_8k_runtime && (blocks == 1 || blocks == 2)));
+}
+
+int erofs_prepare_pure_stream_8k(struct super_block *sb, u8 runtime);
+
 #endif
 
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER

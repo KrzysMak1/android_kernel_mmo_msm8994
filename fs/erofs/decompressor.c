@@ -454,6 +454,42 @@ int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 	} else if (rq->pageofs_in) {
 		return -EOPNOTSUPP;
 	}
+	/* Private pure stream owner; current mounts never supply this policy. */
+	if (z_erofs_pure_stream_8k(EROFS_SB(rq->sb))) {
+		unsigned int i, j, nr;
+
+		if (rq->metadata_input || rq->inplace_io || !PAGE_ALIGNED(rq->inputsize) ||
+		    !z_erofs_pure_stream_8k_blocks(EROFS_SB(rq->sb), rq->alg,
+						rq->inputsize >> PAGE_SHIFT) ||
+		    !rq->in || !rq->out || !rq->outputsize || rq->pageofs_out >= PAGE_SIZE ||
+		    rq->outputsize > (8U << 20) - rq->pageofs_out ||
+		    (rq->alg == Z_EROFS_COMPRESSION_SHIFTED && rq->outputsize > PAGE_SIZE))
+			return -EOPNOTSUPP;
+		nr = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+		for (i = 0; i < rq->inputsize >> PAGE_SHIFT; ++i) {
+			if (!rq->in[i])
+				return -EOPNOTSUPP;
+			for (j = 0; j < nr; ++j)
+				if (rq->out[j] == rq->in[i])
+					return -EOPNOTSUPP;
+		}
+		if (rq->inputsize == 2 * PAGE_SIZE) {
+#ifdef CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE
+			if (rq->alg == Z_EROFS_COMPRESSION_DEFLATE_RUNTIME)
+				return ctx ? z_erofs_deflate_decompress_8k(rq, ctx->workspace,
+								ctx->scratch) : -EOPNOTSUPP;
+#endif
+#ifdef CONFIG_EROFS_FS_ZIP_MICROLZMA_WORKSPACE
+			if (rq->alg == Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME)
+				return microlzma ? z_erofs_microlzma_decompress_8k(rq, microlzma) : -EOPNOTSUPP;
+#endif
+#ifdef CONFIG_EROFS_FS_ZIP_ZSTD_WORKSPACE
+			if (rq->alg == Z_EROFS_COMPRESSION_ZSTD_RUNTIME)
+				return zstd ? z_erofs_zstd_decompress_8k(rq, zstd) : -EOPNOTSUPP;
+#endif
+			return -EOPNOTSUPP;
+		}
+	}
 	/* Multi-block compressed input has separate reserved pages. */
 	if (rq->inputsize > PAGE_SIZE &&
 	    (rq->alg != Z_EROFS_COMPRESSION_LZ4 || rq->inplace_io ||
