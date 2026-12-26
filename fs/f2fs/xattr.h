@@ -87,6 +87,8 @@ struct f2fs_xattr_entry {
 /* Dormant inline-only V2 context preparation; never writes the inode. */
 #define F2FS_V2_INLINE_CONTEXT_SIZE 40
 struct f2fs_inline_v2_context_plan {
+	struct inode *owner;
+	u8 before[F2FS_INLINE_XATTR_ADDRS << 2] __aligned(4);
 	u8 bytes[F2FS_INLINE_XATTR_ADDRS << 2] __aligned(4);
 	unsigned int used;
 };
@@ -94,6 +96,10 @@ struct f2fs_inline_v2_context_plan {
 int f2fs_prepare_inline_v2_context(struct inode *inode, const void *context,
 				  size_t context_len,
 				  struct f2fs_inline_v2_context_plan *plan);
+/* Caller owns the existing pinned locked node page, after writeback wait.
+ * Read-only before/after witness, does not commit or authorize a write. */
+int f2fs_revalidate_inline_v2_context(struct inode *inode, struct page *page,
+			 const struct f2fs_inline_v2_context_plan *plan);
 #endif
 
 /*
