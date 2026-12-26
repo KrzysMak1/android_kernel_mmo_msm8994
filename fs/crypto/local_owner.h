@@ -65,6 +65,9 @@ struct fscrypt_local_master_key *
 fscrypt_local_find_v1(struct fscrypt_local_keyring *keyring, const u8 *descriptor);
 void fscrypt_local_master_key_put(struct fscrypt_local_master_key *mk);
 
+/* Internal dormant cipher route; no current filesystem caller. */
+int fscrypt_local_get_encryption_info_v1(struct inode *inode);
+
 /*
  * Caller holds a structural ref and the owner's secret read semaphore,
  * and owns the fully prepared, unpublished actual ci. On success the
