@@ -3038,6 +3038,74 @@ int dquot_get_dqblk_checked(struct super_block *sb, struct kqid qid,
 }
 EXPORT_SYMBOL_GPL(dquot_get_dqblk_checked);
 
+/*
+ * Read-only quota observation for an already active VFS-v1 system-file
+ * project provider. The filesystem caller retains its lifecycle owner.
+ * Never call dqget/dqput: an inactive record can otherwise be instantiated
+ * or written from a nominally read-only statfs path.
+ *
+ * The quota I/O mutex serializes disk reads with acquisition, commit and
+ * release. An active cached record is authoritative (including reserved
+ * space); copy it with the native data/list lock order and without retaining
+ * any reference. If not active, read VFS-v1 into a private, unhashed dquot
+ * using only the format read callback, which does not commit the record.
+ */
+int dquot_read_project_snapshot(struct super_block *sb, kprojid_t projid,
+				struct mem_dqblk *snapshot)
+{
+	struct quota_info *dqopt = sb_dqopt(sb);
+	struct kqid qid = make_kqid_projid(projid);
+	struct dquot scratch = { .dq_sb = sb, .dq_id = qid };
+	struct dquot *cached;
+	struct mem_dqblk result;
+	bool active = false;
+	int ret = 0;
+
+	if (!snapshot || !sb->dq_op || !sb->dq_op->get_projid ||
+	    from_kqid(&init_user_ns, qid) == (qid_t)-1)
+		return -EINVAL;
+	mutex_lock(&dqopt->dqonoff_mutex);
+	if (!sb_has_quota_active(sb, PRJQUOTA) ||
+	    !(dqopt->flags & DQUOT_QUOTA_SYS_FILE) ||
+	    !dqopt->files[PRJQUOTA] ||
+	    !dqopt->info[PRJQUOTA].dqi_format ||
+	    dqopt->info[PRJQUOTA].dqi_fmt_id != QFMT_VFS_V1 ||
+	    !dqopt->info[PRJQUOTA].dqi_priv ||
+	    !dqopt->ops[PRJQUOTA] || !dqopt->ops[PRJQUOTA]->read_dqblk) {
+		ret = -ESRCH;
+		goto out_onoff;
+	}
+
+	mutex_lock(&dqopt->dqio_mutex);
+	spin_lock(&dq_data_lock);
+	spin_lock(&dq_list_lock);
+	cached = find_dquot(hashfn(sb, qid), sb, qid);
+	if (cached && test_bit(DQ_ACTIVE_B, &cached->dq_flags)) {
+		result = cached->dq_dqb;
+		active = true;
+	} else if (cached && test_bit(DQ_MOD_B, &cached->dq_flags)) {
+		/* Do not substitute disk data for uncommitted cached limits. */
+		ret = -EAGAIN;
+	}
+	spin_unlock(&dq_list_lock);
+	spin_unlock(&dq_data_lock);
+	if (!ret && !active) {
+		ret = dqopt->ops[PRJQUOTA]->read_dqblk(&scratch);
+		if (ret >= 0) {
+			result = scratch.dq_dqb;
+			ret = 0;
+		}
+	}
+	mutex_unlock(&dqopt->dqio_mutex);
+	if (!ret)
+		*snapshot = result;
+out_onoff:
+	mutex_unlock(&dqopt->dqonoff_mutex);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dquot_read_project_snapshot);
+
+
 
 #define VFS_FS_DQ_MASK \
 	(FS_DQ_BCOUNT | FS_DQ_BSOFT | FS_DQ_BHARD | \

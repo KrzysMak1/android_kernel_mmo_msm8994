@@ -717,6 +717,105 @@ out_logged:
 	f2fs_put_page(logged, 1);
 	return ret;
 }
+
+/* Observe an ordinary checkpoint inode without taking a VFS inode reference.
+ * Release the physical META page before reading its NAT owner. Neither
+ * observation instantiates an inode or creates a live NAT cache entry.
+ */
+static int f2fs_hidden_por_warm_node_owner(struct f2fs_sb_info *sbi,
+						block_t addr, nid_t *owner)
+{
+	struct node_info ni;
+	struct page *page;
+	nid_t nid;
+	int ret = -EIO;
+
+	if (!f2fs_por_checkpoint_block(sbi, addr, true, true))
+		return -EINVAL;
+	page = f2fs_read_quiet_checkpoint_page(sbi, addr, false);
+	if (IS_ERR(page)) {
+		f2fs_wait_bio_lifetime(sbi);
+		return PTR_ERR(page);
+	}
+	nid = nid_of_node(page);
+	if (IS_INODE(page) && !ofs_of_node(page) &&
+	    nid == ino_of_node(page) && nid > F2FS_ROOT_INO(sbi) &&
+	    nid != F2FS_NODE_INO(sbi) && nid != F2FS_META_INO(sbi) &&
+	    !check_nid_range(sbi, nid) && !f2fs_is_hidden_quota_inode(sbi, nid) &&
+	    !is_recoverable_dnode(page) &&
+	    f2fs_por_plain_direct_inode(sbi, F2FS_INODE(page)))
+		ret = 0;
+	f2fs_put_page(page, 1);
+	f2fs_wait_bio_lifetime(sbi);
+	if (ret)
+		return ret;
+	/* No clean physical MAIN alias is handed to the future writer. */
+	ret = invalidate_inode_pages2_range(META_MAPPING(sbi), addr, addr);
+	if (ret)
+		return ret;
+	page = find_get_page(META_MAPPING(sbi), addr);
+	if (page) {
+		put_page(page);
+		return -EBUSY;
+	}
+	ret = f2fs_get_por_checkpoint_node_info(sbi, nid, &ni);
+	f2fs_wait_bio_lifetime(sbi);
+	if (ret)
+		return ret;
+	if (ni.nid != nid || ni.ino != nid || ni.blk_addr != addr ||
+	    f2fs_cp_error(sbi))
+		return -EIO;
+	*owner = nid;
+	return 0;
+}
+
+/* Additional identity evidence for the current geometrical witness.
+ * This does not prove that future checkpoint producers retain either
+ * inode, nor grant custody of a page, inode or allocator reservation.
+ */
+int f2fs_hidden_por_check_warm_node_owners_locked(struct f2fs_sb_info *sbi,
+			      const struct f2fs_hidden_por_warm_ssa_snapshot *snapshot)
+{
+	struct curseg_info *curseg;
+	nid_t old_owner, retained_owner, summary_owner;
+	unsigned int off;
+	int ret;
+
+	ret = f2fs_hidden_por_check_warm_switch_locked(sbi, snapshot);
+	if (ret)
+		return ret;
+	ret = f2fs_hidden_por_warm_node_owner(sbi, snapshot->old_node, &old_owner);
+	if (ret)
+		return ret;
+	ret = f2fs_hidden_por_warm_node_owner(sbi, snapshot->retained, &retained_owner);
+	if (ret)
+		return ret;
+	if (old_owner == retained_owner)
+		return -EIO;
+
+	/* The warm summary was reconstructed from real current node pages.
+	 * Compare only its NID, not version/offset (node reconstruction does
+	 * not establish those fields). Revalidate the exact reservation and
+	 * SSA after dropping this native current-summary lock.
+	 */
+	curseg = CURSEG_I(sbi, CURSEG_WARM_NODE);
+	off = GET_BLKOFF_FROM_SEG0(sbi, snapshot->retained);
+	mutex_lock(&curseg->curseg_mutex);
+	if (!curseg->sum_blk || curseg->segno != snapshot->source_segno ||
+	    curseg->next_blkoff != snapshot->source_blkoff ||
+	    off >= curseg->next_blkoff || off >= ENTRIES_IN_SUM ||
+	    GET_SUM_TYPE(&curseg->sum_blk->footer) != SUM_TYPE_NODE) {
+		mutex_unlock(&curseg->curseg_mutex);
+		return -EIO;
+	}
+	summary_owner = le32_to_cpu(curseg->sum_blk->entries[off].nid);
+	mutex_unlock(&curseg->curseg_mutex);
+	if (summary_owner != retained_owner)
+		return -EIO;
+	f2fs_wait_bio_lifetime(sbi);
+	return f2fs_hidden_por_check_warm_switch_locked(sbi, snapshot);
+}
+
 #endif
 
 bool f2fs_hidden_por_cache_clean(struct f2fs_sb_info *sbi)
@@ -737,12 +836,19 @@ bool f2fs_hidden_por_cache_clean(struct f2fs_sb_info *sbi)
 /* The deferred controller is allocated before the scan, but has no task.
  * Inspect genuine queues under their lock; never issue or drop a command.
  */
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+bool f2fs_hidden_por_discard_idle(struct f2fs_sb_info *sbi)
+#else
 static bool f2fs_hidden_por_discard_idle(struct f2fs_sb_info *sbi)
+#endif
 {
 	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
 	bool idle;
 	int i;
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+	lockdep_assert_held(&sbi->cp_mutex);
+#endif
 	if (!dcc || dcc->f2fs_issue_discard ||
 			!ACCESS_ONCE(dcc->transition_paused) ||
 			!mutex_trylock(&dcc->cmd_lock))

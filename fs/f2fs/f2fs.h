@@ -1074,6 +1074,29 @@ enum f2fs_hidden_mount_phase {
 };
 #endif
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+/* Unpublished initial owner only; protected by dirty seglist_lock. */
+struct f2fs_hidden_por_warm_reservation {
+	unsigned int source_segno;
+	unsigned int destination_segno;
+	unsigned int source_blkoff;
+	bool active;
+};
+
+/* Caller-owned snapshot; no page or allocation ownership is transferred. */
+struct f2fs_hidden_por_warm_ssa_snapshot {
+	unsigned long long cp_version;
+	int cp_pack;
+	block_t old_node;
+	block_t retained;
+	block_t ssa_blkaddr;
+	unsigned int source_segno;
+	unsigned int source_blkoff;
+	unsigned int destination_segno;
+	struct f2fs_summary_block persisted;
+};
+#endif
+
 struct f2fs_sb_info {
 	struct super_block *sb;			/* pointer to VFS super block */
 	struct proc_dir_entry *s_proc;		/* proc entry */
@@ -1255,6 +1278,9 @@ struct f2fs_sb_info {
 	/* Rendezvous actual node/meta writepage owners at terminal detach. */
 	struct rw_semaphore hidden_terminal_write_sem;
 	struct inode *hidden_mount_quota_inode[MAXQUOTAS];
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+	struct f2fs_hidden_por_warm_reservation hidden_por_warm;
+#endif
 #endif
 	/* Additive dirty-page count for the validated hidden system files. */
 	atomic_t hidden_quota_dirty_pages;
@@ -3441,6 +3467,20 @@ void clear_prefree_segments(struct f2fs_sb_info *sbi, struct cp_control *cpc);
 void release_discard_addrs(struct f2fs_sb_info *sbi);
 int npages_for_summary_flush(struct f2fs_sb_info *sbi, bool for_ra);
 void allocate_new_segments(struct f2fs_sb_info *sbi);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+int f2fs_hidden_por_reserve_warm_locked(struct f2fs_sb_info *sbi,
+					block_t logged, block_t tail);
+int f2fs_hidden_por_check_warm_handoff_locked(struct f2fs_sb_info *sbi,
+				   block_t old_node, block_t *retained);
+int f2fs_hidden_por_read_warm_ssa_locked(struct f2fs_sb_info *sbi,
+				block_t old_node,
+				struct f2fs_hidden_por_warm_ssa_snapshot *snapshot);
+int f2fs_hidden_por_check_warm_switch_locked(struct f2fs_sb_info *sbi,
+				const struct f2fs_hidden_por_warm_ssa_snapshot *snapshot);
+int f2fs_hidden_por_check_warm_node_owners_locked(struct f2fs_sb_info *sbi,
+			      const struct f2fs_hidden_por_warm_ssa_snapshot *snapshot);
+int f2fs_hidden_por_cancel_warm_locked(struct f2fs_sb_info *sbi);
+#endif
 int f2fs_trim_fs(struct f2fs_sb_info *sbi, struct fstrim_range *range);
 bool exist_trim_candidates(struct f2fs_sb_info *sbi, struct cp_control *cpc);
 struct page *get_sum_page(struct f2fs_sb_info *sbi, unsigned int segno);
@@ -3493,6 +3533,8 @@ struct page *get_tmp_page(struct f2fs_sb_info *sbi, pgoff_t index);
 struct page *f2fs_get_summary_page(struct f2fs_sb_info *sbi, pgoff_t index,
 						bool is_meta);
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+struct page *f2fs_read_quiet_checkpoint_page(struct f2fs_sb_info *sbi,
+						block_t blkaddr, bool is_meta);
 bool f2fs_valid_quiet_hidden_quota_node(struct f2fs_sb_info *sbi,
 						nid_t nid, const struct f2fs_node *node);
 int f2fs_verify_quiet_checkpoint_locked(struct f2fs_sb_info *sbi,
@@ -3597,6 +3639,9 @@ void build_gc_manager(struct f2fs_sb_info *sbi);
 int recover_fsync_data(struct f2fs_sb_info *sbi, bool check_only);
 #ifdef CONFIG_QUOTA
 bool f2fs_hidden_por_cache_clean(struct f2fs_sb_info *sbi);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+bool f2fs_hidden_por_discard_idle(struct f2fs_sb_info *sbi);
+#endif
 enum f2fs_hidden_por_result {
 	F2FS_HIDDEN_POR_CLEAN = 0,
 	F2FS_HIDDEN_POR_REPLAY_REQUIRED,

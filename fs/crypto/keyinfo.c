@@ -14,6 +14,9 @@
 #include <crypto/aes.h>
 #include <crypto/sha.h>
 #include "fscrypt_private.h"
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+#include "local_owner.h"
+#endif
 
 static struct crypto_shash *essiv_hash_tfm;
 
@@ -193,6 +196,9 @@ static void put_crypt_info(struct fscrypt_info *ci)
 #ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
 	fscrypt_put_master_key(ci);
 #endif
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+	fscrypt_local_unlink_inode(&ci->ci_local_ref);
+#endif
 	kmem_cache_free(fscrypt_info_cachep, ci);
 }
 
@@ -262,7 +268,12 @@ void __exit fscrypt_essiv_cleanup(void)
 	crypto_free_shash(essiv_hash_tfm);
 }
 
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+static int fscrypt_get_encryption_info_provider(struct inode *inode,
+					       bool local_owner)
+#else
 int fscrypt_get_encryption_info(struct inode *inode)
+#endif
 {
 	struct fscrypt_info *crypt_info;
 	struct fscrypt_context ctx;
@@ -274,6 +285,10 @@ int fscrypt_get_encryption_info(struct inode *inode)
 #ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
 	struct key *master_key = NULL;
 	struct fscrypt_master_key *mk;
+#endif
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+	struct fscrypt_local_keyring *local_keyring;
+	struct fscrypt_local_master_key *local_mk = NULL;
 #endif
 
 	if (inode->i_crypt_info)
@@ -319,6 +334,9 @@ int fscrypt_get_encryption_info(struct inode *inode)
 	crypt_info->ci_inode = inode;
 	crypt_info->ci_eviction_epoch = 0;
 #endif
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+	fscrypt_local_inode_ref_init(&crypt_info->ci_local_ref);
+#endif
 	memcpy(crypt_info->ci_master_key, ctx.master_key_descriptor,
 				sizeof(crypt_info->ci_master_key));
 
@@ -335,6 +353,32 @@ int fscrypt_get_encryption_info(struct inode *inode)
 	if (!raw_key)
 		goto out;
 
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+	if (local_owner) {
+		/*
+		 * Dormant typed route: caller already pins the mounted SB
+		 * and has the future selected filesystem authorization
+		 * contract. Never fall through to another provider.
+		 */
+		local_keyring = smp_load_acquire(&inode->i_sb->s_local_master_keys);
+		res = -ENOKEY;
+		if (!local_keyring)
+			goto out;
+		local_mk = fscrypt_local_find_v1(local_keyring,
+					       ctx.master_key_descriptor);
+		if (!local_mk)
+			goto out;
+		down_read(&local_mk->secret_sem);
+		if (local_mk->secret.size < keysize ||
+		    local_mk->secret.size > FS_MAX_KEY_SIZE ||
+		    local_mk->secret.size % AES_BLOCK_SIZE)
+			goto out;
+		res = derive_key_aes(ctx.nonce, &local_mk->secret, raw_key);
+		if (res)
+			goto out;
+		goto derived;
+	}
+#endif
 #ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
 	master_key = fscrypt_find_master_key(inode->i_sb,
 					    ctx.master_key_descriptor);
@@ -401,6 +445,12 @@ derived:
 			goto out;
 		}
 	}
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+	if (local_mk) {
+		if (fscrypt_local_publish_inode(inode, crypt_info, local_mk))
+			crypt_info = NULL;
+	} else
+#endif
 #ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
 	if (master_key) {
 		if (fscrypt_publish_master_key(inode, crypt_info, master_key))
@@ -410,6 +460,12 @@ derived:
 	if (cmpxchg(&inode->i_crypt_info, NULL, crypt_info) == NULL)
 		crypt_info = NULL;
 out:
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+	if (local_mk) {
+		up_read(&local_mk->secret_sem);
+		fscrypt_local_master_key_put(local_mk);
+	}
+#endif
 #ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
 	if (master_key) {
 		up_read(&mk->mk_secret_sem);
@@ -422,6 +478,24 @@ out:
 	kzfree(raw_key);
 	return res;
 }
+
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+int fscrypt_get_encryption_info(struct inode *inode)
+{
+	/* Existing provider and its key permissions remain selected. */
+	return fscrypt_get_encryption_info_provider(inode, false);
+}
+
+/*
+ * Internal only, no current filesystem caller. The local manager,
+ * cache eviction and selected ordinary file/LSM authorization contract
+ * must be fully integrated before this route can replace the existing one.
+ */
+int fscrypt_local_get_encryption_info_v1(struct inode *inode)
+{
+	return fscrypt_get_encryption_info_provider(inode, true);
+}
+#endif
 EXPORT_SYMBOL(fscrypt_get_encryption_info);
 
 void fscrypt_put_encryption_info(struct inode *inode, struct fscrypt_info *ci)
@@ -453,7 +527,16 @@ int fscrypt_drop_inode(struct inode *inode)
 	struct fscrypt_info *ci = READ_ONCE(inode->i_crypt_info);
 	struct fscrypt_master_key *mk;
 
-	if (!ci || !ci->ci_master_key_owner)
+	if (!ci)
+		return 0;
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+	if (ci->ci_local_ref.mk) {
+		if (inode->i_state & I_DIRTY)
+			return 0;
+		return !READ_ONCE(ci->ci_local_ref.mk->secret.size);
+	}
+#endif
+	if (!ci->ci_master_key_owner)
 		return 0;
 	mk = ci->ci_master_key_owner->payload.data;
 

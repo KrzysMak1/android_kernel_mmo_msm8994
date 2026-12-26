@@ -48,10 +48,16 @@ struct swap_info_struct;
 struct seq_file;
 struct fscrypt_info;
 struct fscrypt_operations;
+struct fscrypt_local_keyring;
 struct key;
 struct super_block;
 #ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
 extern void fscrypt_sb_free(struct super_block *sb);
+#endif
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+extern void fscrypt_local_sb_shutdown(struct super_block *sb);
+#else
+static inline void fscrypt_local_sb_shutdown(struct super_block *sb) {}
 #endif
 struct fsverity_info;
 struct fsverity_operations;
@@ -1315,6 +1321,9 @@ struct super_block {
 	const struct fscrypt_operations	*s_cop;
 #ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
 	struct key			*s_master_keys;
+#endif
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+	struct fscrypt_local_keyring	*s_local_master_keys;
 #endif
 #ifdef CONFIG_FS_VERITY
 	const struct fsverity_operations *s_vop;

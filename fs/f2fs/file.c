@@ -19,7 +19,7 @@
 #include <linux/compat.h>
 #include <linux/uaccess.h>
 #include <linux/mount.h>
-#include <linux/pagevec.h>
+#include <linux/radix-tree.h>
 #include <linux/random.h>
 #include <linux/aio.h>
 #include <linux/uuid.h>
@@ -343,31 +343,30 @@ unlock_quota:
 #endif
 }
 
-static pgoff_t __get_first_dirty_index(struct address_space *mapping,
-						pgoff_t pgofs, int whence)
+/* Match the per-index dirty tag used for delayed allocation in newer
+ * F2FS. In this radix-tree pagecache, serialize the tag lookup with the
+ * actual pagecache tag writers; an earlier dirty-page snapshot can age
+ * while writeback advances during a seek.
+ */
+static bool __seek_data_dirty(struct address_space *mapping, pgoff_t index)
 {
-	struct pagevec pvec;
-	int nr_pages;
+	unsigned long flags;
+	bool dirty;
 
-	if (whence != SEEK_DATA)
-		return 0;
-
-	/* find first dirty page index */
-	pagevec_init(&pvec, 0);
-	nr_pages = pagevec_lookup_tag(&pvec, mapping, &pgofs,
-					PAGECACHE_TAG_DIRTY, 1);
-	pgofs = nr_pages ? pvec.pages[0]->index : ULONG_MAX;
-	pagevec_release(&pvec);
-	return pgofs;
+	spin_lock_irqsave(&mapping->tree_lock, flags);
+	dirty = radix_tree_tag_get(&mapping->page_tree, index, PAGECACHE_TAG_DIRTY);
+	spin_unlock_irqrestore(&mapping->tree_lock, flags);
+	return dirty;
 }
 
-static bool __found_offset(block_t blkaddr, pgoff_t dirty, pgoff_t pgofs,
-							int whence)
+static bool __found_offset(struct address_space *mapping, block_t blkaddr,
+						pgoff_t pgofs, int whence)
 {
 	switch (whence) {
 	case SEEK_DATA:
-		if ((blkaddr == NEW_ADDR && dirty == pgofs) ||
-			(blkaddr != NEW_ADDR && blkaddr != NULL_ADDR))
+		if (blkaddr != NEW_ADDR && blkaddr != NULL_ADDR)
+			return true;
+		if (blkaddr == NEW_ADDR && __seek_data_dirty(mapping, pgofs))
 			return true;
 		break;
 	case SEEK_HOLE:
@@ -402,7 +401,7 @@ static loff_t f2fs_seek_block(struct file *file, loff_t offset, int whence)
 	struct inode *inode = file->f_mapping->host;
 	loff_t maxbytes = f2fs_max_file_bytes(inode);
 	struct dnode_of_data dn;
-	pgoff_t pgofs, end_offset, dirty;
+	pgoff_t pgofs, end_offset;
 	loff_t data_ofs = offset;
 	loff_t isize;
 	int err = 0;
@@ -421,8 +420,6 @@ static loff_t f2fs_seek_block(struct file *file, loff_t offset, int whence)
 	}
 
 	pgofs = (pgoff_t)(offset >> PAGE_SHIFT);
-
-	dirty = __get_first_dirty_index(inode->i_mapping, pgofs, whence);
 
 	for (; data_ofs < isize; data_ofs = (loff_t)pgofs << PAGE_SHIFT) {
 		set_new_dnode(&dn, inode, NULL, NULL, 0);
@@ -448,7 +445,7 @@ static loff_t f2fs_seek_block(struct file *file, loff_t offset, int whence)
 			block_t blkaddr;
 			blkaddr = datablock_addr(dn.inode, dn.node_page, dn.ofs_in_node);
 
-			if (__found_offset(blkaddr, dirty, pgofs, whence)) {
+			if (__found_offset(file->f_mapping, blkaddr, pgofs, whence)) {
 				f2fs_put_dnode(&dn);
 				goto found;
 			}
@@ -777,7 +774,14 @@ int f2fs_getattr(struct vfsmount *mnt,
 			 struct dentry *dentry, struct kstat *stat)
 {
 	struct inode *inode = d_inode(dentry);
+
 	generic_fillattr(inode, stat);
+
+	/* Report sectors occupied by inline file data or directory entries. */
+	if ((S_ISREG(inode->i_mode) && f2fs_has_inline_data(inode)) ||
+					f2fs_has_inline_dentry(inode))
+		stat->blocks += (stat->size + 511) >> 9;
+
 	return 0;
 }
 
