@@ -2997,11 +2997,11 @@ static inline size_t f2fs_max_inline_data(struct inode *inode)
 				      inode->i_mode, f2fs_has_inline_xattr(inode));
 }
 
+static inline unsigned int f2fs_direct_addrs(unsigned int words, bool xattr);
 static inline unsigned int addrs_per_inode(struct inode *inode)
 {
-	if (f2fs_has_inline_xattr(inode))
-		return CUR_ADDRS_PER_INODE(inode) - F2FS_INLINE_XATTR_ADDRS;
-	return CUR_ADDRS_PER_INODE(inode);
+	return f2fs_direct_addrs(get_extra_isize(inode),
+				f2fs_has_inline_xattr(inode));
 }
 
 /*
@@ -4159,6 +4159,19 @@ static inline int f2fs_inode_chksum_match_12b(struct f2fs_sb_info *sbi,
 	seed = f2fs_inode_chksum_seed(sbi, raw);
 	return f2fs_inode_chksum_raw(sbi, seed, node) ==
 		le32_to_cpu(ri->i_inode_checksum) ? 0 : -EIO;
+}
+
+/* Canonical direct-address capacity from already validated geometry.
+ * The caller owns validation/admission and byte-to-word conversion.
+ * Inline data and inline directory reserved space are separate.
+ */
+static inline unsigned int f2fs_direct_addrs(unsigned int words, bool xattr)
+{
+	unsigned int addrs = DEF_ADDRS_PER_INODE - words;
+
+	if (xattr)
+		addrs -= F2FS_INLINE_XATTR_ADDRS;
+	return addrs;
 }
 
 #endif
