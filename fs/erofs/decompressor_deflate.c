@@ -28,9 +28,14 @@ void z_erofs_deflate_context_exit(void)
 	deflate_workspace.scratch = NULL;
 }
 
+bool z_erofs_deflate_context_ready(void)
+{
+	return deflate_workspace.workspace != NULL;
+}
+
 struct z_erofs_deflate_ctx *z_erofs_deflate_context_get(void)
 {
-	if (!deflate_workspace.workspace)
+	if (!z_erofs_deflate_context_ready())
 		return NULL;
 	might_sleep();
 	mutex_lock(&deflate_workspace_mutex);

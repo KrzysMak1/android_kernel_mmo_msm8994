@@ -170,3 +170,13 @@ config EROFS_FS_ZIP_DEFLATE_WORKSPACE
 	  Prepare one serialized raw DEFLATE decoder context at filesystem
 	  subsystem initialization. No DEFLATE image is admitted by this
 	  option. The existing LZ4 and literal decoders remain unchanged.
+
+config EROFS_FS_ZIP_DEFLATE_SINGLE
+	bool "EROFS bounded single-page raw DEFLATE profile"
+	depends on EROFS_FS_ZIP_DEFLATE_WORKSPACE
+	default n
+	help
+	  Allow the qualified single-device 4 KiB raw DEFLATE compression
+	  profile with its exact compression configuration. Compressed input
+	  uses separate reserved pages and cannot use in-place I/O.
+	  Combined formats and other compression algorithms are not selected.

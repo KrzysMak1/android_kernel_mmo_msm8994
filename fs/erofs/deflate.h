@@ -21,11 +21,13 @@ struct z_erofs_deflate_ctx {
 };
 void z_erofs_deflate_context_init(void);
 void z_erofs_deflate_context_exit(void);
+bool z_erofs_deflate_context_ready(void);
 struct z_erofs_deflate_ctx *z_erofs_deflate_context_get(void);
 void z_erofs_deflate_context_put(struct z_erofs_deflate_ctx *ctx);
 #else
 static inline void z_erofs_deflate_context_init(void) {}
 static inline void z_erofs_deflate_context_exit(void) {}
+static inline bool z_erofs_deflate_context_ready(void) { return false; }
 static inline struct z_erofs_deflate_ctx *z_erofs_deflate_context_get(void)
 {
 	return NULL;

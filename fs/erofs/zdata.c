@@ -499,7 +499,8 @@ static int z_erofs_attach_page(struct z_erofs_collector *clt,
 	int ret;
 
 	/* give priority for inplaceio */
-	if (clt->pcl->pclusterpages == 1 &&
+	if (clt->pcl->algorithmformat != Z_EROFS_COMPRESSION_DEFLATE_RUNTIME &&
+	    clt->pcl->pclusterpages == 1 &&
 	    clt->mode >= COLLECT_PRIMARY_FOLLOWED &&
 	    type == Z_EROFS_PAGE_TYPE_EXCLUSIVE &&
 	    z_erofs_try_inplace_io(clt, page))
@@ -851,9 +852,14 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 	BUILD_BUG_ON((u64)Z_EROFS_VMAP_GLOBAL_PAGES * PAGE_SIZE >
 		     (UINT_MAX >> Z_EROFS_PCLUSTER_LENGTH_BIT));
 
-	/* Keep admission of the current LZ4 and literal profiles unchanged. */
+	/* Runtime IDs must agree with the selected superblock codec. */
 	if (map->m_algorithmformat != ((map->m_flags & EROFS_MAP_ZIPPED) ?
-		Z_EROFS_COMPRESSION_LZ4 : Z_EROFS_COMPRESSION_SHIFTED))
+	    (erofs_sb_is_deflate(EROFS_I_SB(inode)) ?
+	     Z_EROFS_COMPRESSION_DEFLATE_RUNTIME : Z_EROFS_COMPRESSION_LZ4) :
+	    Z_EROFS_COMPRESSION_SHIFTED))
+		return -EOPNOTSUPP;
+	if (erofs_sb_is_deflate(EROFS_I_SB(inode)) &&
+	    ((map->m_flags & EROFS_MAP_META) || map->m_plen != PAGE_SIZE))
 		return -EOPNOTSUPP;
 
 	if (!map->m_llen || map->m_llen > maxbytes - pageofs) {
