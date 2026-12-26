@@ -92,6 +92,7 @@ config EROFS_FS_SECURITY
 config EROFS_FS_ZIP
 	bool "EROFS Data Compression Support"
 	depends on EROFS_FS
+	select LZ4_FS_BOUNDED
 	select EROFS_FS_LEGACY_DONTALLOC
 	default y
 	help

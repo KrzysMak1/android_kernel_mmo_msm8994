@@ -7,7 +7,7 @@
 #include "microlzma.h"
 #include "zstd_workspace.h"
 #include <linux/module.h>
-#include "lz4-private/lz4.h"
+#include <linux/lz4-bounded.h>
 
 #ifndef LZ4_DISTANCE_MAX	/* history window size */
 #define LZ4_DISTANCE_MAX 65535	/* set to maximum value by default */
