@@ -702,7 +702,7 @@ static void write_orphan_inodes(struct f2fs_sb_info *sbi, block_t start_blk)
  * an actual cache eviction before the fresh checked metadata read.
  * Neither dirty cache invalidation nor a cached CRC comparison proves
  * that the new checkpoint reached its committed media address. */
-static struct page *f2fs_read_quiet_checkpoint_page(struct f2fs_sb_info *sbi,
+struct page *f2fs_read_quiet_checkpoint_page(struct f2fs_sb_info *sbi,
 						block_t blkaddr, bool is_meta)
 {
 	struct address_space *mapping = META_MAPPING(sbi);

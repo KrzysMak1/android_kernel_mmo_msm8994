@@ -2608,6 +2608,83 @@ unlock_dirty:
 	return ret;
 }
 
+/*
+ * Capture the source's actual persisted SSA page before any cursor or
+ * summary change. The live curseg summary is different evidence and is
+ * not substituted for the old disk bytes. Drop the locked META page
+ * before re-taking current/SIT locks in the second preflight.
+ *
+ * The snapshot is a caller-owned observation, not an SSA write permit.
+ * An eventual switch must revalidate it and acquire the actual page
+ * in native lock order under the unpublished transaction owner.
+ */
+int f2fs_hidden_por_read_warm_ssa_locked(struct f2fs_sb_info *sbi,
+				block_t old_node,
+				struct f2fs_hidden_por_warm_ssa_snapshot *snapshot)
+{
+	struct f2fs_hidden_por_warm_ssa_snapshot *saved;
+	struct page *page;
+	block_t witness, after, addr;
+	u64 sum;
+	int ret;
+
+	if (!snapshot || sbi->blocksize != F2FS_BLKSIZE ||
+	    PAGE_SIZE != F2FS_BLKSIZE ||
+	    sizeof(saved->persisted) != F2FS_BLKSIZE)
+		return -EINVAL;
+	ret = f2fs_hidden_por_check_warm_handoff_locked(sbi, old_node, &witness);
+	if (ret)
+		return ret;
+	sum = (u64)SM_I(sbi)->ssa_blkaddr + GET_SEGNO(sbi, witness);
+	if (sum > UINT_MAX || !is_valid_blkaddr(sbi, (block_t)sum, META_SSA))
+		return -EINVAL;
+	addr = (block_t)sum;
+	saved = kzalloc(sizeof(*saved), GFP_NOFS);
+	if (!saved)
+		return -ENOMEM;
+	saved->cp_version = cur_cp_version(F2FS_CKPT(sbi));
+	saved->cp_pack = sbi->cur_cp_pack;
+	saved->old_node = old_node;
+	saved->retained = witness;
+	saved->ssa_blkaddr = addr;
+	if (saved->cp_pack != 1 && saved->cp_pack != 2) {
+		ret = -EINVAL;
+		goto out;
+	}
+	f2fs_wait_bio_lifetime(sbi);
+	page = f2fs_read_quiet_checkpoint_page(sbi, addr, true);
+	if (IS_ERR(page)) {
+		ret = PTR_ERR(page);
+		goto out_wait;
+	}
+	if (!page_address(page) || !PageLocked(page) ||
+	    page->mapping != META_MAPPING(sbi) || page->index != addr ||
+	    !PageUptodate(page) || PageError(page) ||
+	    PageDirty(page) || PageWriteback(page))
+		ret = -EIO;
+	else {
+		memcpy(&saved->persisted, page_address(page), F2FS_BLKSIZE);
+		ret = 0;
+	}
+	f2fs_put_page(page, 1);
+out_wait:
+	f2fs_wait_bio_lifetime(sbi);
+	if (ret)
+		goto out;
+	ret = f2fs_hidden_por_check_warm_handoff_locked(sbi, old_node, &after);
+	if (ret)
+		goto out;
+	if (after != witness || saved->cp_version != cur_cp_version(F2FS_CKPT(sbi)) ||
+	    saved->cp_pack != sbi->cur_cp_pack) {
+		ret = -EIO;
+		goto out;
+	}
+	memcpy(snapshot, saved, sizeof(*saved));
+out:
+	kfree(saved);
+	return ret;
+}
+
 int f2fs_hidden_por_cancel_warm_locked(struct f2fs_sb_info *sbi)
 {
 	struct f2fs_hidden_por_warm_reservation *res = &sbi->hidden_por_warm;
