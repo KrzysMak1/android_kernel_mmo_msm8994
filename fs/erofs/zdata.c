@@ -7,6 +7,9 @@
 #include "deflate.h"
 #include "microlzma.h"
 #include "zstd_workspace.h"
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+#include "mixed_identity.h"
+#endif
 #include <linux/prefetch.h>
 
 #include <trace/events/erofs.h>
@@ -847,10 +850,12 @@ static bool should_alloc_managed_pages(struct z_erofs_decompress_frontend *fe,
  * and the logical extent by the existing global pagemap. Validate the
  * actual map and requested index before collecting any page.
  */
-static int z_erofs_legacy_map_index(struct inode *inode,
-				   const struct erofs_map_blocks *map,
-				   struct page *page, u64 pos,
-				   unsigned int *index)
+static int z_erofs_map_index_contract(struct inode *inode,
+				     const struct erofs_map_blocks *map,
+				     struct page *page, u64 pos,
+				     unsigned int *index,
+				     u8 expected_runtime,
+				     bool onepage_only)
 {
 	const u64 maxbytes = (u64)Z_EROFS_VMAP_GLOBAL_PAGES * PAGE_SIZE;
 	const unsigned int pageofs = map->m_la & ~PAGE_MASK;
@@ -861,17 +866,10 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 	BUILD_BUG_ON((u64)Z_EROFS_VMAP_GLOBAL_PAGES * PAGE_SIZE >
 		     (UINT_MAX >> Z_EROFS_PCLUSTER_LENGTH_BIT));
 
-	/* Runtime IDs must agree with the selected superblock codec. */
-	if (map->m_algorithmformat != ((map->m_flags & EROFS_MAP_ZIPPED) ?
-	    (erofs_sb_is_deflate(EROFS_I_SB(inode)) ?
-	     Z_EROFS_COMPRESSION_DEFLATE_RUNTIME :
-	     erofs_sb_is_microlzma(EROFS_I_SB(inode)) ?
-	     Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME :
-	     erofs_sb_is_zstd(EROFS_I_SB(inode)) ?
-	     Z_EROFS_COMPRESSION_ZSTD_RUNTIME : Z_EROFS_COMPRESSION_LZ4) :
-	    Z_EROFS_COMPRESSION_SHIFTED))
+	/* Runtime IDs must agree with the caller's validated codec policy. */
+	if (map->m_algorithmformat != expected_runtime)
 		return -EOPNOTSUPP;
-	if (erofs_sb_uses_single_codec(EROFS_I_SB(inode)) &&
+	if (onepage_only &&
 	    ((map->m_flags & EROFS_MAP_META) || map->m_plen != PAGE_SIZE))
 		return -EOPNOTSUPP;
 
@@ -926,6 +924,45 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 	*index = relative;
 	return 0;
 }
+
+static int z_erofs_legacy_map_index(struct inode *inode,
+				   const struct erofs_map_blocks *map,
+				   struct page *page, u64 pos,
+				   unsigned int *index)
+{
+	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
+
+	return z_erofs_map_index_contract(inode, map, page, pos, index,
+		z_erofs_pure_runtime_format(sbi,
+			!!(map->m_flags & EROFS_MAP_ZIPPED),
+			Z_EROFS_COMPRESSION_LZ4),
+		erofs_sb_uses_single_codec(sbi));
+}
+
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+/*
+ * Dormant one-page mixed collector contract. The resolved head and inode
+ * identity must be owned by a future map caller. No collection or page
+ * reference is created here; the existing pure path is unchanged.
+ */
+int z_erofs_mixed_map_index(struct inode *inode,
+			   const struct erofs_map_blocks *map,
+			   const struct z_erofs_mixed_inode_identity *identity,
+			   unsigned int headtype, struct page *page,
+			   u64 pos, unsigned int *index)
+{
+	u8 runtime;
+	int ret = z_erofs_mixed_resolved_runtime(identity, headtype, &runtime);
+
+	if (ret)
+		return ret;
+	if (!!(map->m_flags & EROFS_MAP_ZIPPED) !=
+	    (headtype == Z_EROFS_VLE_CLUSTER_TYPE_HEAD))
+		return -EOPNOTSUPP;
+	return z_erofs_map_index_contract(inode, map, page, pos, index,
+					 runtime, true);
+}
+#endif
 
 static int z_erofs_do_read_page(struct z_erofs_decompress_frontend *fe,
 				struct page *page, struct list_head *pagepool)

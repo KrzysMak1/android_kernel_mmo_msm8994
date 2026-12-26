@@ -17,6 +17,39 @@ enum {
 	Z_EROFS_COMPRESSION_RUNTIME_MAX
 };
 
+#ifdef CONFIG_EROFS_FS_ZIP
+/*
+ * The existing pure superblock codec policy. The mapper passes its
+ * validated inode LZ4 identity; the collector still requires LZ4 for
+ * non-single-codec superblocks, exactly as before.
+ */
+static inline u8 z_erofs_pure_runtime_format(struct erofs_sb_info *sbi,
+					    bool zipped, u8 lz4_identity)
+{
+	if (!zipped)
+		return Z_EROFS_COMPRESSION_SHIFTED;
+	if (erofs_sb_is_deflate(sbi))
+		return Z_EROFS_COMPRESSION_DEFLATE_RUNTIME;
+	if (erofs_sb_is_microlzma(sbi))
+		return Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME;
+	if (erofs_sb_is_zstd(sbi))
+		return Z_EROFS_COMPRESSION_ZSTD_RUNTIME;
+	return lz4_identity;
+}
+
+#endif
+
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+struct z_erofs_mixed_inode_identity;
+int z_erofs_mixed_map_format(const struct z_erofs_mixed_inode_identity *identity,
+			    unsigned int headtype, struct erofs_map_blocks *map);
+int z_erofs_mixed_map_index(struct inode *inode,
+			   const struct erofs_map_blocks *map,
+			   const struct z_erofs_mixed_inode_identity *identity,
+			   unsigned int headtype, struct page *page,
+			   u64 pos, unsigned int *index);
+#endif
+
 struct z_erofs_decompress_req {
 	struct super_block *sb;
 	struct page **in, **out;
