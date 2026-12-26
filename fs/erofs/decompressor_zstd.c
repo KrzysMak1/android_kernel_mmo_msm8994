@@ -6,7 +6,6 @@
 #include <linux/vmalloc.h>
 #include "zstd_workspace.h"
 
-#define Z_EROFS_ZSTD_WINDOW 32768U
 struct z_erofs_zstd_ctx {
 	void *workspace;
 	zstd_dstream *stream;

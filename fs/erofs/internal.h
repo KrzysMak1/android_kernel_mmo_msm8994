@@ -278,10 +278,20 @@ static inline bool erofs_sb_is_deflate(struct erofs_sb_info *sbi)
 	return sbi->available_compr_algs == Z_EROFS_DEFLATE_DISK_MASK;
 }
 
+static inline bool erofs_sb_is_zstd(struct erofs_sb_info *sbi)
+{
+	return sbi->available_compr_algs == Z_EROFS_ZSTD_DISK_MASK;
+}
+
+static inline bool erofs_sb_uses_single_codec(struct erofs_sb_info *sbi)
+{
+	return erofs_sb_is_deflate(sbi) || erofs_sb_is_zstd(sbi);
+}
+
 static inline bool erofs_lz4_multiblock_supported(struct erofs_sb_info *sbi,
 						u64 inputsize)
 {
-	return !erofs_sb_is_deflate(sbi) &&
+	return !erofs_sb_uses_single_codec(sbi) &&
 	       inputsize > PAGE_SIZE && PAGE_ALIGNED(inputsize) &&
 	       (inputsize >> PAGE_SHIFT) <= EROFS_LZ4_MAX_PCLUSTER_BLOCKS &&
 	       (inputsize >> PAGE_SHIFT) <= sbi->lz4.max_pclusterblks &&

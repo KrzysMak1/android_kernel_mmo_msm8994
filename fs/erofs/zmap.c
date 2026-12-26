@@ -76,8 +76,11 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 	vi->z_algorithmtype[0] = h->h_algorithmtype & 15;
 	vi->z_algorithmtype[1] = h->h_algorithmtype >> 4;
 
-	if (erofs_sb_is_deflate(EROFS_SB(sb))) {
-		if (h->h_algorithmtype != Z_EROFS_COMPRESSION_DEFLATE_DISK ||
+	if (erofs_sb_uses_single_codec(EROFS_SB(sb))) {
+		if (h->h_algorithmtype !=
+		    (erofs_sb_is_deflate(EROFS_SB(sb)) ?
+		     Z_EROFS_COMPRESSION_DEFLATE_DISK :
+		     Z_EROFS_COMPRESSION_ZSTD_DISK) ||
 		    h->h_reserved1 || h->h_idata_size || h->h_clusterbits ||
 		    (vi->datalayout == EROFS_INODE_FLAT_COMPRESSION_LEGACY ?
 		     vi->z_advise != Z_EROFS_ADVISE_BIG_PCLUSTER_1 :
@@ -553,7 +556,7 @@ static int z_erofs_get_extent_compressedlen(struct z_erofs_maprecorder *m,
 	}
 out:
 	if (!m->compressedlcs || m->compressedlcs >
-	    (erofs_sb_is_deflate(EROFS_I_SB(m->inode)) ? 1U :
+	    (erofs_sb_uses_single_codec(EROFS_I_SB(m->inode)) ? 1U :
 	     EROFS_I_SB(m->inode)->lz4.max_pclusterblks))
 		return -EOPNOTSUPP;
 	map->m_plen = (u64)m->compressedlcs << lclusterbits;
@@ -652,7 +655,9 @@ static int z_erofs_do_map_blocks(struct inode *inode,
 	/* The resolved extent head, including lookback, owns the codec. */
 	map->m_algorithmformat = (map->m_flags & EROFS_MAP_ZIPPED) ?
 		(erofs_sb_is_deflate(EROFS_I_SB(inode)) ?
-		 Z_EROFS_COMPRESSION_DEFLATE_RUNTIME : vi->z_algorithmtype[0]) :
+		 Z_EROFS_COMPRESSION_DEFLATE_RUNTIME :
+		 erofs_sb_is_zstd(EROFS_I_SB(inode)) ?
+		 Z_EROFS_COMPRESSION_ZSTD_RUNTIME : vi->z_algorithmtype[0]) :
 		Z_EROFS_COMPRESSION_SHIFTED;
 
 	if (findtail) {
