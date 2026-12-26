@@ -463,4 +463,5 @@ int fscrypt_drop_inode(struct inode *inode)
 
 	return !READ_ONCE(mk->mk_secret.size);
 }
+EXPORT_SYMBOL_GPL(fscrypt_drop_inode);
 #endif

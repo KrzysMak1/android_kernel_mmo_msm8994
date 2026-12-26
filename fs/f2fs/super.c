@@ -504,6 +504,13 @@ static int f2fs_drop_inode(struct inode *inode)
 		return 0;
 	}
 	ret = generic_drop_inode(inode);
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+	/* The legacy I_SYNC handling above owns early detachment/writeback.
+	 * Only consider fscrypt's advisory decision on the ordinary last ref.
+	 */
+	if (!ret)
+		ret = fscrypt_drop_inode(inode);
+#endif
 	trace_f2fs_drop_inode(inode, ret);
 	return ret;
 }
