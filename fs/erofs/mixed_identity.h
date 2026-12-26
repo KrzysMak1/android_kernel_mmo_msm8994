@@ -10,6 +10,9 @@ struct z_erofs_mixed_inode_identity {
 	u8 runtime_id;
 };
 
+int z_erofs_mixed_identity_from_disk(const struct z_erofs_mixed_cfgs *cfg,
+				    unsigned int disk_id,
+				    struct z_erofs_mixed_inode_identity *out);
 int z_erofs_mixed_decode_inode_identity(
 		const struct z_erofs_mixed_cfgs *cfg,
 		const struct z_erofs_map_header *h, unsigned int datalayout,

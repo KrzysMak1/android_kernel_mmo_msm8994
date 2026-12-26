@@ -538,7 +538,7 @@ static int z_erofs_attach_page(struct z_erofs_collector *clt,
 /*
  * Dormant mixed attachment: even LZ4 and literal output never becomes a
  * physical input page. Pagevec retry/metadata reuse ownership is the same
- * as the existing append-only path; no caller or working group is added.
+ * as the existing append-only path; selected by the immutable config.
  */
 int z_erofs_mixed_attach_page(const struct z_erofs_mixed_cfgs *cfg,
 			      struct z_erofs_collector *clt,
@@ -554,6 +554,22 @@ int z_erofs_mixed_attach_page(const struct z_erofs_mixed_cfgs *cfg,
 	return z_erofs_attach_pagevec(clt, page, type, pvec_safereuse);
 }
 #endif
+
+/* Both frontend attachments share the same immutable ownership choice. */
+static int z_erofs_attach_mapped_page(struct inode *inode,
+				     struct z_erofs_collector *clt,
+				     struct page *page,
+				     enum z_erofs_page_type type,
+				     bool pvec_safereuse)
+{
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	const struct z_erofs_mixed_cfgs *cfg = erofs_mixed_config(inode->i_sb);
+
+	if (cfg)
+		return z_erofs_mixed_attach_page(cfg, clt, page, type, pvec_safereuse);
+#endif
+	return z_erofs_attach_page(clt, page, type, pvec_safereuse);
+}
 
 static void z_erofs_try_to_claim_pcluster(struct z_erofs_collector *clt)
 {
@@ -973,7 +989,7 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
 /*
  * Dormant one-page mixed collector contract. The resolved head and inode
- * identity must be owned by a future map caller. No collection or page
+ * identity must be owned by the map caller. No collection or page
  * reference is created here; the existing pure path is unchanged.
  */
 int z_erofs_mixed_map_index(struct inode *inode,
@@ -994,6 +1010,28 @@ int z_erofs_mixed_map_index(struct inode *inode,
 					 runtime, true);
 }
 #endif
+
+static int z_erofs_mapped_index(struct inode *inode,
+				const struct erofs_map_blocks *map,
+				struct page *page, u64 pos, unsigned int *index)
+{
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	const struct z_erofs_mixed_cfgs *cfg = erofs_mixed_config(inode->i_sb);
+
+	if (cfg) {
+		struct z_erofs_mixed_inode_identity identity;
+		int ret = z_erofs_mixed_identity_from_disk(cfg,
+				EROFS_I(inode)->z_algorithmtype[0], &identity);
+
+		if (ret)
+			return ret;
+		return z_erofs_mixed_map_index(inode, map, &identity,
+			map->m_flags & EROFS_MAP_ZIPPED ? Z_EROFS_VLE_CLUSTER_TYPE_HEAD :
+			Z_EROFS_VLE_CLUSTER_TYPE_PLAIN, page, pos, index);
+	}
+#endif
+	return z_erofs_legacy_map_index(inode, map, page, pos, index);
+}
 
 static int z_erofs_do_read_page(struct z_erofs_decompress_frontend *fe,
 				struct page *page, struct list_head *pagepool)
@@ -1025,7 +1063,7 @@ repeat:
 		if (!clt->cl)
 			goto restart_now;
 		if (map->m_flags & EROFS_MAP_MAPPED) {
-			err = z_erofs_legacy_map_index(inode, map, page,
+			err = z_erofs_mapped_index(inode, map, page,
 						offset + cur, &index);
 			if (err)
 				goto err_out;
@@ -1049,7 +1087,7 @@ restart_now:
 	if (!(map->m_flags & EROFS_MAP_MAPPED))
 		goto hitted;
 
-	err = z_erofs_legacy_map_index(inode, map, page, offset + cur, &index);
+	err = z_erofs_mapped_index(inode, map, page, offset + cur, &index);
 	if (err)
 		goto err_out;
 	err = z_erofs_collector_begin(clt, inode, map);
@@ -1104,7 +1142,7 @@ hitted:
 		tight &= (clt->mode >= COLLECT_PRIMARY_FOLLOWED);
 
 retry:
-	err = z_erofs_attach_page(clt, page, page_type,
+	err = z_erofs_attach_mapped_page(inode, clt, page, page_type,
 				  clt->mode >= COLLECT_PRIMARY_FOLLOWED);
 	/* should allocate an additional short-lived page for pagevec */
 	if (err == -EAGAIN) {
@@ -1117,7 +1155,7 @@ retry:
 		}
 
 		set_page_private(newpage, Z_EROFS_SHORTLIVED_PAGE);
-		err = z_erofs_attach_page(clt, newpage,
+		err = z_erofs_attach_mapped_page(inode, clt, newpage,
 					  Z_EROFS_PAGE_TYPE_EXCLUSIVE, true);
 		if (!err)
 			goto retry;
