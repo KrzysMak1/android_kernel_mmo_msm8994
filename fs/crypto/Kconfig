@@ -25,3 +25,25 @@ config FS_ENCRYPTION_MASTER_KEY_OWNER
 	  Build the private filesystem master-key owner and v1 lookup lifecycle.
 	  This does not add any userspace key management ioctls. Existing v1
 	  process-keyring lookup remains available when no filesystem key exists.
+
+config FS_ENCRYPTION_HKDF_V2
+	bool "Experimental fscrypt v2 HKDF prerequisite"
+	depends on FS_ENCRYPTION_MASTER_KEY_OWNER
+	select CRYPTO_HMAC
+	select CRYPTO_SHA512
+	default n
+	help
+	  Build the canonical fscrypt HMAC-SHA512 extract-and-expand
+	  primitive. This does not add a v2 key owner, policy, key
+	  management interface, or change existing v1 key derivation.
+
+config FS_ENCRYPTION_LOCAL_OWNER
+	bool "Experimental private fscrypt master-key table prerequisite"
+	depends on FS_ENCRYPTION_MASTER_KEY_OWNER
+	default n
+	help
+	  Build an internal filesystem-local master-key table with separate
+	  structural and active references and superblock lifetime. This lower
+	  layer is not connected to the existing owner, inode or user
+	  management path.
+	  Existing key permissions and user interfaces remain unchanged.

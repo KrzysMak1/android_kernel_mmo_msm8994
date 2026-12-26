@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-2.0
+#ifndef _FSCRYPT_LOCAL_OWNER_H
+#define _FSCRYPT_LOCAL_OWNER_H
+
+#include <linux/list.h>
+#include <linux/mutex.h>
+#include <linux/rcupdate.h>
+#include <linux/refcount.h>
+#include <linux/rwsem.h>
+#include "fscrypt_private.h"
+
+#define FSCRYPT_LOCAL_KEY_BUCKETS 128
+
+struct fscrypt_local_keyring {
+	spinlock_t lock; /* protects buckets and final active unlink */
+	struct mutex management_mutex; /* serialize new descriptor insertion */
+	refcount_t refs; /* mount owner plus each master key object */
+	struct hlist_head buckets[FSCRYPT_LOCAL_KEY_BUCKETS];
+};
+
+struct fscrypt_local_master_key {
+	struct fscrypt_local_keyring *keyring;
+	struct hlist_node node;
+	struct rcu_head rcu;
+	u8 descriptor[FS_KEY_DESCRIPTOR_SIZE];
+	struct fscrypt_key secret;
+	struct rw_semaphore secret_sem;
+	struct mutex lifecycle_mutex;
+	refcount_t struct_refs; /* active anchor plus temporary lookups */
+	refcount_t active_refs; /* present secret plus linked inode owners */
+	spinlock_t inode_lock;
+	struct list_head inodes;
+	bool eviction_epoch;
+	struct list_head shutdown_link; /* private to final SB shutdown */
+};
+
+static inline void fscrypt_local_inode_ref_init(struct fscrypt_local_inode_ref *ref)
+{
+	ref->mk = NULL;
+	ref->inode = NULL;
+	ref->eviction_epoch = false;
+	INIT_LIST_HEAD(&ref->link);
+}
+
+/* Caller pins an active mounted superblock for the entire operation. */
+struct fscrypt_local_keyring *
+fscrypt_local_sb_get(struct super_block *sb);
+
+/*
+ * Dormant mounted V1 management lower layer. These privileged internal
+ * helpers are not the current ioctl provider; the status helper is not
+ * the final userspace contract. Caller pins SB and does not hold s_umount.
+ */
+int fscrypt_local_add_master_key_v1(struct super_block *sb,
+				   const u8 *descriptor,
+				   const struct fscrypt_key *secret);
+int fscrypt_local_add_master_key_v1_by_id(struct super_block *sb,
+					 const u8 *descriptor, u32 key_id);
+int fscrypt_local_remove_master_key_v1(struct super_block *sb,
+				     const u8 *descriptor, bool *files_busy);
+int fscrypt_local_get_master_key_status_v1(struct super_block *sb,
+					  const u8 *descriptor,
+					  enum fscrypt_v1_key_status *status);
+
+/* Caller retains a live table owner for the entire lookup/add operation. */
+struct fscrypt_local_keyring *fscrypt_local_keyring_alloc(void);
+void fscrypt_local_keyring_put(struct fscrypt_local_keyring *keyring);
+struct fscrypt_local_master_key *
+fscrypt_local_find_v1(struct fscrypt_local_keyring *keyring, const u8 *descriptor);
+void fscrypt_local_master_key_put(struct fscrypt_local_master_key *mk);
+
+/* Internal dormant cipher route; no current filesystem caller. */
+int fscrypt_local_get_encryption_info_v1(struct inode *inode);
+
+/*
+ * Caller holds a structural ref and the owner's secret read semaphore,
+ * and owns the fully prepared, unpublished actual ci. On success the
+ * inode owns ci; on failure the private ci remains with the caller.
+ */
+bool fscrypt_local_publish_inode(struct inode *inode, struct fscrypt_info *ci,
+				 struct fscrypt_local_master_key *mk);
+/* Caller owns the token exclusively; valid while the active ref exists. */
+void fscrypt_local_unlink_inode(struct fscrypt_local_inode_ref *ref);
+
+#endif /* _FSCRYPT_LOCAL_OWNER_H */

@@ -12,6 +12,9 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include "fscrypt_private.h"
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+#include "local_owner.h"
+#endif
 
 static DEFINE_MUTEX(fscrypt_add_key_mutex);
 
@@ -476,15 +479,14 @@ static struct key_type key_type_fscrypt_provisioning_v1 = {
 /*
  * The serial is resolved under the current credentials with the original
  * SEARCH permission checks, including the key LSM decision. Hold the returned
- * key and its semaphore while copying. Only the existing privileged v1
- * owner consumes the temporary copy, which is erased before returning.
- * This helper is not exported or reachable from a user opcode.
+ * key and its semaphore while copying. Caller owns the zero-initialized
+ * secret and must erase it before returning, including incomplete copies.
+ * This helper is not exported. Current generic caller remains unchanged.
  */
-int fscrypt_add_master_key_v1_by_id(struct super_block *sb,
-				   const u8 *descriptor, u32 key_id)
+static int fscrypt_copy_provisioning_key_v1(u32 key_id,
+					  struct fscrypt_key *secret)
 {
 	const struct fscrypt_provisioning_key_payload *payload;
-	struct fscrypt_key secret = { };
 	key_ref_t ref;
 	struct key *key;
 	int err;
@@ -511,19 +513,51 @@ int fscrypt_add_master_key_v1_by_id(struct super_block *sb,
 	    payload->type != FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR ||
 	    payload->__reserved)
 		goto out_unlock;
-	secret.size = key->datalen - sizeof(*payload);
-	if (secret.size % FS_CRYPTO_BLOCK_SIZE)
+	secret->size = key->datalen - sizeof(*payload);
+	if (secret->size % FS_CRYPTO_BLOCK_SIZE)
 		goto out_unlock;
-	memcpy(secret.raw, payload->raw, secret.size);
+	memcpy(secret->raw, payload->raw, secret->size);
 	err = 0;
 out_unlock:
 	up_read(&key->sem);
 	key_ref_put(ref);
+	return err;
+}
+
+int fscrypt_add_master_key_v1_by_id(struct super_block *sb,
+				   const u8 *descriptor, u32 key_id)
+{
+	struct fscrypt_key secret = { };
+	int err;
+
+	err = fscrypt_copy_provisioning_key_v1(key_id, &secret);
 	if (!err)
 		err = fscrypt_add_master_key_v1(sb, descriptor, &secret);
 	memzero_explicit(&secret, sizeof(secret));
 	return err;
 }
+
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+/*
+ * Dormant mounted local provider handoff. The same incoming key-service
+ * SEARCH/type/validation checks run under the current credentials; only
+ * after releasing that key reference/lock may the local manager consume
+ * the independently owned temporary copy. Neither the existing ioctl
+ * provider nor its authorization is changed here.
+ */
+int fscrypt_local_add_master_key_v1_by_id(struct super_block *sb,
+					 const u8 *descriptor, u32 key_id)
+{
+	struct fscrypt_key secret = { };
+	int err;
+
+	err = fscrypt_copy_provisioning_key_v1(key_id, &secret);
+	if (!err)
+		err = fscrypt_local_add_master_key_v1(sb, descriptor, &secret);
+	memzero_explicit(&secret, sizeof(secret));
+	return err;
+}
+#endif
 
 /* Not called until the actual filesystem and selected userspace contract
  * are qualified, including sensitive temporary key input cleanup.
