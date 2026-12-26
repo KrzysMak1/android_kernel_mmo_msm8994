@@ -1074,6 +1074,16 @@ enum f2fs_hidden_mount_phase {
 };
 #endif
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+/* Unpublished initial owner only; protected by dirty seglist_lock. */
+struct f2fs_hidden_por_warm_reservation {
+	unsigned int source_segno;
+	unsigned int destination_segno;
+	unsigned int source_blkoff;
+	bool active;
+};
+#endif
+
 struct f2fs_sb_info {
 	struct super_block *sb;			/* pointer to VFS super block */
 	struct proc_dir_entry *s_proc;		/* proc entry */
@@ -1255,6 +1265,9 @@ struct f2fs_sb_info {
 	/* Rendezvous actual node/meta writepage owners at terminal detach. */
 	struct rw_semaphore hidden_terminal_write_sem;
 	struct inode *hidden_mount_quota_inode[MAXQUOTAS];
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+	struct f2fs_hidden_por_warm_reservation hidden_por_warm;
+#endif
 #endif
 	/* Additive dirty-page count for the validated hidden system files. */
 	atomic_t hidden_quota_dirty_pages;
@@ -3441,6 +3454,11 @@ void clear_prefree_segments(struct f2fs_sb_info *sbi, struct cp_control *cpc);
 void release_discard_addrs(struct f2fs_sb_info *sbi);
 int npages_for_summary_flush(struct f2fs_sb_info *sbi, bool for_ra);
 void allocate_new_segments(struct f2fs_sb_info *sbi);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+int f2fs_hidden_por_reserve_warm_locked(struct f2fs_sb_info *sbi,
+					block_t logged, block_t tail);
+int f2fs_hidden_por_cancel_warm_locked(struct f2fs_sb_info *sbi);
+#endif
 int f2fs_trim_fs(struct f2fs_sb_info *sbi, struct fstrim_range *range);
 bool exist_trim_candidates(struct f2fs_sb_info *sbi, struct cp_control *cpc);
 struct page *get_sum_page(struct f2fs_sb_info *sbi, unsigned int segno);
@@ -3597,6 +3615,9 @@ void build_gc_manager(struct f2fs_sb_info *sbi);
 int recover_fsync_data(struct f2fs_sb_info *sbi, bool check_only);
 #ifdef CONFIG_QUOTA
 bool f2fs_hidden_por_cache_clean(struct f2fs_sb_info *sbi);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+bool f2fs_hidden_por_discard_idle(struct f2fs_sb_info *sbi);
+#endif
 enum f2fs_hidden_por_result {
 	F2FS_HIDDEN_POR_CLEAN = 0,
 	F2FS_HIDDEN_POR_REPLAY_REQUIRED,

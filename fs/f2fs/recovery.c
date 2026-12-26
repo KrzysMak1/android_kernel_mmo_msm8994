@@ -737,12 +737,19 @@ bool f2fs_hidden_por_cache_clean(struct f2fs_sb_info *sbi)
 /* The deferred controller is allocated before the scan, but has no task.
  * Inspect genuine queues under their lock; never issue or drop a command.
  */
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+bool f2fs_hidden_por_discard_idle(struct f2fs_sb_info *sbi)
+#else
 static bool f2fs_hidden_por_discard_idle(struct f2fs_sb_info *sbi)
+#endif
 {
 	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
 	bool idle;
 	int i;
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+	lockdep_assert_held(&sbi->cp_mutex);
+#endif
 	if (!dcc || dcc->f2fs_issue_discard ||
 			!ACCESS_ONCE(dcc->transition_paused) ||
 			!mutex_trylock(&dcc->cmd_lock))
