@@ -333,6 +333,27 @@ static int erofs_load_compr_cfgs(struct super_block *sb,
 }
 #endif
 
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_SUBSETS
+static bool erofs_mixed_subset_mask(unsigned int mask)
+{
+	switch (mask) {
+	case 0x03:
+	case 0x05:
+	case 0x06:
+	case 0x07:
+	case 0x09:
+	case 0x0a:
+	case 0x0b:
+	case 0x0c:
+	case 0x0d:
+	case 0x0e:
+		return true;
+	default:
+		return false;
+	}
+}
+#endif
+
 static int erofs_read_superblock(struct super_block *sb)
 {
 	struct erofs_sb_info *sbi;
@@ -409,12 +430,16 @@ static int erofs_read_superblock(struct super_block *sb)
 
 	/* parse on-disk compression configurations */
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_ADMISSION
-	/* Only the narrowly qualified bounded four-codec profile is selected. */
+	/* Only explicitly selected, qualified bounded mixed profiles. */
 	if (sbi->feature_incompat == (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
 				     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) &&
-	    le16_to_cpu(dsb->u1.available_compr_algs) ==
+	    (le16_to_cpu(dsb->u1.available_compr_algs) ==
 		((1U << Z_EROFS_COMPRESSION_LZ4) | Z_EROFS_MICROLZMA_DISK_MASK |
-		 Z_EROFS_DEFLATE_DISK_MASK | Z_EROFS_ZSTD_DISK_MASK)) {
+		 Z_EROFS_DEFLATE_DISK_MASK | Z_EROFS_ZSTD_DISK_MASK)
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_SUBSETS
+	     || erofs_mixed_subset_mask(le16_to_cpu(dsb->u1.available_compr_algs))
+#endif
+	    )) {
 		ret = -EROFS;
 		if (sb->s_flags & MS_RDONLY)
 			ret = erofs_install_checked_mixed_config(sb, data);
