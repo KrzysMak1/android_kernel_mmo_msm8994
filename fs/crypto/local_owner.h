@@ -103,6 +103,10 @@ int fscrypt_local_v2_remove_claim_locked(struct fscrypt_local_master_key *mk);
  */
 int fscrypt_local_remove_own_claim_v2(struct super_block *sb,
 				     const u8 *identifier, bool *files_busy);
+/* Dormant privileged re-add of existing incomplete owner; transfer only
+ * on success, real current-fsuid quota. No fallback or user dispatch. */
+int fscrypt_local_readd_v2_secret(struct super_block *sb,
+				 struct fscrypt_v2_secret *secret);
 #endif
 
 #ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
