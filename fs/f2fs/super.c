@@ -26,6 +26,9 @@
 #include <linux/f2fs_fs.h>
 #include <linux/fsverity.h>
 #include <linux/sysfs.h>
+#ifdef CONFIG_UNICODE
+#include <linux/unicode.h>
+#endif
 
 #include "f2fs.h"
 #include "node.h"
@@ -38,6 +41,47 @@
 #include <trace/events/f2fs.h>
 
 static struct kmem_cache *f2fs_inode_cachep;
+
+#ifdef CONFIG_UNICODE
+/*
+ * Decode one caller-owned stable raw superblock and acquire a private map.
+ * This is not a feature admission check.  No mount, sbi or dentry policy
+ * owns the map yet.  Flags describe the disk only, not active policy.
+ */
+int f2fs_casefold_encoding_load(const struct f2fs_super_block *raw,
+				struct f2fs_casefold_encoding *encoding)
+{
+	struct unicode_map *map;
+	u16 flags;
+
+	if (!raw || !encoding || encoding->map)
+		return -EINVAL;
+	if (!(le32_to_cpu(raw->feature) & F2FS_FEATURE_CASEFOLD))
+		return -EOPNOTSUPP;
+	if (le16_to_cpu(raw->s_encoding) != F2FS_ENC_UTF8_12_1)
+		return -EOPNOTSUPP;
+	flags = le16_to_cpu(raw->s_encoding_flags);
+	if (flags & ~F2FS_ENC_STRICT_MODE_FL)
+		return -EOPNOTSUPP;
+
+	map = utf8_load(UNICODE_AGE(12, 1, 0));
+	if (IS_ERR(map))
+		return PTR_ERR(map);
+
+	encoding->flags = flags;
+	encoding->map = map;
+	return 0;
+}
+
+/* Caller must have stopped using the private map before release. */
+void f2fs_casefold_encoding_release(struct f2fs_casefold_encoding *encoding)
+{
+	utf8_unload(encoding->map);
+	encoding->map = NULL;
+	encoding->flags = 0;
+}
+#endif
+
 
 #ifdef CONFIG_F2FS_FAULT_INJECTION
 

@@ -96,6 +96,44 @@ bool fscrypt_local_v2_has_claim_locked(struct fscrypt_local_master_key *mk);
 unsigned int fscrypt_local_v2_claim_count_locked(struct fscrypt_local_master_key *mk);
 int fscrypt_local_v2_add_claim_locked(struct fscrypt_local_master_key *mk);
 int fscrypt_local_v2_remove_claim_locked(struct fscrypt_local_master_key *mk);
+/*
+ * Dormant privileged own-claim removal; current_fsuid must own a real
+ * claim. Pins SB, caller does not hold s_umount. No all-users operation,
+ * user dispatch, or re-add. files_busy describes last-claim eviction.
+ */
+int fscrypt_local_remove_own_claim_v2(struct super_block *sb,
+				     const u8 *identifier, bool *files_busy);
+/* Dormant privileged present-owner own claim; input secret stays private
+ * with the caller, no secret replacement or user dispatch. */
+int fscrypt_local_add_present_v2_claim(struct super_block *sb,
+				const struct fscrypt_v2_secret *secret);
+/* Dormant privileged re-add of existing incomplete owner; transfer only
+ * on success, real current-fsuid quota. No fallback or user dispatch. */
+int fscrypt_local_readd_v2_secret(struct super_block *sb,
+				 struct fscrypt_v2_secret *secret);
+#endif
+
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+/*
+ * Private, unpublished V2 ci preparation. The future caller retains
+ * active SB/inode ownership and the actual file authorization contract.
+ * On success this owns the ci and a structural key ref plus secret read
+ * semaphore until discard or private publication in the same thread.
+ * Preparation alone acquires no active inode ref and performs no CAS.
+ */
+struct fscrypt_local_v2_prepared {
+	struct fscrypt_info *ci;
+	struct fscrypt_local_master_key *mk;
+};
+int fscrypt_local_prepare_v2_inode(struct inode *inode,
+				   const void *raw_context, size_t raw_size,
+				   struct fscrypt_local_v2_prepared *prepared);
+void fscrypt_local_discard_v2_inode(struct fscrypt_local_v2_prepared *prepared);
+/* Future authorized caller only; consumes prepared on either outcome. */
+bool fscrypt_local_publish_prepared_v2_inode(struct inode *inode,
+				    struct fscrypt_local_v2_prepared *prepared);
+bool fscrypt_local_publish_inode_v2(struct inode *inode, struct fscrypt_info *ci,
+				    struct fscrypt_local_master_key *mk);
 #endif
 
 /* Internal dormant cipher route; no current filesystem caller. */

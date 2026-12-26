@@ -169,4 +169,65 @@ int f2fs_prepare_casefold_name(struct inode *dir, const struct unicode_map *um,
 	*folded = prepared;
 	return 0;
 }
+/* Use the actual old VFS hash on exactly the supported folded bytes;
+ * the F2FS on-disk TEA hash remains a separate operation.  No qstr update
+ * or dentry installation follows from this private result.
+ */
+int f2fs_casefold_dcache_hash(struct inode *dir, const struct unicode_map *um,
+			     const struct qstr *name, unsigned char *scratch,
+			     size_t size, unsigned int *hash)
+{
+	struct qstr folded;
+	f2fs_hash_t disk_hash;
+	int err;
+
+	if (!hash)
+		return -EINVAL;
+	err = f2fs_prepare_casefold_name(dir, um, name, scratch, size,
+					&folded, &disk_hash);
+	if (err)
+		return err;
+	*hash = full_name_hash(folded.name, folded.len);
+	return 0;
+}
+
+static bool casefold_scratch_overlaps(const unsigned char *scratch,
+				     const struct qstr *name)
+{
+	unsigned long buf = (unsigned long)scratch;
+	unsigned long src = (unsigned long)name->name;
+
+	return buf <= src ? src - buf < 2 * PATH_MAX : buf - src < name->len;
+}
+
+/* Compare the same supported folded representations as the hash lower.
+ * Return zero for equality, one for difference, or the preparation error.
+ * Future VFS callers must provide stable names/scratch without sleeping
+ * in an RCU callback, and implement the selected error/fallback policy.
+ */
+int f2fs_casefold_dcache_compare(struct inode *dir, const struct unicode_map *um,
+				const struct qstr *left, const struct qstr *right,
+				unsigned char *scratch, size_t size)
+{
+	struct qstr a, b;
+	f2fs_hash_t disk_hash;
+	int err;
+
+	if (!left || !left->name || !left->len || left->len > F2FS_NAME_LEN ||
+	    !right || !right->name || !right->len || right->len > F2FS_NAME_LEN ||
+	    !scratch || size < 2 * PATH_MAX ||
+	    casefold_scratch_overlaps(scratch, left) ||
+	    casefold_scratch_overlaps(scratch, right))
+		return -EINVAL;
+	err = f2fs_prepare_casefold_name(dir, um, left, scratch, PATH_MAX,
+					&a, &disk_hash);
+	if (err)
+		return err;
+	err = f2fs_prepare_casefold_name(dir, um, right, scratch + PATH_MAX,
+					PATH_MAX, &b, &disk_hash);
+	if (err)
+		return err;
+	return a.len != b.len || memcmp(a.name, b.name, a.len) != 0;
+}
+
 #endif
