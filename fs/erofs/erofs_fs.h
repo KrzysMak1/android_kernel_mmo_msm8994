@@ -13,6 +13,7 @@
 
 #define EROFS_FEATURE_COMPAT_SB_CHKSUM          0x00000001
 #define EROFS_FEATURE_COMPAT_MTIME              0x00000002
+#define EROFS_FEATURE_COMPAT_XATTR_FILTER       0x00000004
 
 /*
  * Any bits that aren't in EROFS_ALL_FEATURE_INCOMPAT should
@@ -192,11 +193,16 @@ struct erofs_inode_extended {
  * for read-only fs, no need to introduce h_refcount
  */
 struct erofs_xattr_ibody_header {
-	__le32 h_reserved;
+	__le32 h_name_filter;          /* bit 1 indicates not-present */
 	__u8   h_shared_count;
 	__u8   h_reserved2[7];
 	__le32 h_shared_xattrs[0];      /* shared xattr id array */
 };
+
+#define EROFS_XATTR_FILTER_BITS         32
+#define EROFS_XATTR_FILTER_SEED         0x25BBE08F
+/* Byte offset within the legacy superblock reserved2 array. */
+#define EROFS_XATTR_FILTER_RESERVED    18
 
 /* Name indexes */
 #define EROFS_XATTR_INDEX_USER              1

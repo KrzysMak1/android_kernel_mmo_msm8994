@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config UNICODE
+	bool "Experimental UTF-8 normalization and casefolding provider"
+	default n
+	help
+	  Build the canonical Unicode NFDI and NFDICF normalization provider.
+	  This prerequisite does not enable case-insensitive lookup or any
+	  filesystem disk feature, and has no filesystem callers yet.

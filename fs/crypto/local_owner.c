@@ -11,6 +11,9 @@
 #include <linux/capability.h>
 #include <linux/kernel.h>
 #include <linux/fs.h>
+#include <linux/fscrypt.h>
+#include <linux/cred.h>
+#include <linux/key.h>
 #include <linux/dcache.h>
 #include <linux/writeback.h>
 #include <linux/slab.h>
@@ -61,6 +64,11 @@ static void local_free_master_key(struct rcu_head *rcu)
 	struct fscrypt_local_keyring *keyring = mk->keyring;
 
 	WARN_ON_ONCE(refcount_read(&mk->active_refs) != 0);
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+	WARN_ON_ONCE(mk->v2_secret.hkdf.hmac_tfm);
+	if (mk->key_type == FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER)
+		WARN_ON_ONCE(!list_empty(&mk->v2_claims));
+#endif
 	kzfree(mk);
 	fscrypt_local_keyring_put(keyring);
 }
@@ -87,6 +95,11 @@ static void local_put_activeref(struct fscrypt_local_master_key *mk)
 	}
 	/* No secret or inode can still own the key at this point. */
 	WARN_ON_ONCE(mk->secret.size);
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+	WARN_ON_ONCE(mk->v2_secret.size || mk->v2_secret.hkdf.hmac_tfm);
+	if (mk->key_type == FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER)
+		WARN_ON_ONCE(!list_empty(&mk->v2_claims));
+#endif
 	WARN_ON_ONCE(!list_empty(&mk->inodes));
 	hlist_del_rcu(&mk->node);
 	spin_unlock(&keyring->lock);
@@ -115,6 +128,7 @@ static int local_add_v1(struct fscrypt_local_keyring *keyring,
 	if (!mk)
 		return -ENOMEM;
 	mk->keyring = keyring;
+	mk->key_type = FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR;
 	memcpy(mk->descriptor, descriptor, sizeof(mk->descriptor));
 	memcpy(mk->secret.raw, secret->raw, secret->size);
 	mk->secret.size = secret->size;
@@ -130,7 +144,8 @@ static int local_add_v1(struct fscrypt_local_keyring *keyring,
 	bucket = local_bucket(keyring, descriptor);
 	spin_lock(&keyring->lock);
 	hlist_for_each_entry(existing, bucket, node) {
-		if (!memcmp(existing->descriptor, descriptor,
+		if (existing->key_type == FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR &&
+		    !memcmp(existing->descriptor, descriptor,
 			    FS_KEY_DESCRIPTOR_SIZE)) {
 			spin_unlock(&keyring->lock);
 			kzfree(mk);
@@ -151,7 +166,8 @@ fscrypt_local_find_v1(struct fscrypt_local_keyring *keyring, const u8 *descripto
 
 	rcu_read_lock();
 	hlist_for_each_entry_rcu(mk, local_bucket(keyring, descriptor), node) {
-		if (!memcmp(mk->descriptor, descriptor, FS_KEY_DESCRIPTOR_SIZE) &&
+		if (mk->key_type == FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR &&
+		    !memcmp(mk->descriptor, descriptor, FS_KEY_DESCRIPTOR_SIZE) &&
 		    refcount_inc_not_zero(&mk->struct_refs))
 			goto out;
 	}
@@ -160,6 +176,185 @@ out:
 	rcu_read_unlock();
 	return mk;
 }
+
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+/*
+ * New V2 objects share the RCU table and lifetime rules, but their type
+ * and full identifier are immutable. They cannot alias V1 descriptors.
+ * No per-user claim or inode attachment is established by this lower.
+ */
+int fscrypt_local_insert_v2_secret(struct fscrypt_local_keyring *keyring,
+				   struct fscrypt_v2_secret *secret)
+{
+	struct fscrypt_local_master_key *mk, *existing;
+	struct hlist_head *bucket;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	if (!secret->hkdf.hmac_tfm ||
+	    secret->size < FSCRYPT_V2_MIN_RAW_KEY_SIZE ||
+	    secret->size > FS_MAX_KEY_SIZE)
+		return -EINVAL;
+	mk = kzalloc(sizeof(*mk), GFP_NOFS);
+	if (!mk)
+		return -ENOMEM;
+	mk->keyring = keyring;
+	mk->key_type = FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER;
+	INIT_LIST_HEAD(&mk->v2_claims);
+	memcpy(mk->identifier, secret->identifier, sizeof(mk->identifier));
+	init_rwsem(&mk->secret_sem);
+	mutex_init(&mk->lifecycle_mutex);
+	spin_lock_init(&mk->inode_lock);
+	INIT_LIST_HEAD(&mk->inodes);
+	INIT_LIST_HEAD(&mk->shutdown_link);
+	INIT_HLIST_NODE(&mk->node);
+	refcount_set(&mk->struct_refs, 1);
+	refcount_set(&mk->active_refs, 1);
+
+	bucket = local_bucket(keyring, mk->identifier);
+	mutex_lock(&keyring->management_mutex);
+	spin_lock(&keyring->lock);
+	hlist_for_each_entry(existing, bucket, node) {
+		if (existing->key_type == FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER &&
+		    !memcmp(existing->identifier, mk->identifier,
+			    sizeof(mk->identifier))) {
+			spin_unlock(&keyring->lock);
+			mutex_unlock(&keyring->management_mutex);
+			kzfree(mk);
+			return -EEXIST;
+		}
+	}
+	/* Transfer the initialized HKDF object before RCU publication. */
+	mk->v2_secret = *secret;
+	secret->hkdf.hmac_tfm = NULL;
+	secret->size = 0;
+	memzero_explicit(secret->identifier, sizeof(secret->identifier));
+	refcount_inc(&keyring->refs);
+	hlist_add_head_rcu(&mk->node, bucket);
+	spin_unlock(&keyring->lock);
+	mutex_unlock(&keyring->management_mutex);
+	return 0;
+}
+
+struct fscrypt_local_master_key *
+fscrypt_local_find_v2(struct fscrypt_local_keyring *keyring, const u8 *identifier)
+{
+	struct fscrypt_local_master_key *mk;
+
+	rcu_read_lock();
+	hlist_for_each_entry_rcu(mk, local_bucket(keyring, identifier), node) {
+		if (mk->key_type == FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER &&
+		    !memcmp(mk->identifier, identifier, sizeof(mk->identifier)) &&
+		    refcount_inc_not_zero(&mk->struct_refs))
+			goto out;
+	}
+	mk = NULL;
+out:
+	rcu_read_unlock();
+	return mk;
+}
+/*
+ * The current Android common private owner keeps a separate list of
+ * quota-backed user claims instead of a named keyring. Each element owns
+ * the held reference to its ordinary, unlinked key-quota ticket.
+ */
+struct fscrypt_local_v2_claim {
+	struct list_head link;
+	kuid_t uid;
+	struct key *quota_key;
+};
+
+static struct fscrypt_local_v2_claim *
+local_find_claim_locked(struct fscrypt_local_master_key *mk)
+{
+	struct fscrypt_local_v2_claim *claim;
+	kuid_t uid = current_fsuid();
+
+	lockdep_assert_held(&mk->secret_sem);
+	list_for_each_entry(claim, &mk->v2_claims, link) {
+		if (uid_eq(claim->uid, uid))
+			return claim;
+	}
+	return NULL;
+}
+
+bool fscrypt_local_v2_has_claim_locked(struct fscrypt_local_master_key *mk)
+{
+	if (mk->key_type != FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER)
+		return false;
+	return local_find_claim_locked(mk) != NULL;
+}
+
+unsigned int fscrypt_local_v2_claim_count_locked(struct fscrypt_local_master_key *mk)
+{
+	struct fscrypt_local_v2_claim *claim;
+	unsigned int count = 0;
+
+	if (mk->key_type != FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER)
+		return 0;
+	lockdep_assert_held(&mk->secret_sem);
+	list_for_each_entry(claim, &mk->v2_claims, link)
+		count++;
+	return count;
+}
+
+int fscrypt_local_v2_add_claim_locked(struct fscrypt_local_master_key *mk)
+{
+	struct fscrypt_local_v2_claim *claim;
+	struct key *quota_key;
+	kuid_t uid = current_fsuid();
+
+	lockdep_assert_held(&mk->secret_sem);
+	if (mk->key_type != FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER ||
+	    !mk->v2_secret.size || !mk->v2_secret.hkdf.hmac_tfm)
+		return -EINVAL;
+	if (local_find_claim_locked(mk))
+		return -EEXIST;
+
+	quota_key = fscrypt_alloc_v2_claim(mk->identifier);
+	if (IS_ERR(quota_key))
+		return PTR_ERR(quota_key);
+	claim = kzalloc(sizeof(*claim), GFP_NOFS);
+	if (!claim) {
+		key_put(quota_key);
+		return -ENOMEM;
+	}
+	claim->uid = uid;
+	claim->quota_key = quota_key;
+	list_add(&claim->link, &mk->v2_claims);
+	return 0;
+}
+
+static void local_free_claim(struct fscrypt_local_v2_claim *claim)
+{
+	list_del(&claim->link);
+	key_put(claim->quota_key);
+	kfree(claim);
+}
+
+int fscrypt_local_v2_remove_claim_locked(struct fscrypt_local_master_key *mk)
+{
+	struct fscrypt_local_v2_claim *claim;
+
+	if (mk->key_type != FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER)
+		return -EINVAL;
+	claim = local_find_claim_locked(mk);
+	if (!claim)
+		return -ENOKEY;
+	local_free_claim(claim);
+	return 0;
+}
+
+/* Terminal owner destruction, not a user remove-all operation. */
+static void local_clear_claims_locked(struct fscrypt_local_master_key *mk)
+{
+	struct fscrypt_local_v2_claim *claim, *tmp;
+
+	lockdep_assert_held(&mk->secret_sem);
+	list_for_each_entry_safe(claim, tmp, &mk->v2_claims, link)
+		local_free_claim(claim);
+}
+#endif
 
 /*
  * Caller retains the structural lookup ref and present-secret read
@@ -174,7 +369,8 @@ bool fscrypt_local_publish_inode(struct inode *inode, struct fscrypt_info *ci,
 	struct fscrypt_local_inode_ref *ref = &ci->ci_local_ref;
 	bool published;
 
-	if (!mk->secret.size ||
+	if (mk->key_type != FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR ||
+	    !mk->secret.size ||
 	    WARN_ON_ONCE(ci->ci_inode != inode || ci->ci_master_key_owner ||
 			 ref->mk || ref->inode || !list_empty(&ref->link) ||
 			 mk->keyring != smp_load_acquire(&inode->i_sb->s_local_master_keys) ||
@@ -257,11 +453,21 @@ static void local_wipe_secret_locked(struct fscrypt_local_master_key *mk)
 
 	lockdep_assert_held(&mk->lifecycle_mutex);
 	down_write(&mk->secret_sem);
-	present = mk->secret.size != 0;
-	if (present) {
-		memzero_explicit(mk->secret.raw, sizeof(mk->secret.raw));
-		mk->secret.mode = 0;
-		WRITE_ONCE(mk->secret.size, 0);
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+	if (mk->key_type == FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER) {
+		local_clear_claims_locked(mk);
+		present = mk->v2_secret.size != 0;
+		if (present)
+			fscrypt_destroy_v2_secret(&mk->v2_secret);
+	} else
+#endif
+	{
+		present = mk->secret.size != 0;
+		if (present) {
+			memzero_explicit(mk->secret.raw, sizeof(mk->secret.raw));
+			mk->secret.mode = 0;
+			WRITE_ONCE(mk->secret.size, 0);
+		}
 	}
 	up_write(&mk->secret_sem);
 	if (present)
