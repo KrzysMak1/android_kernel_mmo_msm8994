@@ -28,6 +28,7 @@ struct fscrypt_local_master_key {
 #ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
 	u8 identifier[FSCRYPT_V2_IDENTIFIER_SIZE]; /* immutable lookup identity */
 	struct fscrypt_v2_secret v2_secret;
+	struct list_head v2_claims; /* protected by secret_sem */
 #endif
 	struct rw_semaphore secret_sem;
 	struct mutex lifecycle_mutex;
@@ -84,6 +85,17 @@ int fscrypt_local_insert_v2_secret(struct fscrypt_local_keyring *keyring,
 				   struct fscrypt_v2_secret *secret);
 struct fscrypt_local_master_key *
 fscrypt_local_find_v2(struct fscrypt_local_keyring *keyring, const u8 *identifier);
+
+/*
+ * Pure claim bookkeeping for an already authorized future V2 operation.
+ * Caller holds a structural ref and secret_sem (write for add/remove).
+ * No secret activation/removal, inode access or user authorization is
+ * granted here. There are no current call sites.
+ */
+bool fscrypt_local_v2_has_claim_locked(struct fscrypt_local_master_key *mk);
+unsigned int fscrypt_local_v2_claim_count_locked(struct fscrypt_local_master_key *mk);
+int fscrypt_local_v2_add_claim_locked(struct fscrypt_local_master_key *mk);
+int fscrypt_local_v2_remove_claim_locked(struct fscrypt_local_master_key *mk);
 #endif
 
 /* Internal dormant cipher route; no current filesystem caller. */
