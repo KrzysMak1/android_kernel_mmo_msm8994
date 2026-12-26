@@ -286,6 +286,7 @@ source "fs/9p/Kconfig"
 endif # NETWORK_FILESYSTEMS
 
 source "fs/nls/Kconfig"
+source "fs/unicode/Kconfig"
 source "fs/dlm/Kconfig"
 
 endmenu
