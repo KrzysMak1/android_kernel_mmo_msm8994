@@ -527,7 +527,16 @@ int fscrypt_drop_inode(struct inode *inode)
 	struct fscrypt_info *ci = READ_ONCE(inode->i_crypt_info);
 	struct fscrypt_master_key *mk;
 
-	if (!ci || !ci->ci_master_key_owner)
+	if (!ci)
+		return 0;
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+	if (ci->ci_local_ref.mk) {
+		if (inode->i_state & I_DIRTY)
+			return 0;
+		return !READ_ONCE(ci->ci_local_ref.mk->secret.size);
+	}
+#endif
+	if (!ci->ci_master_key_owner)
 		return 0;
 	mk = ci->ci_master_key_owner->payload.data;
 
