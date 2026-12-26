@@ -316,7 +316,7 @@ static int check_index_in_prev_nodes(struct f2fs_sb_info *sbi,
 	struct inode *inode;
 	unsigned int offset;
 	block_t bidx;
-	int i;
+	int i, err;
 
 	sentry = get_seg_entry(sbi, segno);
 	if (!f2fs_test_bit(blkoff, sentry->cur_valid_map))
@@ -331,7 +331,9 @@ static int check_index_in_prev_nodes(struct f2fs_sb_info *sbi,
 		}
 	}
 
-	sum_page = get_sum_page(sbi, segno);
+	sum_page = f2fs_get_summary_page(sbi, GET_SUM_BLOCK(sbi, segno), true);
+	if (IS_ERR(sum_page))
+		return PTR_ERR(sum_page);
 	sum_node = (struct f2fs_summary_block *)page_address(sum_page);
 	sum = sum_node->entries[blkoff];
 	f2fs_put_page(sum_page, 1);
@@ -378,7 +380,8 @@ got_it:
 		unlock_page(dn->inode_page);
 
 	set_new_dnode(&tdn, inode, NULL, NULL, 0);
-	if (get_dnode_of_data(&tdn, bidx, LOOKUP_NODE))
+	err = get_dnode_of_data(&tdn, bidx, LOOKUP_NODE);
+	if (err)
 		goto out;
 
 	if (tdn.data_blkaddr == blkaddr)
@@ -390,7 +393,8 @@ out:
 		iput(inode);
 	else if (dn->inode_page_locked)
 		lock_page(dn->inode_page);
-	return 0;
+	/* A sparse previous index need not have an existing dnode. */
+	return err == -ENOENT ? 0 : err;
 
 truncate_out:
 	if (datablock_addr(tdn.node_page, tdn.ofs_in_node) == blkaddr)
