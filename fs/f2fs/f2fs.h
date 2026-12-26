@@ -4270,4 +4270,52 @@ static inline int f2fs_checksum12_layout_readonly(struct f2fs_sb_info *sbi,
 	return 0;
 }
 
+/* Raw compression metadata identity only; not a supported mount feature. */
+#define F2FS_FEATURE_COMPRESSION_RAW	0x2000
+#define F2FS_COMPR_FL_RAW		0x00000004
+#define F2FS_COMPRESS_LZ4_RAW		1
+#define F2FS_COMPRESS_EXTRA_36B_SIZE	36
+
+struct f2fs_compression36_layout {
+	unsigned int first_addr;
+	unsigned int direct_addrs;
+	unsigned int cluster_blocks;
+	u64 saved_blocks;
+};
+
+/*
+ * Describe the exact plain 36-byte, LZ4, four-block-cluster, fixed
+ * inline-xattr producer layout. Caller owns stable valid paired raw inode
+ * and superblock. This does not validate cluster addresses, compressed
+ * payload, saved-block accounting or admit any inode or filesystem.
+ */
+static inline int f2fs_compression36_layout_readonly(
+		const struct f2fs_super_block *raw, const struct f2fs_inode *ri,
+		struct f2fs_compression36_layout *layout)
+{
+	struct f2fs_compression36_layout result = { 0 };
+	const u32 features = F2FS_FEATURE_EXTRA_ATTR |
+			     F2FS_FEATURE_COMPRESSION_RAW;
+	unsigned int extra = le16_to_cpu(ri->i_extra_isize);
+
+	if (le32_to_cpu(raw->feature) != features ||
+	    !S_ISREG(le16_to_cpu(ri->i_mode)) ||
+	    le32_to_cpu(ri->i_flags) != F2FS_COMPR_FL_RAW ||
+	    ri->i_inline != (F2FS_EXTRA_ATTR | F2FS_INLINE_XATTR) ||
+	    extra != F2FS_COMPRESS_EXTRA_36B_SIZE ||
+	    !F2FS_FITS_IN_INODE(ri, extra, i_compress_flag) ||
+	    le16_to_cpu(ri->i_inline_xattr_size) ||
+	    le32_to_cpu(ri->i_xattr_nid) ||
+	    ri->i_compress_algorithm != F2FS_COMPRESS_LZ4_RAW ||
+	    ri->i_log_cluster_size != 2 || le16_to_cpu(ri->i_compress_flag))
+		return -EOPNOTSUPP;
+
+	result.first_addr = extra / sizeof(__le32);
+	result.direct_addrs = f2fs_direct_addrs(result.first_addr, true);
+	result.cluster_blocks = 1U << ri->i_log_cluster_size;
+	result.saved_blocks = le64_to_cpu(ri->i_compr_blocks);
+	*layout = result;
+	return 0;
+}
+
 #endif
