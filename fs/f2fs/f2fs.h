@@ -4270,4 +4270,17 @@ static inline int f2fs_checksum12_layout_readonly(struct f2fs_sb_info *sbi,
 	return 0;
 }
 
+#ifdef CONFIG_UNICODE
+/* Dormant plain-directory dcache primitives.  The caller owns stable names,
+ * the private Unicode map and disjoint scratch (PATH_MAX for hash, twice
+ * PATH_MAX for compare).  No dentry operations or RCU policy installed.
+ */
+int f2fs_casefold_dcache_hash(struct inode *dir, const struct unicode_map *um,
+			     const struct qstr *name, unsigned char *scratch,
+			     size_t size, unsigned int *hash);
+int f2fs_casefold_dcache_compare(struct inode *dir, const struct unicode_map *um,
+				const struct qstr *left, const struct qstr *right,
+				unsigned char *scratch, size_t size);
+#endif
+
 #endif
