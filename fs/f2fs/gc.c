@@ -41,22 +41,29 @@ static int gc_thread_func(void *data)
 				kthread_should_stop() || freezing(current),
 				msecs_to_jiffies(wait_ms));
 
-		if (try_to_freeze())
+		if (try_to_freeze()) {
+			stat_other_skip_bggc_count(sbi);
 			continue;
+		}
 		if (kthread_should_stop())
 			break;
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
-		if (!f2fs_clean_mount_workers_ready(sbi))
+		if (!f2fs_clean_mount_workers_ready(sbi)) {
+			stat_other_skip_bggc_count(sbi);
 			continue;
+		}
 #endif
 
 		if (sbi->sb->s_writers.frozen >= SB_FREEZE_WRITE) {
 			increase_sleep_time(gc_th, &wait_ms);
+			stat_other_skip_bggc_count(sbi);
 			continue;
 		}
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
-		if (!f2fs_clean_mount_worker_tryget(sbi))
+		if (!f2fs_clean_mount_worker_tryget(sbi)) {
+			stat_other_skip_bggc_count(sbi);
 			continue;
+		}
 #endif
 
 #ifdef CONFIG_F2FS_FAULT_INJECTION
@@ -83,6 +90,7 @@ static int gc_thread_func(void *data)
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
 			f2fs_clean_mount_worker_put(sbi);
 #endif
+			stat_other_skip_bggc_count(sbi);
 			continue;
 		}
 
@@ -92,6 +100,7 @@ static int gc_thread_func(void *data)
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
 			f2fs_clean_mount_worker_put(sbi);
 #endif
+			stat_io_skip_bggc_count(sbi);
 			continue;
 		}
 
