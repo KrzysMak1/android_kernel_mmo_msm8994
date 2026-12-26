@@ -180,3 +180,13 @@ config EROFS_FS_ZIP_DEFLATE_SINGLE
 	  profile with its exact compression configuration. Compressed input
 	  uses separate reserved pages and cannot use in-place I/O.
 	  Combined formats and other compression algorithms are not selected.
+
+config EROFS_FS_ZIP_ZSTD_WORKSPACE
+	bool "EROFS optional private Zstandard worker workspace"
+	depends on EROFS_FS_ZIP
+	select ZSTD_DECOMPRESS
+	default n
+	help
+	  Prepare one serialized Zstandard stream with a fixed 32 KiB
+	  window and private page-sized discard buffer. No Zstandard
+	  filesystem image is admitted by this option.

@@ -5,6 +5,7 @@
  */
 #include "zdata.h"
 #include "deflate.h"
+#include "zstd_workspace.h"
 #include <linux/prefetch.h>
 
 #include <trace/events/erofs.h>
@@ -241,6 +242,7 @@ static struct workqueue_struct *z_erofs_workqueue __read_mostly;
 void z_erofs_exit_zip_subsystem(void)
 {
 	destroy_workqueue(z_erofs_workqueue);
+	z_erofs_zstd_context_exit();
 	z_erofs_deflate_context_exit();
 	/* Wait for the existing RCU pcluster-free callbacks before slab teardown. */
 	rcu_barrier();
@@ -270,8 +272,10 @@ int __init z_erofs_init_zip_subsystem(void)
 	err = z_erofs_init_workqueue();
 	if (err)
 		z_erofs_destroy_pcluster_pool();
-	else
+	else {
 		z_erofs_deflate_context_init();
+		z_erofs_zstd_context_init();
+	}
 	return err;
 }
 
