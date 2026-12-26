@@ -4174,4 +4174,75 @@ static inline unsigned int f2fs_direct_addrs(unsigned int words, bool xattr)
 	return addrs;
 }
 
+/* Read-only address-overlay descriptor for the independently qualified
+ * checksum-only 12-byte producer.  Counts are words except *_bytes.
+ * direct_addrs is the address capacity, not a license to interpret inline
+ * contents as data block addresses.  Zero inline_*_bytes means absent.
+ */
+struct f2fs_checksum12_layout {
+	unsigned int first_addr;
+	unsigned int direct_addrs;
+	unsigned int inline_data_word;
+	unsigned int inline_data_bytes;
+	unsigned int inline_xattr_word;
+	unsigned int inline_xattr_bytes;
+};
+
+/* The caller owns a complete stable valid raw inode and its superblock and
+ * checksum driver.  This describes a deliberately narrow producer layout;
+ * no node, block-address, xattr-content, or filesystem admission follows.
+ * In particular inline directories, external xattrs and other features
+ * remain outside this qualified profile.
+ */
+static inline int f2fs_checksum12_layout_readonly(struct f2fs_sb_info *sbi,
+					 const struct f2fs_super_block *raw,
+					 const struct f2fs_node *node,
+					 struct f2fs_checksum12_layout *layout)
+{
+	const struct f2fs_inode *ri = &node->i;
+	struct f2fs_checksum12_layout result = { 0 };
+	const u32 features = F2FS_FEATURE_EXTRA_ATTR | F2FS_FEATURE_INODE_CHKSUM;
+	u8 flags;
+	umode_t mode;
+	bool xattr;
+	int err;
+
+	if (le32_to_cpu(raw->feature) != features)
+		return -EOPNOTSUPP;
+	err = f2fs_inode_chksum_match_12b(sbi, raw, node);
+	if (err)
+		return err;
+
+	flags = ri->i_inline;
+	mode = le16_to_cpu(ri->i_mode);
+	if ((!S_ISREG(mode) && !S_ISDIR(mode)) ||
+	    (flags & ~(F2FS_EXTRA_ATTR | F2FS_INLINE_XATTR |
+		       F2FS_INLINE_DATA | F2FS_DATA_EXIST)) ||
+	    le16_to_cpu(ri->i_inline_xattr_size) ||
+	    le32_to_cpu(ri->i_xattr_nid))
+		return -EOPNOTSUPP;
+	if ((flags & F2FS_INLINE_DATA) && !S_ISREG(mode))
+		return -EOPNOTSUPP;
+	if ((flags & F2FS_DATA_EXIST) && !(flags & F2FS_INLINE_DATA))
+		return -EINVAL;
+
+	result.first_addr = F2FS_EXTRA_ATTR_CHKSUM_12B_SIZE / sizeof(__le32);
+	xattr = flags & F2FS_INLINE_XATTR;
+	result.direct_addrs = f2fs_direct_addrs(result.first_addr, xattr);
+	if (xattr) {
+		result.inline_xattr_word = DEF_ADDRS_PER_INODE - F2FS_INLINE_XATTR_ADDRS;
+		result.inline_xattr_bytes = F2FS_INLINE_XATTR_ADDRS * sizeof(__le32);
+	}
+	if (flags & F2FS_INLINE_DATA) {
+		result.inline_data_word = result.first_addr + DEF_INLINE_RESERVED_SIZE;
+		result.inline_data_bytes = (result.direct_addrs - DEF_INLINE_RESERVED_SIZE) *
+					   sizeof(__le32);
+		if (le64_to_cpu(ri->i_size) > result.inline_data_bytes)
+			return -EINVAL;
+	}
+
+	*layout = result;
+	return 0;
+}
+
 #endif
