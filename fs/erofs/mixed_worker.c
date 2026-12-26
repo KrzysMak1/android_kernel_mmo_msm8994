@@ -86,6 +86,8 @@ int erofs_install_checked_mixed_config(struct super_block *sb, void *block0)
 	    sbi->root_nid != le16_to_cpu(dsb->root_nid) ||
 	    sbi->blocks != le32_to_cpu(dsb->blocks) ||
 	    sbi->meta_blkaddr != le32_to_cpu(dsb->meta_blkaddr) ||
+	    sbi->xattr_blkaddr != le32_to_cpu(dsb->xattr_blkaddr) ||
+	    sbi->xattr_blkaddr >= sbi->blocks ||
 	    !sbi->blocks || blknr_to_addr((u64)sbi->blocks) >
 				i_size_read(sb->s_bdev->bd_inode) ||
 	    !erofs_mixed_inode_span_valid(sbi, sbi->root_nid,
@@ -110,8 +112,8 @@ bool erofs_mixed_inode_span_valid(struct erofs_sb_info *sbi,
 	return bytes <= end - pos;
 }
 
-/* The genuine mixed producer keeps the root as a normal raw directory. */
-int erofs_mixed_root_geometry(struct inode *inode)
+/* Validate the full raw block run and optional inline data tail. */
+int erofs_mixed_flat_geometry(struct inode *inode)
 {
 	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
 	struct erofs_inode *vi = EROFS_I(inode);
@@ -119,11 +121,15 @@ int erofs_mixed_root_geometry(struct inode *inode)
 	u64 meta = (u64)vi->inode_isize + vi->xattr_isize;
 	u64 end = blknr_to_addr((u64)sbi->blocks);
 
-	if (!S_ISDIR(inode->i_mode) || !size ||
+	if ((!S_ISREG(inode->i_mode) && !S_ISDIR(inode->i_mode) &&
+	     !S_ISLNK(inode->i_mode)) ||
 	    (vi->datalayout != EROFS_INODE_FLAT_PLAIN &&
 	     vi->datalayout != EROFS_INODE_FLAT_INLINE) ||
 	    !erofs_mixed_inode_span_valid(sbi, vi->nid, meta))
 		return -EOPNOTSUPP;
+	if (!size)
+		return S_ISREG(inode->i_mode) &&
+		       vi->datalayout == EROFS_INODE_FLAT_PLAIN ? 0 : -EOPNOTSUPP;
 	rawbytes = round_up(size, (u64)EROFS_BLKSIZ);
 	if (vi->datalayout == EROFS_INODE_FLAT_INLINE) {
 		rawbytes -= EROFS_BLKSIZ;
@@ -137,6 +143,14 @@ int erofs_mixed_root_geometry(struct inode *inode)
 		return -EOPNOTSUPP;
 	return 0;
 }
+/* The genuine mixed producer keeps root as an ordinary raw directory. */
+int erofs_mixed_root_geometry(struct inode *inode)
+{
+	if (!S_ISDIR(inode->i_mode))
+		return -EOPNOTSUPP;
+	return erofs_mixed_flat_geometry(inode);
+}
+
 #endif
 
 const struct z_erofs_mixed_cfgs *erofs_mixed_config(struct super_block *sb)
