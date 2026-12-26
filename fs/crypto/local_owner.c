@@ -1032,6 +1032,55 @@ int fscrypt_local_remove_own_claim_v2(struct super_block *sb,
 	fscrypt_local_master_key_put(mk);
 	return err;
 }
+/*
+ * Private current-UID/status snapshot. Retain the stricter management
+ * gate until the actual filesystem and user-facing LSM contract exists.
+ * No table allocation, provider change, or user ioctl is performed here.
+ */
+int fscrypt_local_get_v2_status(struct super_block *sb, const u8 *identifier,
+			       struct fscrypt_local_v2_status *status)
+{
+	struct fscrypt_local_v2_status result = {
+		.status = FSCRYPT_KEY_STATUS_ABSENT,
+	};
+	struct fscrypt_local_keyring *keyring;
+	struct fscrypt_local_master_key *mk;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	if (!sb->s_cop)
+		return -EINVAL;
+	keyring = smp_load_acquire(&sb->s_local_master_keys);
+	if (!keyring)
+		goto out;
+	mutex_lock(&keyring->management_mutex);
+	mk = fscrypt_local_find_v2(keyring, identifier);
+	if (mk) {
+		/*
+		 * Last-claim removal drops the secret active anchor after
+		 * releasing secret_sem, but within lifecycle_mutex. Observe
+		 * both fields only after that lifecycle transition finishes.
+		 */
+		mutex_lock(&mk->lifecycle_mutex);
+		down_read(&mk->secret_sem);
+		if (mk->v2_secret.size) {
+			result.status = FSCRYPT_KEY_STATUS_PRESENT;
+			result.user_count = fscrypt_local_v2_claim_count_locked(mk);
+			if (fscrypt_local_v2_has_claim_locked(mk))
+				result.status_flags = FSCRYPT_KEY_STATUS_FLAG_ADDED_BY_SELF;
+		} else if (refcount_read(&mk->active_refs)) {
+			result.status = FSCRYPT_KEY_STATUS_INCOMPLETELY_REMOVED;
+		}
+		up_read(&mk->secret_sem);
+		mutex_unlock(&mk->lifecycle_mutex);
+		fscrypt_local_master_key_put(mk);
+	}
+	mutex_unlock(&keyring->management_mutex);
+out:
+	*status = result;
+	return 0;
+}
+
 #endif
 
 int fscrypt_local_get_master_key_status_v1(struct super_block *sb,

@@ -107,6 +107,14 @@ int fscrypt_local_v2_remove_claim_locked(struct fscrypt_local_master_key *mk);
  */
 int fscrypt_local_remove_own_claim_v2(struct super_block *sb,
 				     const u8 *identifier, bool *files_busy);
+/* Private privileged status snapshot only, not the user ioctl contract. */
+struct fscrypt_local_v2_status {
+	u32 status;
+	u32 status_flags;
+	u32 user_count;
+};
+int fscrypt_local_get_v2_status(struct super_block *sb, const u8 *identifier,
+			       struct fscrypt_local_v2_status *status);
 /* Dormant privileged present-owner own claim; input secret stays private
  * with the caller, no secret replacement or user dispatch. */
 int fscrypt_local_add_present_v2_claim(struct super_block *sb,
