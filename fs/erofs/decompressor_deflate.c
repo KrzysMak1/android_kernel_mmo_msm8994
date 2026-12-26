@@ -7,6 +7,42 @@
 #include <linux/zlib.h>
 #include "deflate.h"
 
+static DEFINE_MUTEX(deflate_workspace_mutex);
+static struct z_erofs_deflate_ctx deflate_workspace;
+
+/* Called before filesystem registration; optional failure leaves it absent. */
+void z_erofs_deflate_context_init(void)
+{
+	unsigned int size = ALIGN(zlib_inflate_workspacesize(), sizeof(unsigned long));
+
+	deflate_workspace.workspace = vmalloc(size + PAGE_SIZE);
+	if (deflate_workspace.workspace)
+		deflate_workspace.scratch = (u8 *)deflate_workspace.workspace + size;
+}
+
+/* The filesystem is unregistered and its worker queue has drained. */
+void z_erofs_deflate_context_exit(void)
+{
+	vfree(deflate_workspace.workspace);
+	deflate_workspace.workspace = NULL;
+	deflate_workspace.scratch = NULL;
+}
+
+struct z_erofs_deflate_ctx *z_erofs_deflate_context_get(void)
+{
+	if (!deflate_workspace.workspace)
+		return NULL;
+	might_sleep();
+	mutex_lock(&deflate_workspace_mutex);
+	return &deflate_workspace;
+}
+
+void z_erofs_deflate_context_put(struct z_erofs_deflate_ctx *ctx)
+{
+	if (ctx)
+		mutex_unlock(&deflate_workspace_mutex);
+}
+
 int z_erofs_deflate_decompress(const struct z_erofs_decompress_req *rq,
 			      void *workspace, u8 *scratch)
 {

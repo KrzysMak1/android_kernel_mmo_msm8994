@@ -160,3 +160,13 @@ config EROFS_FS_LEGACY_DELAYED_CACHE
 	  input page for cache insertion without direct reclaim or emergency
 	  reserves. If cache insertion cannot proceed, keep ordinary
 	  buffered I/O using its existing temporary input page.
+
+config EROFS_FS_ZIP_DEFLATE_WORKSPACE
+	bool "EROFS optional private DEFLATE worker workspace"
+	depends on EROFS_FS_ZIP
+	select ZLIB_INFLATE
+	default n
+	help
+	  Prepare one serialized raw DEFLATE decoder context at filesystem
+	  subsystem initialization. No DEFLATE image is admitted by this
+	  option. The existing LZ4 and literal decoders remain unchanged.

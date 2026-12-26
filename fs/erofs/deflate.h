@@ -14,4 +14,23 @@
 int z_erofs_deflate_decompress(const struct z_erofs_decompress_req *rq,
 			      void *workspace, u8 *scratch);
 
+#ifdef CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE
+struct z_erofs_deflate_ctx {
+	void *workspace;
+	u8 *scratch;
+};
+void z_erofs_deflate_context_init(void);
+void z_erofs_deflate_context_exit(void);
+struct z_erofs_deflate_ctx *z_erofs_deflate_context_get(void);
+void z_erofs_deflate_context_put(struct z_erofs_deflate_ctx *ctx);
+#else
+static inline void z_erofs_deflate_context_init(void) {}
+static inline void z_erofs_deflate_context_exit(void) {}
+static inline struct z_erofs_deflate_ctx *z_erofs_deflate_context_get(void)
+{
+	return NULL;
+}
+static inline void z_erofs_deflate_context_put(struct z_erofs_deflate_ctx *ctx) {}
+#endif
+
 #endif
