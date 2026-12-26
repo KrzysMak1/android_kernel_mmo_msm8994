@@ -363,19 +363,16 @@ static void local_clear_claims_locked(struct fscrypt_local_master_key *mk)
  * the winner's token is initialized before the inode exposes ci.
  * The current key derivation/provider does not select this helper.
  */
-bool fscrypt_local_publish_inode(struct inode *inode, struct fscrypt_info *ci,
-				 struct fscrypt_local_master_key *mk)
+static bool local_publish_inode(struct inode *inode, struct fscrypt_info *ci,
+				struct fscrypt_local_master_key *mk)
 {
 	struct fscrypt_local_inode_ref *ref = &ci->ci_local_ref;
 	bool published;
 
-	if (mk->key_type != FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR ||
-	    !mk->secret.size ||
-	    WARN_ON_ONCE(ci->ci_inode != inode || ci->ci_master_key_owner ||
+	lockdep_assert_held(&mk->secret_sem);
+	if (WARN_ON_ONCE(ci->ci_inode != inode || ci->ci_master_key_owner ||
 			 ref->mk || ref->inode || !list_empty(&ref->link) ||
-			 mk->keyring != smp_load_acquire(&inode->i_sb->s_local_master_keys) ||
-			 memcmp(ci->ci_master_key, mk->descriptor,
-				FS_KEY_DESCRIPTOR_SIZE)))
+			 mk->keyring != smp_load_acquire(&inode->i_sb->s_local_master_keys)))
 		return false;
 
 	refcount_inc(&mk->active_refs);
@@ -395,6 +392,37 @@ bool fscrypt_local_publish_inode(struct inode *inode, struct fscrypt_info *ci,
 		local_put_activeref(mk);
 	return published;
 }
+
+bool fscrypt_local_publish_inode(struct inode *inode, struct fscrypt_info *ci,
+				 struct fscrypt_local_master_key *mk)
+{
+	if (mk->key_type != FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR ||
+	    !mk->secret.size ||
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+	    ci->ci_context_format != FS_ENCRYPTION_CONTEXT_FORMAT_V1 ||
+#endif
+	    WARN_ON_ONCE(memcmp(ci->ci_master_key, mk->descriptor,
+				FS_KEY_DESCRIPTOR_SIZE)))
+		return false;
+	return local_publish_inode(inode, ci, mk);
+}
+
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+/* Private prepared V2 inode only; no current provider selects this path. */
+bool fscrypt_local_publish_inode_v2(struct inode *inode, struct fscrypt_info *ci,
+				    struct fscrypt_local_master_key *mk)
+{
+	if (mk->key_type != FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER ||
+	    !mk->v2_secret.size || !mk->v2_secret.hkdf.hmac_tfm ||
+	    ci->ci_context_format != FSCRYPT_V2_CONTEXT_VERSION ||
+	    !ci->ci_ctfm ||
+	    !fscrypt_v2_default_policy_valid(&ci->ci_v2_policy) ||
+	    WARN_ON_ONCE(memcmp(ci->ci_v2_policy.master_key_identifier,
+				mk->identifier, FSCRYPT_V2_IDENTIFIER_SIZE)))
+		return false;
+	return local_publish_inode(inode, ci, mk);
+}
+#endif
 
 void fscrypt_local_unlink_inode(struct fscrypt_local_inode_ref *ref)
 {
