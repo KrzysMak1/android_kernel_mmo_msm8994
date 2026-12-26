@@ -5,6 +5,7 @@
  * Copyright 2019 Google LLC.
  */
 #include <linux/key-type.h>
+#include <linux/fscrypt.h>
 #include <linux/capability.h>
 #include <linux/cred.h>
 #include <linux/err.h>
@@ -431,25 +432,17 @@ int fscrypt_get_master_key_status_v1(struct super_block *sb, const u8 *descripto
  * This payload matches Android's fixed 8-byte provisioning header.
  * Registering the type is deliberately a separate integration step.
  */
-struct fscrypt_provisioning_v1_payload {
-	u32 type;
-	u32 __reserved;
-	u8 raw[];
-};
-
-#define FSCRYPT_PROVISIONING_V1_DESCRIPTOR 1
-
 static int fscrypt_provisioning_v1_instantiate(struct key *key,
 					       struct key_preparsed_payload *prep)
 {
-	const struct fscrypt_provisioning_v1_payload *input = prep->data;
-	struct fscrypt_provisioning_v1_payload *payload;
+	const struct fscrypt_provisioning_key_payload *input = prep->data;
+	struct fscrypt_provisioning_key_payload *payload;
 	size_t size;
 	int err;
 
 	if (!input || prep->datalen < sizeof(*input) + FS_CRYPTO_BLOCK_SIZE ||
 	    prep->datalen > sizeof(*input) + FS_MAX_KEY_SIZE ||
-	    input->type != FSCRYPT_PROVISIONING_V1_DESCRIPTOR ||
+	    input->type != FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR ||
 	    input->__reserved)
 		return -EINVAL;
 	size = prep->datalen - sizeof(*input);
@@ -490,7 +483,7 @@ static struct key_type key_type_fscrypt_provisioning_v1 = {
 int fscrypt_add_master_key_v1_by_id(struct super_block *sb,
 				   const u8 *descriptor, u32 key_id)
 {
-	const struct fscrypt_provisioning_v1_payload *payload;
+	const struct fscrypt_provisioning_key_payload *payload;
 	struct fscrypt_key secret = { };
 	key_ref_t ref;
 	struct key *key;
@@ -515,7 +508,7 @@ int fscrypt_add_master_key_v1_by_id(struct super_block *sb,
 	payload = key->payload.data;
 	if (!payload || key->datalen < sizeof(*payload) + FS_CRYPTO_BLOCK_SIZE ||
 	    key->datalen > sizeof(*payload) + FS_MAX_KEY_SIZE ||
-	    payload->type != FSCRYPT_PROVISIONING_V1_DESCRIPTOR ||
+	    payload->type != FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR ||
 	    payload->__reserved)
 		goto out_unlock;
 	secret.size = key->datalen - sizeof(*payload);

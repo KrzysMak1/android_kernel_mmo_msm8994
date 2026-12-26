@@ -98,6 +98,10 @@ enum fscrypt_v1_key_status {
 };
 int fscrypt_get_master_key_status_v1(struct super_block *, const u8 *,
 				    enum fscrypt_v1_key_status *);
+int fscrypt_ioctl_add_key_v1(struct file *, void __user *);
+int fscrypt_ioctl_remove_key_v1(struct file *, void __user *);
+int fscrypt_ioctl_remove_key_all_users_v1(struct file *, void __user *);
+int fscrypt_ioctl_get_key_status_v1(struct file *, void __user *);
 #endif
 
 typedef enum {
