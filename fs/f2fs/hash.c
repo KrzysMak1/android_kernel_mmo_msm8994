@@ -17,6 +17,10 @@
 #include <linux/f2fs_fs.h>
 #include <linux/cryptohash.h>
 #include <linux/pagemap.h>
+#ifdef CONFIG_UNICODE
+#include <linux/unicode.h>
+#include <linux/limits.h>
+#endif
 
 #include "f2fs.h"
 
@@ -70,22 +74,12 @@ static void str2hashbuf(const unsigned char *msg, size_t len,
 		*buf++ = pad;
 }
 
-f2fs_hash_t f2fs_dentry_hash(const struct qstr *name_info,
-				struct fscrypt_name *fname)
+static f2fs_hash_t f2fs_hash_bytes(const unsigned char *name, size_t len)
 {
 	__u32 hash;
 	f2fs_hash_t f2fs_hash;
 	const unsigned char *p;
 	__u32 in[8], buf[4];
-	const unsigned char *name = name_info->name;
-	size_t len = name_info->len;
-
-	/* encrypted bigname case */
-	if (fname && !fname->disk_name.name)
-		return cpu_to_le32(fname->hash);
-
-	if (is_dot_dotdot(name_info))
-		return 0;
 
 	/* Initialize the default seed for the hash checksum functions */
 	buf[0] = 0x67452301;
@@ -106,3 +100,73 @@ f2fs_hash_t f2fs_dentry_hash(const struct qstr *name_info,
 	f2fs_hash = cpu_to_le32(hash & ~F2FS_HASH_COL_BIT);
 	return f2fs_hash;
 }
+
+f2fs_hash_t f2fs_dentry_hash(const struct qstr *name_info,
+				struct fscrypt_name *fname)
+{
+	/* encrypted bigname case */
+	if (fname && !fname->disk_name.name)
+		return cpu_to_le32(fname->hash);
+
+	if (is_dot_dotdot(name_info))
+		return 0;
+
+	return f2fs_hash_bytes(name_info->name, name_info->len);
+}
+
+#ifdef CONFIG_UNICODE
+/*
+ * Prepare an ordinary plain directory name using the exact on-disk
+ * Unicode 12.1 encoding. The caller owns a separate PATH_MAX scratch
+ * buffer; the folded qstr refers to that buffer, not on-disk storage.
+ * Original special names retain their zero hash. Other names must fit
+ * the modern F2FS_NAME_LEN buffer (including the terminator) and have
+ * a nonempty fold before a disk hash is provided. PATH_MAX scratch
+ * permits classifying valid expansions without deciding fallback policy.
+ *
+ * No casefold lookup policy, encrypted-name forwarding, opaque fallback
+ * or filesystem feature is enabled by this helper.
+ */
+int f2fs_prepare_casefold_name(struct inode *dir, const struct unicode_map *um,
+				const struct qstr *name, unsigned char *buffer,
+				size_t size, struct qstr *folded, f2fs_hash_t *hash)
+{
+	struct qstr prepared = { .name = buffer };
+	int len;
+
+	if (!dir || !um || um->version != UNICODE_AGE(12, 1, 0) ||
+	    !name || !name->name || !name->len || name->len > F2FS_NAME_LEN ||
+	    !buffer || size < PATH_MAX || !folded || !hash ||
+	    !S_ISDIR(dir->i_mode) || f2fs_encrypted_inode(dir))
+		return -EINVAL;
+	if (memchr(name->name, 0, name->len) ||
+	    memchr(name->name, '/', name->len) || folded == name)
+		return -EINVAL;
+	/* Normalization reads the source while emitting into scratch. */
+	if ((unsigned long)buffer <= (unsigned long)name->name ?
+	    (unsigned long)name->name - (unsigned long)buffer < PATH_MAX :
+	    (unsigned long)buffer - (unsigned long)name->name < name->len)
+		return -EINVAL;
+
+	if (is_dot_dotdot(name)) {
+		memcpy(buffer, name->name, name->len);
+		buffer[name->len] = '\0';
+		prepared.len = name->len;
+		*hash = 0;
+	} else {
+		len = utf8_casefold(um, name, buffer, PATH_MAX);
+		if (len < 0)
+			return len;
+		if (len >= F2FS_NAME_LEN)
+			return -ENAMETOOLONG;
+		if (!len)
+			return -EOPNOTSUPP;
+		prepared.len = len;
+		if (is_dot_dotdot(&prepared))
+			return -EOPNOTSUPP;
+		*hash = f2fs_hash_bytes(prepared.name, prepared.len);
+	}
+	*folded = prepared;
+	return 0;
+}
+#endif
