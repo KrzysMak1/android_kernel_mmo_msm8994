@@ -211,6 +211,14 @@ int fscrypt_v2_policy_from_context(const void *raw, size_t raw_size,
 				  struct fscrypt_v2_policy *,
 				  u8 nonce[FS_KEY_DERIVATION_NONCE_SIZE]);
 
+/*
+ * Private quota-backed V2 claim-ticket prerequisite. Do not initialize
+ * its key type until the complete per-user claim owner is integrated.
+ * Allocation returns an unlinked, held key; it grants no master access.
+ */
+int __init fscrypt_init_v2_claim_type(void);
+struct key *fscrypt_alloc_v2_claim(const u8 identifier[FSCRYPT_V2_IDENTIFIER_SIZE]);
+
 /* Only the normal raw V2 master-key and per-file derivation lower layer. */
 #define FSCRYPT_V2_MIN_RAW_KEY_SIZE 16
 
