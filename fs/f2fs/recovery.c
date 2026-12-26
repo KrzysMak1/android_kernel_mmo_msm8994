@@ -440,16 +440,66 @@ static bool f2fs_por_checkpoint_block(struct f2fs_sb_info *sbi,
 				block_t addr, bool node, bool allocated)
 {
 	struct seg_entry *se;
+	unsigned int off;
 	bool valid;
 
 	if (!is_valid_blkaddr(sbi, addr, META_POR))
 		return false;
+	off = GET_BLKOFF_FROM_SEG0(sbi, addr);
 	mutex_lock(&SIT_I(sbi)->sentry_lock);
 	se = get_seg_entry(sbi, GET_SEGNO(sbi, addr));
 	valid = se->type < NR_CURSEG_TYPE &&
 		(!!IS_NODESEG(se->type) == node) &&
-		(!!f2fs_test_bit(GET_BLKOFF_FROM_SEG0(sbi, addr),
-					se->cur_valid_map) == allocated);
+		(!!f2fs_test_bit(off, se->cur_valid_map) == allocated) &&
+		(!!f2fs_test_bit(off, se->ckpt_valid_map) == allocated);
+	mutex_unlock(&SIT_I(sbi)->sentry_lock);
+	return valid;
+}
+
+/*
+ * Evidence for a future owner retaining a single original LFS warm
+ * segment. This observes current allocator ownership and the committed
+ * and current SIT bits under their existing locks. No reservation,
+ * relocation, mutation or permission to replay is provided here.
+ */
+static bool f2fs_por_warm_pair(struct f2fs_sb_info *sbi,
+				block_t blkaddr, block_t next)
+{
+	struct curseg_info *curseg = CURSEG_I(sbi, CURSEG_WARM_NODE);
+	struct free_segmap_info *free_i = FREE_I(sbi);
+	struct seg_entry *se;
+	unsigned int off;
+	bool valid;
+
+	lockdep_assert_held(&sbi->cp_mutex);
+	if (!sbi->segs_per_sec ||
+	    curseg->alloc_type != LFS ||
+	    curseg->segno >= MAIN_SEGS(sbi) ||
+	    (u64)curseg->next_blkoff + 1 >= sbi->blocks_per_seg ||
+	    blkaddr != NEXT_FREE_BLKADDR(sbi, curseg) ||
+	    (u64)next != (u64)blkaddr + 1 ||
+	    !is_valid_blkaddr(sbi, blkaddr, META_POR) ||
+	    !is_valid_blkaddr(sbi, next, META_POR) ||
+	    GET_SEGNO(sbi, next) != curseg->segno)
+		return false;
+
+	/* The unpublished owner has no concurrent allocator workers. */
+	spin_lock(&free_i->segmap_lock);
+	valid = test_bit(curseg->segno, free_i->free_segmap) &&
+		test_bit(GET_SEC_FROM_SEG(sbi, curseg->segno),
+				free_i->free_secmap);
+	spin_unlock(&free_i->segmap_lock);
+	if (!valid)
+		return false;
+
+	off = GET_BLKOFF_FROM_SEG0(sbi, blkaddr);
+	mutex_lock(&SIT_I(sbi)->sentry_lock);
+	se = get_seg_entry(sbi, curseg->segno);
+	valid = se->type == CURSEG_WARM_NODE &&
+		!f2fs_test_bit(off, se->cur_valid_map) &&
+		!f2fs_test_bit(off + 1, se->cur_valid_map) &&
+		!f2fs_test_bit(off, se->ckpt_valid_map) &&
+		!f2fs_test_bit(off + 1, se->ckpt_valid_map);
 	mutex_unlock(&SIT_I(sbi)->sentry_lock);
 	return valid;
 }
@@ -599,7 +649,8 @@ static int f2fs_hidden_por_existing_inode(struct f2fs_sb_info *sbi,
 	 * Every longer replay chain remains under the existing refusal.
 	 */
 	next = next_blkaddr_of_node(logged);
-	if (next == blkaddr || next < first || next >= end)
+	if (next == blkaddr || next < first || next >= end ||
+	    !f2fs_por_warm_pair(sbi, blkaddr, next))
 		goto out_logged;
 	tail = get_recovery_node_page(sbi, next);
 	if (IS_ERR(tail)) {
