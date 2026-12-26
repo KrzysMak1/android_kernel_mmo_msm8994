@@ -180,3 +180,16 @@ config EROFS_FS_ZIP_DEFLATE_SINGLE
 	  profile with its exact compression configuration. Compressed input
 	  uses separate reserved pages and cannot use in-place I/O.
 	  Combined formats and other compression algorithms are not selected.
+
+
+config EROFS_FS_ZIP_MICROLZMA_WORKSPACE
+	bool "EROFS optional private MicroLZMA worker workspace"
+	depends on EROFS_FS_ZIP
+	select XZ_DEC
+	select XZ_DEC_MICROLZMA
+	default n
+	help
+	  Prepare one serialized MicroLZMA decoder context with the fixed
+	  32 KiB dictionary used by the qualified one-page producer profile.
+	  No MicroLZMA image is admitted by this option. Existing LZ4,
+	  literal and DEFLATE decoders remain unchanged.
