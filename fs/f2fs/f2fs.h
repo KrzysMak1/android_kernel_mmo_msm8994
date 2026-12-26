@@ -3393,6 +3393,9 @@ struct unicode_map;
 int f2fs_prepare_casefold_name(struct inode *dir, const struct unicode_map *um,
 				const struct qstr *name, unsigned char *buffer,
 				size_t size, struct qstr *folded, f2fs_hash_t *hash);
+int f2fs_find_casefold_dentry(const struct f2fs_dentry_ptr *d,
+			     const struct unicode_map *um,
+			     const struct qstr *folded, f2fs_hash_t hash);
 #endif
 
 
