@@ -357,6 +357,32 @@ config EROFS_FS_MIXED_LZ4_16K_ADMISSION
 	  foreground decoding constraints are unchanged. No HEAD2,
 	  compressed inline data, other mixed bitmaps or wider input is added.
 
+config EROFS_FS_MIXED_LZ4_32K_ADMISSION
+	bool "EROFS bounded mixed 32 KiB LZ4 physical clusters"
+	depends on EROFS_FS_MIXED_CODEC_ADMISSION && EROFS_FS_LZ4_64K_PCLUSTER
+	default n
+	help
+	  Select the qualified four-codec bitmap (0x0f) with its exact
+	  eight-physical-page LZ4 record. LZ4 compressed inputs may use
+	  one to eight pages, other compressed codecs and literal PLAIN
+	  exactly one page, even if the mixed stream 8 KiB option is selected.
+	  Read-only, disabled cache, one compressed codec per inode and
+	  foreground decoding constraints are unchanged. No HEAD2,
+	  compressed inline data, other mixed bitmaps or wider input is added.
+
+config EROFS_FS_MIXED_LZ4_64K_ADMISSION
+	bool "EROFS bounded mixed 64 KiB LZ4 physical clusters"
+	depends on EROFS_FS_MIXED_CODEC_ADMISSION && EROFS_FS_LZ4_64K_PCLUSTER
+	default n
+	help
+	  Select the qualified four-codec bitmap (0x0f) with its exact
+	  sixteen-physical-page LZ4 record. LZ4 compressed inputs may use
+	  one to sixteen pages, other compressed codecs and literal PLAIN
+	  exactly one page, even if the mixed stream 8 KiB option is selected.
+	  Read-only, disabled cache, one compressed codec per inode and
+	  foreground decoding constraints are unchanged. No HEAD2,
+	  compressed inline data, other mixed bitmaps or wider input is added.
+
 config EROFS_FS_MIXED_STREAM_8K_ADMISSION
 	bool "EROFS bounded mixed 8 KiB stream codec physical clusters"
 	depends on EROFS_FS_MIXED_CODEC_ADMISSION && EROFS_FS_LZ4_8K_PCLUSTER

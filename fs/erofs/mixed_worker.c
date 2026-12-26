@@ -31,9 +31,14 @@ static int __erofs_prepare_mixed_config(struct super_block *sb,
 	if (publish_mask && lz4_blocks == 4)
 		return -EOPNOTSUPP;
 #endif
-	/* Cap8/16 remain private preparations, never mount publication. */
-	if (publish_mask && (lz4_blocks == 8 || lz4_blocks == 16))
+#ifndef CONFIG_EROFS_FS_MIXED_LZ4_32K_ADMISSION
+	if (publish_mask && lz4_blocks == 8)
 		return -EOPNOTSUPP;
+#endif
+#ifndef CONFIG_EROFS_FS_MIXED_LZ4_64K_ADMISSION
+	if (publish_mask && lz4_blocks == 16)
+		return -EOPNOTSUPP;
+#endif
 	/* Exact cap4/8/16 policy; stream input remains one page. */
 	if ((lz4_blocks == 4 || lz4_blocks == 8 || lz4_blocks == 16) && (stream_8k_mask ||
 	    !IS_ENABLED(CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP) ||
@@ -215,6 +220,30 @@ static bool erofs_mixed_lz4_16k_selected(const struct erofs_super_block *dsb)
 }
 #endif
 
+#if defined(CONFIG_EROFS_FS_MIXED_LZ4_32K_ADMISSION) || \
+    defined(CONFIG_EROFS_FS_MIXED_LZ4_64K_ADMISSION)
+/* The checked caller owns block 0; each exact width has its own option.
+ * This only selects the parser, which still validates every field.
+ */
+static bool erofs_mixed_lz4_wide_selected(const struct erofs_super_block *dsb,
+					 unsigned int blocks)
+{
+	const u8 *record = (const u8 *)dsb + sizeof(*dsb);
+	struct z_erofs_lz4_cfgs lz4;
+	__le16 len;
+
+	if (dsb->sb_extslots ||
+	    le16_to_cpu(dsb->u1.available_compr_algs) != Z_EROFS_MIXED_DISK_MASK)
+		return false;
+	memcpy(&len, record, sizeof(len));
+	if (le16_to_cpu(len) != sizeof(lz4))
+		return false;
+	memcpy(&lz4, record + sizeof(len), sizeof(lz4));
+	return le16_to_cpu(lz4.max_pclusterblks) == blocks &&
+	       le16_to_cpu(lz4.max_distance) == 65535;
+}
+#endif
+
 #ifdef CONFIG_EROFS_FS_MIXED_STREAM_8K_ADMISSION
 /* A selected mixed bitmap may authorize its present stream codecs.
  * The checked parser still validates each record; no field encodes width.
@@ -277,6 +306,22 @@ int erofs_install_checked_mixed_config(struct super_block *sb, void *block0)
 		if (!(sb->s_flags & MS_RDONLY))
 			return -EROFS;
 		return __erofs_prepare_mixed_config(sb, dsb, true, 4, 0);
+	}
+#endif
+#ifdef CONFIG_EROFS_FS_MIXED_LZ4_32K_ADMISSION
+	/* Exact cap8 is disjoint; no stream8K authority is inherited. */
+	if (erofs_mixed_lz4_wide_selected(dsb, 8)) {
+		if (!(sb->s_flags & MS_RDONLY))
+			return -EROFS;
+		return __erofs_prepare_mixed_config(sb, dsb, true, 8, 0);
+	}
+#endif
+#ifdef CONFIG_EROFS_FS_MIXED_LZ4_64K_ADMISSION
+	/* Exact cap16 is disjoint; no stream8K authority is inherited. */
+	if (erofs_mixed_lz4_wide_selected(dsb, 16)) {
+		if (!(sb->s_flags & MS_RDONLY))
+			return -EROFS;
+		return __erofs_prepare_mixed_config(sb, dsb, true, 16, 0);
 	}
 #endif
 #ifdef CONFIG_EROFS_FS_MIXED_STREAM_8K_ADMISSION
