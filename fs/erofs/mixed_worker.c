@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "mixed_worker.h"
+#include "bounded_geometry.h"
 #include "mixed_identity.h"
 #include "deflate.h"
 #include "microlzma.h"
@@ -193,7 +194,7 @@ int erofs_install_checked_mixed_config(struct super_block *sb, void *block0)
 	    sbi->xattr_blkaddr >= sbi->blocks ||
 	    !sbi->blocks || blknr_to_addr((u64)sbi->blocks) >
 				i_size_read(sb->s_bdev->bd_inode) ||
-	    !erofs_mixed_inode_span_valid(sbi, sbi->root_nid,
+	    !erofs_bounded_inode_span_valid(sbi, sbi->root_nid,
 					 sizeof(struct erofs_inode_compact)))
 		return -EOPNOTSUPP;
 	ret = erofs_superblock_csum_verify(sb, block0);
@@ -214,58 +215,6 @@ int erofs_install_checked_mixed_config(struct super_block *sb, void *block0)
 #endif
 	return __erofs_prepare_mixed_config(sb, dsb, true, false,
 					   stream_8k_mask);
-}
-bool erofs_mixed_inode_span_valid(struct erofs_sb_info *sbi,
-				  erofs_nid_t nid, u64 bytes)
-{
-	u64 base = blknr_to_addr((u64)sbi->meta_blkaddr);
-	u64 end = blknr_to_addr((u64)sbi->blocks);
-	u64 pos;
-
-	if (!bytes || sbi->islotbits != 5 || base >= end ||
-	    nid > ((end - base - 1) >> sbi->islotbits))
-		return false;
-	pos = iloc(sbi, nid);
-	return bytes <= end - pos;
-}
-
-/* Validate the full raw block run and optional inline data tail. */
-int erofs_mixed_flat_geometry(struct inode *inode)
-{
-	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
-	struct erofs_inode *vi = EROFS_I(inode);
-	u64 size = i_size_read(inode), rawbytes, pos;
-	u64 meta = (u64)vi->inode_isize + vi->xattr_isize;
-	u64 end = blknr_to_addr((u64)sbi->blocks);
-
-	if ((!S_ISREG(inode->i_mode) && !S_ISDIR(inode->i_mode) &&
-	     !S_ISLNK(inode->i_mode)) ||
-	    (vi->datalayout != EROFS_INODE_FLAT_PLAIN &&
-	     vi->datalayout != EROFS_INODE_FLAT_INLINE) ||
-	    !erofs_mixed_inode_span_valid(sbi, vi->nid, meta))
-		return -EOPNOTSUPP;
-	if (!size)
-		return S_ISREG(inode->i_mode) &&
-		       vi->datalayout == EROFS_INODE_FLAT_PLAIN ? 0 : -EOPNOTSUPP;
-	rawbytes = round_up(size, (u64)EROFS_BLKSIZ);
-	if (vi->datalayout == EROFS_INODE_FLAT_INLINE) {
-		rawbytes -= EROFS_BLKSIZ;
-		pos = iloc(sbi, vi->nid) + meta;
-		if (!erofs_mixed_inode_span_valid(sbi, vi->nid, meta + size - rawbytes) ||
-		    size - rawbytes > EROFS_BLKSIZ - erofs_blkoff(pos))
-			return -EOPNOTSUPP;
-	}
-	pos = blknr_to_addr((u64)vi->raw_blkaddr);
-	if (rawbytes && (pos >= end || rawbytes > end - pos))
-		return -EOPNOTSUPP;
-	return 0;
-}
-/* The genuine mixed producer keeps root as an ordinary raw directory. */
-int erofs_mixed_root_geometry(struct inode *inode)
-{
-	if (!S_ISDIR(inode->i_mode))
-		return -EOPNOTSUPP;
-	return erofs_mixed_flat_geometry(inode);
 }
 
 #endif

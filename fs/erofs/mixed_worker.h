@@ -16,10 +16,6 @@ struct z_erofs_mixed_worker {
 };
 
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
-bool erofs_mixed_inode_span_valid(struct erofs_sb_info *sbi,
-				  erofs_nid_t nid, u64 bytes);
-int erofs_mixed_flat_geometry(struct inode *inode);
-int erofs_mixed_root_geometry(struct inode *inode);
 int erofs_install_checked_mixed_config(struct super_block *sb, void *block0);
 int erofs_superblock_csum_verify(struct super_block *sb, void *sbdata);
 #endif

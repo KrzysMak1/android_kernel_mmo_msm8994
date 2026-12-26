@@ -11,6 +11,7 @@
 #include <linux/crc32c.h>
 #include "xattr.h"
 #include "compress.h"
+#include "bounded_geometry.h"
 #include "deflate.h"
 #include "microlzma.h"
 #include "zstd_workspace.h"
@@ -202,6 +203,9 @@ static bool erofs_single_codec_compat(struct erofs_sb_info *sbi)
 #ifdef CONFIG_EROFS_FS_ZIP
 int erofs_prepare_pure_stream_8k(struct super_block *sb, u8 runtime)
 {
+#ifndef EROFS_BOUNDED_GEOMETRY
+	return -EOPNOTSUPP;
+#else
 	struct erofs_sb_info *sbi = EROFS_SB(sb);
 
 	if (!IS_BUILTIN(CONFIG_EROFS_FS) ||
@@ -220,8 +224,15 @@ int erofs_prepare_pure_stream_8k(struct super_block *sb, u8 runtime)
 	if (READ_ONCE(sbi->mixed_cfg_ready))
 		return -EOPNOTSUPP;
 #endif
+	if (!sb->s_bdev || !sb->s_bdev->bd_inode || !sbi->blocks ||
+	    sbi->xattr_blkaddr >= sbi->blocks ||
+	    blknr_to_addr((u64)sbi->blocks) > i_size_read(sb->s_bdev->bd_inode) ||
+	    !erofs_bounded_inode_span_valid(sbi, sbi->root_nid,
+					   sizeof(struct erofs_inode_compact)))
+		return -EOPNOTSUPP;
 	sbi->pure_stream_8k_runtime = runtime;
 	return 0;
+#endif
 }
 #endif
 
@@ -522,6 +533,10 @@ static int erofs_build_cache_strategy(struct super_block *sb,
 	if (!err && erofs_mixed_config(sb) && strategy != EROFS_ZIP_CACHE_DISABLED)
 		err = -EOPNOTSUPP;
 #endif
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	if (!err && z_erofs_pure_stream_8k(sbi) && strategy != EROFS_ZIP_CACHE_DISABLED)
+		err = -EOPNOTSUPP;
+#endif
 	if (!err) {
 #ifdef CONFIG_EROFS_FS_LEGACY_DELAYED_CACHE
 		/* Do not change the cache policy of active collections. */
@@ -569,6 +584,9 @@ enum {
 	Opt_acl,
 	Opt_noacl,
 	Opt_cache_strategy,
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	Opt_pure_stream_8k,
+#endif
 	Opt_err
 };
 
@@ -578,8 +596,39 @@ static match_table_t erofs_tokens = {
 	{Opt_acl, "acl"},
 	{Opt_noacl, "noacl"},
 	{Opt_cache_strategy, "cache_strategy=%s"},
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	{Opt_pure_stream_8k, "pure_stream_8k"},
+#endif
 	{Opt_err, NULL}
 };
+
+/* mount_bdev skips fill_super and the destructive option parser on reuse.
+ * Observe only the exact private token and its required cache policy before
+ * that call, even when the feature is not built. Ordinary mounts retain
+ * the existing option handling.
+ */
+static int erofs_scan_pure_stream_8k_options(const char *options, bool *requested)
+{
+	const char *p = options;
+	bool cache_disabled = true;
+
+	*requested = false;
+	while (p && *p) {
+		const char *end = strchr(p, ',');
+		size_t len = end ? end - p : strlen(p);
+
+		if (len == sizeof("pure_stream_8k") - 1 &&
+		    !memcmp(p, "pure_stream_8k", len))
+			*requested = true;
+		else if (len >= sizeof("cache_strategy=") - 1 &&
+			 !memcmp(p, "cache_strategy=", sizeof("cache_strategy=") - 1) &&
+			 (len != sizeof("cache_strategy=disabled") - 1 ||
+			  memcmp(p, "cache_strategy=disabled", len)))
+			cache_disabled = false;
+		p = end ? end + 1 : NULL;
+	}
+	return *requested && !cache_disabled ? -EOPNOTSUPP : 0;
+}
 
 static int erofs_parse_options(struct super_block *sb, char *options,
 			       bool remount)
@@ -636,6 +685,11 @@ static int erofs_parse_options(struct super_block *sb, char *options,
 			if (err)
 				return err;
 			break;
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+		case Opt_pure_stream_8k:
+			/* Selection occurs only in fill_super, not this parser. */
+			break;
+#endif
 		default:
 			erofs_err(sb, "Unrecognized mount option \"%s\" or missing value", p);
 			return -EINVAL;
@@ -704,8 +758,19 @@ static int erofs_fill_super(struct super_block *sb, void *data, int silent)
 	struct inode *inode;
 	struct erofs_sb_info *sbi;
 	int err;
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	bool pure_stream_8k;
+#endif
 
 	sb->s_magic = EROFS_SUPER_MAGIC;
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	err = erofs_scan_pure_stream_8k_options(data, &pure_stream_8k);
+	if (err)
+		return err;
+	/* Test the original VFS request before the legacy forced RO flag. */
+	if (pure_stream_8k && !(sb->s_flags & MS_RDONLY))
+		return -EROFS;
+#endif
 
 	if (!sb_set_blocksize(sb, EROFS_BLKSIZ)) {
 		erofs_err(sb, "failed to set erofs blksize");
@@ -736,6 +801,14 @@ static int erofs_fill_super(struct super_block *sb, void *data, int silent)
 	err = erofs_parse_options(sb, data, false);
 	if (err)
 		return err;
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	if (pure_stream_8k) {
+		err = erofs_prepare_pure_stream_8k(sb,
+				z_erofs_pure_runtime_format(sbi, true, 0));
+		if (err)
+			return err;
+	}
+#endif
 
 	if (test_opt(sbi, POSIX_ACL))
 		sb->s_flags |= MS_POSIXACL;
@@ -777,7 +850,42 @@ static int erofs_fill_super(struct super_block *sb, void *data, int silent)
 static struct dentry *erofs_mount(struct file_system_type *fs_type, int flags,
 				  const char *dev_name, void *data)
 {
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	struct dentry *root;
+	struct super_block *sb;
+	struct erofs_sb_info *sbi;
+#endif
+	bool requested;
+	int err;
+
+	err = erofs_scan_pure_stream_8k_options(data, &requested);
+	if (err)
+		return ERR_PTR(err);
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	if (requested && !(flags & MS_RDONLY))
+		return ERR_PTR(-EROFS);
+	root = mount_bdev(fs_type, flags, dev_name, data, erofs_fill_super);
+	if (IS_ERR(root))
+		return root;
+	/* mount_bdev returns a root reference and active SB with s_umount
+	 * write-held, including reuse. Match the immutable selected policy
+	 * before handing ownership to mount_fs. Use its standard unwind.
+	 */
+	sb = root->d_sb;
+	sbi = EROFS_SB(sb);
+	if (requested != z_erofs_pure_stream_8k(sbi) ||
+	    (requested && (!(sb->s_flags & MS_RDONLY) ||
+			  sbi->cache_strategy != EROFS_ZIP_CACHE_DISABLED))) {
+		dput(root);
+		deactivate_locked_super(sb);
+		return ERR_PTR(-EBUSY);
+	}
+	return root;
+#else
+	if (requested)
+		return ERR_PTR(-EOPNOTSUPP);
 	return mount_bdev(fs_type, flags, dev_name, data, erofs_fill_super);
+#endif
 }
 
 /*
@@ -913,6 +1021,10 @@ static int erofs_show_options(struct seq_file *seq, struct dentry *root)
 		seq_puts(seq, ",noacl");
 #endif
 #ifdef CONFIG_EROFS_FS_ZIP
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	if (z_erofs_pure_stream_8k(sbi))
+		seq_puts(seq, ",pure_stream_8k");
+#endif
 	if (sbi->cache_strategy == EROFS_ZIP_CACHE_DISABLED) {
 		seq_puts(seq, ",cache_strategy=disabled");
 	} else if (sbi->cache_strategy == EROFS_ZIP_CACHE_READAHEAD) {
@@ -929,8 +1041,20 @@ static int erofs_remount(struct super_block *sb, int *flags, char *data)
 	struct erofs_sb_info *sbi = EROFS_SB(sb);
 	unsigned int org_mnt_opt = sbi->mount_opt;
 	int err;
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	bool requested;
+#endif
 
 	DBG_BUGON(!(sb->s_flags & MS_RDONLY));
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	err = erofs_scan_pure_stream_8k_options(data, &requested);
+	if (err)
+		return err;
+	if (requested && !z_erofs_pure_stream_8k(sbi))
+		return -EOPNOTSUPP;
+	if (z_erofs_pure_stream_8k(sbi) && !(*flags & MS_RDONLY))
+		return -EROFS;
+#endif
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_ADMISSION
 	if (erofs_mixed_config(sb) && !(*flags & MS_RDONLY))
 		return -EROFS;
