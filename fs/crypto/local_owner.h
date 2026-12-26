@@ -12,7 +12,8 @@
 #define FSCRYPT_LOCAL_KEY_BUCKETS 128
 
 struct fscrypt_local_keyring {
-	spinlock_t lock; /* protects buckets, not individual master keys */
+	spinlock_t lock; /* protects buckets and final active unlink */
+	struct mutex management_mutex; /* serialize new descriptor insertion */
 	refcount_t refs; /* mount owner plus each master key object */
 	struct hlist_head buckets[FSCRYPT_LOCAL_KEY_BUCKETS];
 };
@@ -43,11 +44,23 @@ static inline void fscrypt_local_inode_ref_init(struct fscrypt_local_inode_ref *
 struct fscrypt_local_keyring *
 fscrypt_local_sb_get(struct super_block *sb);
 
+/*
+ * Dormant mounted V1 management lower layer. These privileged internal
+ * helpers are not the current ioctl provider; the clear helper does not
+ * evict inodes, and the status helper is not the final userspace contract.
+ */
+int fscrypt_local_add_master_key_v1(struct super_block *sb,
+				   const u8 *descriptor,
+				   const struct fscrypt_key *secret);
+int fscrypt_local_clear_master_key_v1(struct super_block *sb,
+				     const u8 *descriptor, bool *files_busy);
+int fscrypt_local_get_master_key_status_v1(struct super_block *sb,
+					  const u8 *descriptor,
+					  enum fscrypt_v1_key_status *status);
+
 /* Caller retains a live table owner for the entire lookup/add operation. */
 struct fscrypt_local_keyring *fscrypt_local_keyring_alloc(void);
 void fscrypt_local_keyring_put(struct fscrypt_local_keyring *keyring);
-int fscrypt_local_add_v1(struct fscrypt_local_keyring *keyring,
-			 const u8 *descriptor, const struct fscrypt_key *secret);
 struct fscrypt_local_master_key *
 fscrypt_local_find_v1(struct fscrypt_local_keyring *keyring, const u8 *descriptor);
 void fscrypt_local_master_key_put(struct fscrypt_local_master_key *mk);
@@ -61,10 +74,5 @@ bool fscrypt_local_publish_inode(struct inode *inode, struct fscrypt_info *ci,
 				 struct fscrypt_local_master_key *mk);
 /* Caller owns the token exclusively; valid while the active ref exists. */
 void fscrypt_local_unlink_inode(struct fscrypt_local_inode_ref *ref);
-/* Caller holds a structural ref. Restores a secret only to a still-live key. */
-int fscrypt_local_readd_v1(struct fscrypt_local_master_key *mk,
-			  const struct fscrypt_key *secret);
-/* Caller holds a structural ref. Secret removal only, not inode eviction. */
-int fscrypt_local_wipe_secret_v1(struct fscrypt_local_master_key *mk);
 
 #endif /* _FSCRYPT_LOCAL_OWNER_H */

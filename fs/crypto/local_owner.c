@@ -22,10 +22,11 @@ struct fscrypt_local_keyring *fscrypt_local_keyring_alloc(void)
 	struct fscrypt_local_keyring *keyring;
 	unsigned int i;
 
-	keyring = kzalloc(sizeof(*keyring), GFP_KERNEL);
+	keyring = kzalloc(sizeof(*keyring), GFP_NOFS);
 	if (!keyring)
 		return NULL;
 	spin_lock_init(&keyring->lock);
+	mutex_init(&keyring->management_mutex);
 	refcount_set(&keyring->refs, 1);
 	for (i = 0; i < ARRAY_SIZE(keyring->buckets); i++)
 		INIT_HLIST_HEAD(&keyring->buckets[i]);
@@ -72,13 +73,19 @@ static void local_put_activeref(struct fscrypt_local_master_key *mk)
 {
 	struct fscrypt_local_keyring *keyring = mk->keyring;
 
-	if (!refcount_dec_and_test(&mk->active_refs))
+	/*
+	 * Make the transition to zero and bucket unlink one table-locked
+	 * operation. A management insertion waits for this unlink before
+	 * deciding whether the descriptor is occupied.
+	 */
+	spin_lock(&keyring->lock);
+	if (!refcount_dec_and_test(&mk->active_refs)) {
+		spin_unlock(&keyring->lock);
 		return;
-
+	}
 	/* No secret or inode can still own the key at this point. */
 	WARN_ON_ONCE(mk->secret.size);
 	WARN_ON_ONCE(!list_empty(&mk->inodes));
-	spin_lock(&keyring->lock);
 	hlist_del_rcu(&mk->node);
 	spin_unlock(&keyring->lock);
 
@@ -91,7 +98,7 @@ static void local_put_activeref(struct fscrypt_local_master_key *mk)
  * This standalone lower layer accepts a newly allocated descriptor only.
  * Existing entries are handled by a separate held-reference re-add helper.
  */
-int fscrypt_local_add_v1(struct fscrypt_local_keyring *keyring,
+static int local_add_v1(struct fscrypt_local_keyring *keyring,
 			 const u8 *descriptor, const struct fscrypt_key *secret)
 {
 	struct fscrypt_local_master_key *mk, *existing;
@@ -102,7 +109,7 @@ int fscrypt_local_add_v1(struct fscrypt_local_keyring *keyring,
 	if (!secret->size || secret->size > FS_MAX_KEY_SIZE ||
 	    secret->size % FS_CRYPTO_BLOCK_SIZE)
 		return -EINVAL;
-	mk = kzalloc(sizeof(*mk), GFP_KERNEL);
+	mk = kzalloc(sizeof(*mk), GFP_NOFS);
 	if (!mk)
 		return -ENOMEM;
 	mk->keyring = keyring;
@@ -210,7 +217,7 @@ void fscrypt_local_unlink_inode(struct fscrypt_local_inode_ref *ref)
  * A caller may use normal insertion once the old entry is fully removed.
  * The current owner and user-management paths do not call this helper.
  */
-int fscrypt_local_readd_v1(struct fscrypt_local_master_key *mk,
+static int local_readd_v1(struct fscrypt_local_master_key *mk,
 			  const struct fscrypt_key *secret)
 {
 	int err = 0;
@@ -254,14 +261,6 @@ static void local_wipe_secret(struct fscrypt_local_master_key *mk)
 	if (present)
 		local_put_activeref(mk);
 	mutex_unlock(&mk->lifecycle_mutex);
-}
-
-int fscrypt_local_wipe_secret_v1(struct fscrypt_local_master_key *mk)
-{
-	if (!capable(CAP_SYS_ADMIN))
-		return -EACCES;
-	local_wipe_secret(mk);
-	return 0;
 }
 
 /*
@@ -324,4 +323,106 @@ void fscrypt_local_sb_shutdown(struct super_block *sb)
 		fscrypt_local_master_key_put(mk);
 	}
 	fscrypt_local_keyring_put(keyring);
+}
+
+/*
+ * Mounted V1 management preparation. The existing external ioctl, key
+ * permissions and provisioning-key SEARCH checks are not redirected here.
+ * All insertion/re-add requests for one local table serialize. V1 already
+ * present descriptors are idempotent and never replace the installed bytes.
+ */
+int fscrypt_local_add_master_key_v1(struct super_block *sb,
+				   const u8 *descriptor,
+				   const struct fscrypt_key *secret)
+{
+	struct fscrypt_local_keyring *keyring;
+	struct fscrypt_local_master_key *mk;
+	int err;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	if (!sb->s_cop || !secret->size || secret->size > FS_MAX_KEY_SIZE ||
+	    secret->size % FS_CRYPTO_BLOCK_SIZE)
+		return -EINVAL;
+	keyring = fscrypt_local_sb_get(sb);
+	if (!keyring)
+		return -ENOMEM;
+	mutex_lock(&keyring->management_mutex);
+	mk = fscrypt_local_find_v1(keyring, descriptor);
+	if (mk) {
+		err = local_readd_v1(mk, secret);
+		fscrypt_local_master_key_put(mk);
+		if (err == -EEXIST)
+			err = 0;
+		/* If the old key is dead its final unlink owns the table lock. */
+		if (err != -ENOKEY)
+			goto out;
+	}
+	err = local_add_v1(keyring, descriptor, secret);
+out:
+	mutex_unlock(&keyring->management_mutex);
+	return err;
+}
+
+int fscrypt_local_clear_master_key_v1(struct super_block *sb,
+				     const u8 *descriptor, bool *files_busy)
+{
+	struct fscrypt_local_keyring *keyring;
+	struct fscrypt_local_master_key *mk;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	if (!sb->s_cop)
+		return -EINVAL;
+	*files_busy = false;
+	keyring = smp_load_acquire(&sb->s_local_master_keys);
+	if (!keyring)
+		return -ENOKEY;
+	mutex_lock(&keyring->management_mutex);
+	mk = fscrypt_local_find_v1(keyring, descriptor);
+	if (!mk) {
+		mutex_unlock(&keyring->management_mutex);
+		return -ENOKEY;
+	}
+	local_wipe_secret(mk);
+	spin_lock(&mk->inode_lock);
+	*files_busy = !list_empty(&mk->inodes);
+	spin_unlock(&mk->inode_lock);
+	fscrypt_local_master_key_put(mk);
+	mutex_unlock(&keyring->management_mutex);
+	return 0;
+}
+
+int fscrypt_local_get_master_key_status_v1(struct super_block *sb,
+					  const u8 *descriptor,
+					  enum fscrypt_v1_key_status *status)
+{
+	struct fscrypt_local_keyring *keyring;
+	struct fscrypt_local_master_key *mk;
+
+	/*
+	 * Privileged internal management observer, not the existing status
+	 * ioctl or its final file/LSM access contract.
+	 */
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	if (!sb->s_cop)
+		return -EINVAL;
+	*status = FSCRYPT_V1_KEY_ABSENT;
+	keyring = smp_load_acquire(&sb->s_local_master_keys);
+	if (!keyring)
+		return 0;
+	mutex_lock(&keyring->management_mutex);
+	mk = fscrypt_local_find_v1(keyring, descriptor);
+	if (mk) {
+		down_read(&mk->secret_sem);
+		if (mk->secret.size)
+			*status = FSCRYPT_V1_KEY_PRESENT;
+		else if (refcount_read(&mk->active_refs))
+			*status = FSCRYPT_V1_KEY_INCOMPLETELY_REMOVED;
+		up_read(&mk->secret_sem);
+		fscrypt_local_master_key_put(mk);
+	}
+	mutex_unlock(&keyring->management_mutex);
+	return 0;
 }
