@@ -82,6 +82,8 @@ struct z_erofs_mixed_cfgs {
 	u32 microlzma_dict;
 	u8 deflate_windowbits;
 	u8 zstd_windowlog;
+	/* Private owner policy, not a serialized disk width. */
+	u16 stream_8k_mask;
 };
 
 struct erofs_sb_info {

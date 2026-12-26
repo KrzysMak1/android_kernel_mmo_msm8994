@@ -28,6 +28,9 @@ int erofs_prepare_mixed_config(struct super_block *sb,
 			      struct erofs_super_block *dsb);
 int erofs_prepare_mixed_config_8k(struct super_block *sb,
 			      struct erofs_super_block *dsb);
+int erofs_prepare_mixed_stream_8k_config(struct super_block *sb,
+			      struct erofs_super_block *dsb, bool lz4_8k,
+			      unsigned int stream_8k_mask);
 const struct z_erofs_mixed_cfgs *erofs_mixed_config(struct super_block *sb);
 int z_erofs_mixed_worker_get(struct super_block *sb, unsigned int runtime,
 			    struct z_erofs_mixed_worker *worker);

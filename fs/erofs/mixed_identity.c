@@ -142,6 +142,18 @@ bool z_erofs_mixed_physical_blocks_allowed(const struct z_erofs_mixed_cfgs *cfg,
 		return false;
 	if (blocks == 1)
 		return true;
-	return blocks == 2 && runtime == Z_EROFS_COMPRESSION_LZ4 &&
-	       cfg->lz4_pcluster_blocks == 2;
+	if (blocks != 2)
+		return false;
+	switch (runtime) {
+	case Z_EROFS_COMPRESSION_LZ4:
+		return cfg->lz4_pcluster_blocks == 2;
+	case Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME:
+		return cfg->stream_8k_mask & Z_EROFS_MICROLZMA_DISK_MASK;
+	case Z_EROFS_COMPRESSION_DEFLATE_RUNTIME:
+		return cfg->stream_8k_mask & Z_EROFS_DEFLATE_DISK_MASK;
+	case Z_EROFS_COMPRESSION_ZSTD_RUNTIME:
+		return cfg->stream_8k_mask & Z_EROFS_ZSTD_DISK_MASK;
+	default:
+		return false;
+	}
 }

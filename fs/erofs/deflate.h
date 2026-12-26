@@ -13,6 +13,9 @@
  */
 int z_erofs_deflate_decompress(const struct z_erofs_decompress_req *rq,
 			      void *workspace, u8 *scratch);
+/* Dormant two-page entry; identical exclusive provider ownership. */
+int z_erofs_deflate_decompress_8k(const struct z_erofs_decompress_req *rq,
+			      void *workspace, u8 *scratch);
 
 #ifdef CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE
 struct z_erofs_deflate_ctx {
