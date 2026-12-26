@@ -220,6 +220,13 @@ int fscrypt_v2_policy_from_context(const void *raw, size_t raw_size,
 				  struct fscrypt_v2_policy *,
 				  u8 nonce[FS_KEY_DERIVATION_NONCE_SIZE]);
 
+/* Dormant counted existing inode xattr read; caller pins inode/SB and
+ * retains ordinary filesystem authorization. No policy mutation. */
+int fscrypt_v2_read_inode_context(struct inode *, struct fscrypt_v2_context *,
+				 struct fscrypt_v2_policy *);
+int fscrypt_v2_inode_policy_matches(struct inode *, const struct fscrypt_v2_policy *,
+				  bool *matches);
+
 /*
  * Private quota-backed V2 claim-ticket prerequisite. Do not initialize
  * its key type until the complete per-user claim owner is integrated.
