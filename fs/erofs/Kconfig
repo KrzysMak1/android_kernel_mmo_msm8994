@@ -283,6 +283,7 @@ config EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
 config EROFS_FS_MIXED_CODEC_OWNER_PREP
 	bool "EROFS checked mixed codec owner groundwork"
 	depends on EROFS_FS = y && EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	depends on EROFS_FS_XATTR && EROFS_FS_SECURITY
 	depends on EROFS_FS_LZ4_8K_PCLUSTER && EROFS_FS_ZIP_DEFLATE_SINGLE
 	depends on EROFS_FS_ZIP_MICROLZMA_SINGLE && EROFS_FS_ZIP_ZSTD_SINGLE
 	default n
@@ -290,3 +291,16 @@ config EROFS_FS_MIXED_CODEC_OWNER_PREP
 	  Build a checked owner installer and inode/root geometry contract for
 	  bounded mixed codec images. The filesystem must be built in; no
 	  mount caller selects this installer. Existing admission is unchanged.
+
+config EROFS_FS_MIXED_CODEC_ADMISSION
+	bool "EROFS bounded mixed codec read-only images"
+	depends on EROFS_FS_MIXED_CODEC_OWNER_PREP && !EROFS_FS_DIO
+	depends on EROFS_FS_LEGACY_DONTALLOC
+	default n
+	help
+	  Select the qualified one-physical-page, four-codec bitmap (0x0f)
+	  feature-3 image profile with one compressed codec per inode and
+	  literal PLAIN extents. Require a read-only mount and disabled
+	  managed cache; decoding stays in the foreground. HEAD2, compressed
+	  inline data, multi-page pclusters and other mixed masks are not
+	  admitted. Existing pure loaders and default builds are unchanged.

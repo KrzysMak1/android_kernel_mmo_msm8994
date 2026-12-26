@@ -11,6 +11,9 @@
 #include <linux/fs.h>
 #include <linux/namei.h>
 #include <linux/f2fs_fs.h>
+#ifdef CONFIG_F2FS_READDIR_NODE_RA
+#include <linux/blkdev.h>
+#endif
 #ifdef CONFIG_UNICODE
 #include <linux/unicode.h>
 #endif
@@ -881,6 +884,33 @@ bool f2fs_empty_dir(struct inode *dir)
 	return true;
 }
 
+#ifdef CONFIG_F2FS_READDIR_NODE_RA
+/* Upstream f6df8f234e25 plus e1293bdfa01d; keep this optional lower
+ * on the ordinary legacy directory path, without a new sysfs control.
+ */
+static bool readdir_node_ra_allowed(struct f2fs_sb_info *sbi,
+				    struct inode *dir)
+{
+	u32 feature = le32_to_cpu(sbi->raw_super->feature);
+
+	return (feature == 0 || feature == F2FS_FEATURE_ENCRYPT) &&
+		!f2fs_has_inline_dentry(dir) && !f2fs_encrypted_inode(dir) &&
+		!is_sbi_flag_set(sbi, SBI_POR_DOING) && !f2fs_cp_error(sbi);
+}
+
+static void readdir_node_ra_entry(struct f2fs_sb_info *sbi,
+				  struct inode *dir, struct fscrypt_str *name,
+				  nid_t nid)
+{
+	struct qstr q = { .name = name->name, .len = name->len };
+
+	if (nid == dir->i_ino || is_dot_dotdot(&q) || check_nid_range(sbi, nid) ||
+	    is_sbi_flag_set(sbi, SBI_POR_DOING) || f2fs_cp_error(sbi))
+		return;
+	ra_node_page(sbi, nid);
+}
+#endif
+
 int f2fs_fill_dentries(struct file *file, void *dirent, filldir_t filldir,
 		struct f2fs_dentry_ptr *d, unsigned int n, unsigned int bit_pos,
 		struct fscrypt_str *fstr)
@@ -889,7 +919,15 @@ int f2fs_fill_dentries(struct file *file, void *dirent, filldir_t filldir,
 	unsigned char d_type;
 	struct f2fs_dir_entry *de = NULL;
 	struct fscrypt_str de_name = FSTR_INIT(NULL, 0);
-	int over;
+	int over, ret = 0;
+#ifdef CONFIG_F2FS_READDIR_NODE_RA
+	struct f2fs_sb_info *sbi = F2FS_I_SB(d->inode);
+	bool node_ra = readdir_node_ra_allowed(sbi, d->inode);
+	struct blk_plug plug;
+
+	if (node_ra)
+		blk_start_plug(&plug);
+#endif
 
 	while (bit_pos < d->max) {
 		d_type = DT_UNKNOWN;
@@ -916,8 +954,10 @@ int f2fs_fill_dentries(struct file *file, void *dirent, filldir_t filldir,
 			err = fscrypt_fname_disk_to_usr(d->inode,
 						(u32)de->hash_code, 0,
 						&de_name, fstr);
-			if (err)
-				return err;
+			if (err) {
+				ret = err;
+				goto out;
+			}
 
 			de_name = *fstr;
 			fstr->len = save_len;
@@ -928,12 +968,24 @@ int f2fs_fill_dentries(struct file *file, void *dirent, filldir_t filldir,
 					le32_to_cpu(de->ino), d_type);
 		if (over) {
 			file->f_pos += bit_pos - start_bit_pos;
-			return 1;
+			ret = 1;
+			goto out;
 		}
+#ifdef CONFIG_F2FS_READDIR_NODE_RA
+		/* Only an accepted directory entry can request speculative I/O. */
+		if (node_ra)
+			readdir_node_ra_entry(sbi, d->inode, &de_name,
+					      le32_to_cpu(de->ino));
+#endif
 
 		bit_pos += GET_DENTRY_SLOTS(le16_to_cpu(de->name_len));
 	}
-	return 0;
+out:
+#ifdef CONFIG_F2FS_READDIR_NODE_RA
+	if (node_ra)
+		blk_finish_plug(&plug);
+#endif
+	return ret;
 }
 
 static int f2fs_readdir(struct file *file, void *dirent, filldir_t filldir)
