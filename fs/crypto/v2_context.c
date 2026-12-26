@@ -4,7 +4,8 @@
  * Based on Linux fscrypt policy and context (Copyright 2019 Google LLC)
  * as maintained in Android common android12-5.10.
  *
- * No policy ioctl, inode context I/O or provider selection in this file.
+ * Private counted context I/O only; no policy ioctl, mutation or provider
+ * selection in this file.
  */
 #include <linux/fscrypt.h>
 #include <linux/kernel.h>
@@ -91,6 +92,56 @@ int fscrypt_v2_policy_from_context(const void *raw, size_t raw_size,
 	return 0;
 }
 
+
+/*
+ * Dormant counted V2 xattr reader. Caller pins the inode and active
+ * superblock and retains the actual ordinary filesystem authorization
+ * contract. Do not rely on an unlocked cached ci: the target can detach
+ * it early. The existing fscrypt_ops callback owns the counted read.
+ * No xattr write, policy admission, or provider selection.
+ */
+int fscrypt_v2_read_inode_context(struct inode *inode,
+				 struct fscrypt_v2_context *context,
+				 struct fscrypt_v2_policy *policy)
+{
+	const struct fscrypt_operations *cops = inode->i_sb->s_cop;
+	struct fscrypt_v2_context raw;
+	struct fscrypt_v2_policy decoded;
+	u8 nonce[FS_KEY_DERIVATION_NONCE_SIZE];
+	int ret;
+
+	if (!cops || !cops->get_context || !cops->is_encrypted)
+		return -EOPNOTSUPP;
+	if (!cops->is_encrypted(inode))
+		return -ENODATA;
+	ret = cops->get_context(inode, &raw, sizeof(raw));
+	if (ret < 0)
+		return ret == -ERANGE ? -EINVAL : ret;
+	ret = fscrypt_v2_policy_from_context(&raw, ret, &decoded, nonce);
+	if (ret)
+		return ret;
+	*context = raw;
+	*policy = decoded;
+	return 0;
+}
+
+/* Return a counted policy identity result, not a VFS authorization. */
+int fscrypt_v2_inode_policy_matches(struct inode *inode,
+				  const struct fscrypt_v2_policy *policy,
+				  bool *matches)
+{
+	struct fscrypt_v2_context context;
+	struct fscrypt_v2_policy decoded;
+	int ret;
+
+	if (!fscrypt_v2_default_policy_valid(policy))
+		return -EINVAL;
+	ret = fscrypt_v2_read_inode_context(inode, &context, &decoded);
+	if (ret)
+		return ret;
+	*matches = fscrypt_v2_default_policies_equal(policy, &decoded);
+	return 0;
+}
 
 /*
  * Canonical fscrypt policy equality compares the complete policy, not the
