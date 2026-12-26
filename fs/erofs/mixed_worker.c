@@ -31,8 +31,11 @@ static int __erofs_prepare_mixed_config(struct super_block *sb,
 	if (publish_mask && lz4_blocks == 4)
 		return -EOPNOTSUPP;
 #endif
-	/* Cap4 has its own exact policy; stream input remains one page. */
-	if (lz4_blocks == 4 && (stream_8k_mask ||
+	/* Cap8/16 remain private preparations, never mount publication. */
+	if (publish_mask && (lz4_blocks == 8 || lz4_blocks == 16))
+		return -EOPNOTSUPP;
+	/* Exact cap4/8/16 policy; stream input remains one page. */
+	if ((lz4_blocks == 4 || lz4_blocks == 8 || lz4_blocks == 16) && (stream_8k_mask ||
 	    !IS_ENABLED(CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP) ||
 	    !IS_ENABLED(CONFIG_EROFS_FS_LZ4_64K_PCLUSTER) ||
 	    !IS_ENABLED(CONFIG_EROFS_FS_LEGACY_DONTALLOC) ||
@@ -40,7 +43,8 @@ static int __erofs_prepare_mixed_config(struct super_block *sb,
 	    !(sb->s_flags & MS_RDONLY) || sbi->available_compr_algs ||
 	    sbi->pure_stream_8k_runtime))
 		return -EOPNOTSUPP;
-	if (lz4_blocks != 1 && lz4_blocks != 2 && lz4_blocks != 4)
+	if (lz4_blocks != 1 && lz4_blocks != 2 && lz4_blocks != 4 &&
+	    lz4_blocks != 8 && lz4_blocks != 16)
 		return -EOPNOTSUPP;
 	/* Stream physical width is explicit owner policy, never disk width. */
 #ifndef CONFIG_EROFS_FS_MIXED_STREAM_8K_ADMISSION
@@ -55,7 +59,13 @@ static int __erofs_prepare_mixed_config(struct super_block *sb,
 	    ((sbi->feature_compat & EROFS_FEATURE_COMPAT_XATTR_FILTER) &&
 	     !IS_ENABLED(CONFIG_EROFS_FS_SINGLE_CODEC_XATTR_FILTER)))
 		return -EOPNOTSUPP;
-	if (lz4_blocks == 4)
+	if (lz4_blocks == 16)
+		ret = z_erofs_parse_mixed_cfg_records_64k(dsb,
+				EROFS_BLKSIZ - EROFS_SUPER_OFFSET, &cfg);
+	else if (lz4_blocks == 8)
+		ret = z_erofs_parse_mixed_cfg_records_32k(dsb,
+				EROFS_BLKSIZ - EROFS_SUPER_OFFSET, &cfg);
+	else if (lz4_blocks == 4)
 		ret = z_erofs_parse_mixed_cfg_records_16k(dsb,
 				EROFS_BLKSIZ - EROFS_SUPER_OFFSET, &cfg);
 	else if (lz4_blocks == 2)
@@ -124,6 +134,20 @@ int erofs_prepare_mixed_config_16k(struct super_block *sb,
 			      struct erofs_super_block *dsb)
 {
 	return __erofs_prepare_mixed_config(sb, dsb, false, 4, 0);
+}
+
+/* Dormant exact mask15 cap8 LZ4 owner; other streams only one page. */
+int erofs_prepare_mixed_config_32k(struct super_block *sb,
+			      struct erofs_super_block *dsb)
+{
+	return __erofs_prepare_mixed_config(sb, dsb, false, 8, 0);
+}
+
+/* Dormant exact mask15 cap16 LZ4 owner; other streams only one page. */
+int erofs_prepare_mixed_config_64k(struct super_block *sb,
+			      struct erofs_super_block *dsb)
+{
+	return __erofs_prepare_mixed_config(sb, dsb, false, 16, 0);
 }
 
 /* Dormant explicit stream authority; no checked mount caller or disk field. */

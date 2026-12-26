@@ -20,4 +20,10 @@ int z_erofs_parse_mixed_cfg_records_8k(const struct erofs_super_block *dsb,
 int z_erofs_parse_mixed_cfg_records_16k(const struct erofs_super_block *dsb,
 				   size_t sb_bytes,
 				   struct z_erofs_mixed_cfgs *out);
+int z_erofs_parse_mixed_cfg_records_32k(const struct erofs_super_block *dsb,
+				   size_t sb_bytes,
+				   struct z_erofs_mixed_cfgs *out);
+int z_erofs_parse_mixed_cfg_records_64k(const struct erofs_super_block *dsb,
+				   size_t sb_bytes,
+				   struct z_erofs_mixed_cfgs *out);
 #endif

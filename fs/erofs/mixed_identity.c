@@ -142,14 +142,15 @@ bool z_erofs_mixed_physical_blocks_allowed(const struct z_erofs_mixed_cfgs *cfg,
 		return false;
 	if (blocks == 1)
 		return true;
-	/* A separately prepared exact cap4 record authorizes only LZ4.
+	/* A separately prepared exact cap4/8/16 record authorizes only LZ4.
 	 * Other streams remain cap1; current cap1/2 policies are unchanged.
 	 */
-	if (cfg->lz4_pcluster_blocks == 4)
+	if (cfg->lz4_pcluster_blocks == 4 ||
+	    cfg->lz4_pcluster_blocks == 8 || cfg->lz4_pcluster_blocks == 16)
 		return IS_ENABLED(CONFIG_EROFS_FS_LZ4_64K_PCLUSTER) &&
 		       cfg->disk_mask == Z_EROFS_MIXED_DISK_MASK &&
 		       !cfg->stream_8k_mask && runtime == Z_EROFS_COMPRESSION_LZ4 &&
-		       blocks >= 2 && blocks <= 4;
+		       blocks >= 2 && blocks <= cfg->lz4_pcluster_blocks;
 	if (blocks != 2)
 		return false;
 	switch (runtime) {
