@@ -3457,6 +3457,8 @@ void allocate_new_segments(struct f2fs_sb_info *sbi);
 #ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
 int f2fs_hidden_por_reserve_warm_locked(struct f2fs_sb_info *sbi,
 					block_t logged, block_t tail);
+int f2fs_hidden_por_check_warm_handoff_locked(struct f2fs_sb_info *sbi,
+				   block_t old_node, block_t *retained);
 int f2fs_hidden_por_cancel_warm_locked(struct f2fs_sb_info *sbi);
 #endif
 int f2fs_trim_fs(struct f2fs_sb_info *sbi, struct fstrim_range *range);
