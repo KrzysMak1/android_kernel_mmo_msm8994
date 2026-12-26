@@ -4112,4 +4112,53 @@ static inline u32 f2fs_inode_chksum_raw(struct f2fs_sb_info *sbi, u32 seed,
 			   F2FS_BLKSIZE - offset);
 }
 
+/* Canonical field offsets are bytes of the extra-attribute overlay. */
+#define F2FS_TOTAL_EXTRA_ATTR_SIZE			\
+	(offsetof(struct f2fs_inode, i_extra_end) -	\
+	 offsetof(struct f2fs_inode, i_extra_isize))
+#define F2FS_OLD_ATTRIBUTE_SIZE	(offsetof(struct f2fs_inode, i_addr))
+#define F2FS_FITS_IN_INODE(f2fs_inode, extra_isize, field)	\
+	((offsetof(typeof(*(f2fs_inode)), field) +		\
+	  sizeof((f2fs_inode)->field)) <=			\
+	 (F2FS_OLD_ATTRIBUTE_SIZE + (extra_isize)))
+
+/* Raw metadata identity only; not a supported mount feature. */
+#define F2FS_FEATURE_INODE_CHKSUM	0x0020
+#define F2FS_EXTRA_ATTR_CHKSUM_12B_SIZE			\
+	(offsetof(struct f2fs_inode, i_inode_checksum) +	\
+	 sizeof(((struct f2fs_inode *)0)->i_inode_checksum) -	\
+	 F2FS_OLD_ATTRIBUTE_SIZE)
+
+/* Read-only checksum comparison for the qualified 12-byte raw inode
+ * layout only.  The caller must own a complete stable valid inode node
+ * and its corresponding superblock and CRC driver.  This is not a node
+ * validator, filesystem feature admission, or a read/replay hook.
+ * Unsupported formats do not report checksum success.
+ */
+static inline int f2fs_inode_chksum_match_12b(struct f2fs_sb_info *sbi,
+					    const struct f2fs_super_block *raw,
+					    const struct f2fs_node *node)
+{
+	const struct f2fs_inode *ri = &node->i;
+	const u32 required = F2FS_FEATURE_EXTRA_ATTR | F2FS_FEATURE_INODE_CHKSUM;
+	u16 extra;
+	u32 seed;
+
+	BUILD_BUG_ON(F2FS_EXTRA_ATTR_CHKSUM_12B_SIZE != 12);
+	if ((le32_to_cpu(raw->feature) & required) != required)
+		return -EOPNOTSUPP;
+	if (node->footer.nid != node->footer.ino)
+		return -EINVAL;
+	if (!(ri->i_inline & F2FS_EXTRA_ATTR))
+		return -EOPNOTSUPP;
+	extra = le16_to_cpu(ri->i_extra_isize);
+	if (extra != F2FS_EXTRA_ATTR_CHKSUM_12B_SIZE ||
+	    !F2FS_FITS_IN_INODE(ri, extra, i_inode_checksum))
+		return -EOPNOTSUPP;
+
+	seed = f2fs_inode_chksum_seed(sbi, raw);
+	return f2fs_inode_chksum_raw(sbi, seed, node) ==
+		le32_to_cpu(ri->i_inode_checksum) ? 0 : -EIO;
+}
+
 #endif
