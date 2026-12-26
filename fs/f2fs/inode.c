@@ -917,3 +917,28 @@ void handle_failed_inode(struct inode *inode)
 	/* iput will drop the inode object */
 	iput(inode);
 }
+
+#ifdef CONFIG_UNICODE
+/*
+ * Read the canonical directory flag from stable caller-owned raw metadata.
+ * This only classifies storage, not a validated inode, active encoding,
+ * or permission to look up names using casefold.
+ */
+bool f2fs_raw_casefold_dir(const struct f2fs_super_block *raw,
+			   const struct f2fs_inode *ri)
+{
+	return (le32_to_cpu(raw->feature) & F2FS_FEATURE_CASEFOLD) &&
+		S_ISDIR(le16_to_cpu(ri->i_mode)) &&
+		(le32_to_cpu(ri->i_flags) & F2FS_CASEFOLD_FL);
+}
+
+/*
+ * The casefold bit alone is inherited by directories, not regular or
+ * special files.  Caller must establish the parent directory and feature
+ * ownership.  Do not replace the existing inheritance or permission mask.
+ */
+u32 f2fs_casefold_inherited_flag(umode_t child_mode, u32 parent_flags)
+{
+	return S_ISDIR(child_mode) ? parent_flags & F2FS_CASEFOLD_FL : 0;
+}
+#endif
