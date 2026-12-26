@@ -9,3 +9,4 @@ erofs-$(CONFIG_EROFS_FS_ZIP_MICROLZMA_WORKSPACE) += decompressor_microlzma.o
 erofs-$(CONFIG_EROFS_FS_ZIP_ZSTD_WORKSPACE) += decompressor_zstd.o
 erofs-$(CONFIG_EROFS_FS_MIXED_CODEC_CONFIG_HELPER) += mixed_config.o
 erofs-$(CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER) += mixed_identity.o
+erofs-$(CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER) += mixed_worker.o

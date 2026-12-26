@@ -69,6 +69,21 @@ struct erofs_sb_lz4_info {
 	u16 max_pclusterblks;
 };
 
+/*
+ * An isolated CPU-order description of the validated disk records.
+ * The mask is the on-disk algorithm bitmap, never a runtime codec ID.
+ * Absent algorithm fields stay zero. This value owns no workspace.
+ */
+struct z_erofs_mixed_cfgs {
+	u16 disk_mask;
+	u16 record_bytes;
+	u16 lz4_distance;
+	u16 lz4_pcluster_blocks;
+	u32 microlzma_dict;
+	u8 deflate_windowbits;
+	u8 zstd_windowlog;
+};
+
 struct erofs_sb_info {
 #ifdef CONFIG_EROFS_FS_ZIP
 	/* list for all registered superblocks, mainly for shrinker */
@@ -120,6 +135,11 @@ struct erofs_sb_info {
 	u32 feature_incompat;
 
 	unsigned int mount_opt;
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	/* Immutable after the future pre-publication config owner succeeds. */
+	struct z_erofs_mixed_cfgs mixed_cfg;
+	unsigned long mixed_cfg_ready;
+#endif
 };
 
 #define EROFS_SB(sb) ((struct erofs_sb_info *)(sb)->s_fs_info)
