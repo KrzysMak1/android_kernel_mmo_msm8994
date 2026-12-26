@@ -4061,4 +4061,55 @@ static inline bool f2fs_post_read_required(struct inode *inode)
 		(f2fs_encrypted_inode(inode) || f2fs_verity_raw_owner(inode));
 }
 
+/* Seed-aware counterpart to the existing magic-seeded checkpoint CRC.
+ * Keep the established checkpoint entrypoint unchanged until a separate
+ * lifecycle integration is qualified.
+ */
+static inline u32 f2fs_chksum(struct f2fs_sb_info *sbi, u32 seed,
+			      const void *address, unsigned int length)
+{
+	SHASH_DESC_ON_STACK(shash, sbi->s_chksum_driver);
+	u32 *ctx = (u32 *)shash_desc_ctx(shash);
+	int err;
+
+	shash->tfm = sbi->s_chksum_driver;
+	shash->flags = 0;
+	*ctx = seed;
+
+	err = crypto_shash_update(shash, address, length);
+	BUG_ON(err);
+
+	return *ctx;
+}
+
+/* Canonical inode metadata checksum arithmetic only.  No feature admission
+ * or inode read/write/recovery path is enabled by these dormant helpers.
+ * Callers must establish valid inode geometry/lifetime separately.
+ */
+static inline u32 f2fs_inode_chksum_seed(struct f2fs_sb_info *sbi,
+					 const struct f2fs_super_block *raw)
+{
+	return f2fs_chksum(sbi, ~0U, raw->uuid, sizeof(raw->uuid));
+}
+
+static inline u32 f2fs_inode_chksum_raw(struct f2fs_sb_info *sbi, u32 seed,
+				       const struct f2fs_node *node)
+{
+	const struct f2fs_inode *ri = &node->i;
+	__le32 ino = node->footer.ino;
+	__le32 gen = ri->i_generation;
+	u32 dummy_cs = 0;
+	unsigned int offset = offsetof(struct f2fs_inode, i_inode_checksum);
+	u32 chksum;
+
+	BUILD_BUG_ON(sizeof(struct f2fs_node) != F2FS_BLKSIZE);
+	chksum = f2fs_chksum(sbi, seed, &ino, sizeof(ino));
+	seed = f2fs_chksum(sbi, chksum, &gen, sizeof(gen));
+	chksum = f2fs_chksum(sbi, seed, ri, offset);
+	chksum = f2fs_chksum(sbi, chksum, &dummy_cs, sizeof(dummy_cs));
+	offset += sizeof(dummy_cs);
+	return f2fs_chksum(sbi, chksum, (const u8 *)ri + offset,
+			   F2FS_BLKSIZE - offset);
+}
+
 #endif
