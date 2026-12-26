@@ -3,7 +3,7 @@
  * Copyright (C) 2018-2019 HUAWEI, Inc.
  *             https://www.huawei.com/
  */
-#include "internal.h"
+#include "compress.h"
 #include <asm/unaligned.h>
 #include <trace/events/erofs.h>
 
@@ -566,6 +566,7 @@ static int z_erofs_do_map_blocks(struct inode *inode,
 	unsigned long long ofs, end;
 	erofs_off_t tailoff = 0;
 
+	map->m_algorithmformat = Z_EROFS_COMPRESSION_RUNTIME_MAX;
 	trace_z_erofs_map_blocks_iter_enter(inode, map, flags);
 
 	/* when trying to read beyond EOF, leave it unmapped */
@@ -632,6 +633,10 @@ static int z_erofs_do_map_blocks(struct inode *inode,
 		err = -EOPNOTSUPP;
 		goto unmap_out;
 	}
+
+	/* The resolved extent head, including lookback, owns the codec. */
+	map->m_algorithmformat = (map->m_flags & EROFS_MAP_ZIPPED) ?
+		vi->z_algorithmtype[0] : Z_EROFS_COMPRESSION_SHIFTED;
 
 	if (findtail) {
 		u64 devicebytes = blknr_to_addr(EROFS_I_SB(inode)->blocks);

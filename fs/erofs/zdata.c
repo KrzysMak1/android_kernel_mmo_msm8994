@@ -551,8 +551,7 @@ static int z_erofs_lookup_collection(struct z_erofs_collector *clt,
 	cl = z_erofs_primarycollection(pcl);
 	if (cl->pageofs != (map->m_la & ~PAGE_MASK) ||
 	    pcl->pclusterpages != map->m_plen >> PAGE_SHIFT ||
-	    pcl->algorithmformat != ((map->m_flags & EROFS_MAP_ZIPPED) ?
-		Z_EROFS_COMPRESSION_LZ4 : Z_EROFS_COMPRESSION_SHIFTED)) {
+	    pcl->algorithmformat != map->m_algorithmformat) {
 		DBG_BUGON(1);
 		erofs_workgroup_put(grp);
 		return -EFSCORRUPTED;
@@ -634,10 +633,7 @@ static int z_erofs_register_collection(struct z_erofs_collector *clt,
 		(map->m_flags & EROFS_MAP_FULL_MAPPED ?
 			Z_EROFS_PCLUSTER_FULL_LENGTH : 0);
 
-	if (map->m_flags & EROFS_MAP_ZIPPED)
-		pcl->algorithmformat = Z_EROFS_COMPRESSION_LZ4;
-	else
-		pcl->algorithmformat = Z_EROFS_COMPRESSION_SHIFTED;
+	pcl->algorithmformat = map->m_algorithmformat;
 
 	/* new pclusters should be claimed as type 1, primary and followed */
 	pcl->next = clt->owned_head;
@@ -702,8 +698,7 @@ static int z_erofs_register_metadata_collection(struct z_erofs_collector *clt,
 	pcl->length = ((inode->i_size - map->m_la) <<
 		Z_EROFS_PCLUSTER_LENGTH_BIT) |
 		Z_EROFS_PCLUSTER_FULL_LENGTH;
-	pcl->algorithmformat = (map->m_flags & EROFS_MAP_ZIPPED) ?
-		Z_EROFS_COMPRESSION_LZ4 : Z_EROFS_COMPRESSION_SHIFTED;
+	pcl->algorithmformat = map->m_algorithmformat;
 	pcl->next = clt->owned_head;
 
 	cl = z_erofs_primarycollection(pcl);
@@ -852,6 +847,11 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 	BUILD_BUG_ON(Z_EROFS_VMAP_GLOBAL_PAGES > USHRT_MAX);
 	BUILD_BUG_ON((u64)Z_EROFS_VMAP_GLOBAL_PAGES * PAGE_SIZE >
 		     (UINT_MAX >> Z_EROFS_PCLUSTER_LENGTH_BIT));
+
+	/* Keep admission of the current LZ4 and literal profiles unchanged. */
+	if (map->m_algorithmformat != ((map->m_flags & EROFS_MAP_ZIPPED) ?
+		Z_EROFS_COMPRESSION_LZ4 : Z_EROFS_COMPRESSION_SHIFTED))
+		return -EOPNOTSUPP;
 
 	if (!map->m_llen || map->m_llen > maxbytes - pageofs) {
 		erofs_err(inode->i_sb, "compressed mapping outside bounded profile");

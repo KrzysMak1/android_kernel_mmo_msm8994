@@ -451,6 +451,8 @@ struct erofs_map_blocks {
 	u64 m_plen, m_llen;
 
 	unsigned int m_flags;
+	/* Runtime compression identity, valid only for a compressed inode map. */
+	u8 m_algorithmformat;
 
 	struct page *mpage;
 };
