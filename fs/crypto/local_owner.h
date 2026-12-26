@@ -111,6 +111,10 @@ int fscrypt_local_remove_own_claim_v2(struct super_block *sb,
  * with the caller, no secret replacement or user dispatch. */
 int fscrypt_local_add_present_v2_claim(struct super_block *sb,
 				const struct fscrypt_v2_secret *secret);
+/* Dormant unified add; caller pins SB and owns the initialized private
+ * raw-derived secret. New/incomplete transfer on success; present retains. */
+int fscrypt_local_add_v2_secret(struct super_block *sb,
+				struct fscrypt_v2_secret *secret);
 /* Dormant privileged re-add of existing incomplete owner; transfer only
  * on success, real current-fsuid quota. No fallback or user dispatch. */
 int fscrypt_local_readd_v2_secret(struct super_block *sb,
