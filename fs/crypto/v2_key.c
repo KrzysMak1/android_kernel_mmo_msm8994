@@ -48,7 +48,7 @@ out_wipe:
 void fscrypt_destroy_v2_secret(struct fscrypt_v2_secret *secret)
 {
 	fscrypt_destroy_hkdf(&secret->hkdf);
-	secret->size = 0;
+	WRITE_ONCE(secret->size, 0);
 	memzero_explicit(secret->identifier, sizeof(secret->identifier));
 }
 

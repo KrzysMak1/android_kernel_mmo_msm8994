@@ -4,6 +4,9 @@
  *             https://www.huawei.com/
  */
 #include "compress.h"
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+#include "mixed_identity.h"
+#endif
 #include <asm/unaligned.h>
 #include <trace/events/erofs.h>
 
@@ -655,14 +658,9 @@ static int z_erofs_do_map_blocks(struct inode *inode,
 	}
 
 	/* The resolved extent head, including lookback, owns the codec. */
-	map->m_algorithmformat = (map->m_flags & EROFS_MAP_ZIPPED) ?
-		(erofs_sb_is_deflate(EROFS_I_SB(inode)) ?
-		 Z_EROFS_COMPRESSION_DEFLATE_RUNTIME :
-		 erofs_sb_is_microlzma(EROFS_I_SB(inode)) ?
-		 Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME :
-		 erofs_sb_is_zstd(EROFS_I_SB(inode)) ?
-		 Z_EROFS_COMPRESSION_ZSTD_RUNTIME : vi->z_algorithmtype[0]) :
-		Z_EROFS_COMPRESSION_SHIFTED;
+	map->m_algorithmformat = z_erofs_pure_runtime_format(EROFS_I_SB(inode),
+				!!(map->m_flags & EROFS_MAP_ZIPPED),
+				vi->z_algorithmtype[0]);
 
 	if (findtail) {
 		u64 devicebytes = blknr_to_addr(EROFS_I_SB(inode)->blocks);
@@ -716,3 +714,25 @@ int z_erofs_map_blocks_iter(struct inode *inode,
 {
 	return z_erofs_do_map_blocks(inode, map, flags, false);
 }
+
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+/*
+ * Dormant mixed map identity. The caller must already own the resolved
+ * HEAD1 or PLAIN head, before subsequent lookahead changes its type.
+ * No mount, map walker or collector calls this helper.
+ */
+int z_erofs_mixed_map_format(const struct z_erofs_mixed_inode_identity *identity,
+			    unsigned int headtype, struct erofs_map_blocks *map)
+{
+	u8 runtime;
+	int ret = z_erofs_mixed_resolved_runtime(identity, headtype, &runtime);
+
+	if (ret)
+		return ret;
+	if (!!(map->m_flags & EROFS_MAP_ZIPPED) !=
+	    (headtype == Z_EROFS_VLE_CLUSTER_TYPE_HEAD))
+		return -EOPNOTSUPP;
+	map->m_algorithmformat = runtime;
+	return 0;
+}
+#endif

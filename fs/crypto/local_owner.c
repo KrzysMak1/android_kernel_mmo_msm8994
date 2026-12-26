@@ -298,11 +298,30 @@ unsigned int fscrypt_local_v2_claim_count_locked(struct fscrypt_local_master_key
 	return count;
 }
 
-int fscrypt_local_v2_add_claim_locked(struct fscrypt_local_master_key *mk)
+/* Prepare an unlinked, quota-backed claim for the actual current fsuid. */
+static struct fscrypt_local_v2_claim *
+local_alloc_v2_claim(struct fscrypt_local_master_key *mk)
 {
 	struct fscrypt_local_v2_claim *claim;
 	struct key *quota_key;
 	kuid_t uid = current_fsuid();
+
+	quota_key = fscrypt_alloc_v2_claim(mk->identifier);
+	if (IS_ERR(quota_key))
+		return ERR_CAST(quota_key);
+	claim = kzalloc(sizeof(*claim), GFP_NOFS);
+	if (!claim) {
+		key_put(quota_key);
+		return ERR_PTR(-ENOMEM);
+	}
+	claim->uid = uid;
+	claim->quota_key = quota_key;
+	return claim;
+}
+
+int fscrypt_local_v2_add_claim_locked(struct fscrypt_local_master_key *mk)
+{
+	struct fscrypt_local_v2_claim *claim;
 
 	lockdep_assert_held(&mk->secret_sem);
 	if (mk->key_type != FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER ||
@@ -310,17 +329,9 @@ int fscrypt_local_v2_add_claim_locked(struct fscrypt_local_master_key *mk)
 		return -EINVAL;
 	if (local_find_claim_locked(mk))
 		return -EEXIST;
-
-	quota_key = fscrypt_alloc_v2_claim(mk->identifier);
-	if (IS_ERR(quota_key))
-		return PTR_ERR(quota_key);
-	claim = kzalloc(sizeof(*claim), GFP_NOFS);
-	if (!claim) {
-		key_put(quota_key);
-		return -ENOMEM;
-	}
-	claim->uid = uid;
-	claim->quota_key = quota_key;
+	claim = local_alloc_v2_claim(mk);
+	if (IS_ERR(claim))
+		return PTR_ERR(claim);
 	list_add(&claim->link, &mk->v2_claims);
 	return 0;
 }
@@ -363,19 +374,16 @@ static void local_clear_claims_locked(struct fscrypt_local_master_key *mk)
  * the winner's token is initialized before the inode exposes ci.
  * The current key derivation/provider does not select this helper.
  */
-bool fscrypt_local_publish_inode(struct inode *inode, struct fscrypt_info *ci,
-				 struct fscrypt_local_master_key *mk)
+static bool local_publish_inode(struct inode *inode, struct fscrypt_info *ci,
+				struct fscrypt_local_master_key *mk)
 {
 	struct fscrypt_local_inode_ref *ref = &ci->ci_local_ref;
 	bool published;
 
-	if (mk->key_type != FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR ||
-	    !mk->secret.size ||
-	    WARN_ON_ONCE(ci->ci_inode != inode || ci->ci_master_key_owner ||
+	lockdep_assert_held(&mk->secret_sem);
+	if (WARN_ON_ONCE(ci->ci_inode != inode || ci->ci_master_key_owner ||
 			 ref->mk || ref->inode || !list_empty(&ref->link) ||
-			 mk->keyring != smp_load_acquire(&inode->i_sb->s_local_master_keys) ||
-			 memcmp(ci->ci_master_key, mk->descriptor,
-				FS_KEY_DESCRIPTOR_SIZE)))
+			 mk->keyring != smp_load_acquire(&inode->i_sb->s_local_master_keys)))
 		return false;
 
 	refcount_inc(&mk->active_refs);
@@ -395,6 +403,37 @@ bool fscrypt_local_publish_inode(struct inode *inode, struct fscrypt_info *ci,
 		local_put_activeref(mk);
 	return published;
 }
+
+bool fscrypt_local_publish_inode(struct inode *inode, struct fscrypt_info *ci,
+				 struct fscrypt_local_master_key *mk)
+{
+	if (mk->key_type != FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR ||
+	    !mk->secret.size ||
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+	    ci->ci_context_format != FS_ENCRYPTION_CONTEXT_FORMAT_V1 ||
+#endif
+	    WARN_ON_ONCE(memcmp(ci->ci_master_key, mk->descriptor,
+				FS_KEY_DESCRIPTOR_SIZE)))
+		return false;
+	return local_publish_inode(inode, ci, mk);
+}
+
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+/* Private prepared V2 inode only; no current provider selects this path. */
+bool fscrypt_local_publish_inode_v2(struct inode *inode, struct fscrypt_info *ci,
+				    struct fscrypt_local_master_key *mk)
+{
+	if (mk->key_type != FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER ||
+	    !mk->v2_secret.size || !mk->v2_secret.hkdf.hmac_tfm ||
+	    ci->ci_context_format != FSCRYPT_V2_CONTEXT_VERSION ||
+	    !ci->ci_ctfm ||
+	    !fscrypt_v2_default_policy_valid(&ci->ci_v2_policy) ||
+	    WARN_ON_ONCE(memcmp(ci->ci_v2_policy.master_key_identifier,
+				mk->identifier, FSCRYPT_V2_IDENTIFIER_SIZE)))
+		return false;
+	return local_publish_inode(inode, ci, mk);
+}
+#endif
 
 void fscrypt_local_unlink_inode(struct fscrypt_local_inode_ref *ref)
 {
@@ -686,6 +725,179 @@ int fscrypt_local_remove_master_key_v1(struct super_block *sb,
 	fscrypt_local_master_key_put(mk);
 	return err;
 }
+
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+/*
+ * Dormant present-owner claim only. The caller retains its actual
+ * initialized private secret (identifier derived from its raw key).
+ * The existing secret and its active anchor are never replaced here.
+ */
+int fscrypt_local_add_present_v2_claim(struct super_block *sb,
+				const struct fscrypt_v2_secret *secret)
+{
+	struct fscrypt_local_keyring *keyring;
+	struct fscrypt_local_master_key *mk;
+	int err;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	if (!sb->s_cop || !secret->hkdf.hmac_tfm ||
+	    secret->size < FSCRYPT_V2_MIN_RAW_KEY_SIZE ||
+	    secret->size > FS_MAX_KEY_SIZE)
+		return -EINVAL;
+	keyring = smp_load_acquire(&sb->s_local_master_keys);
+	if (!keyring)
+		return -ENOKEY;
+	mutex_lock(&keyring->management_mutex);
+	mk = fscrypt_local_find_v2(keyring, secret->identifier);
+	if (!mk) {
+		mutex_unlock(&keyring->management_mutex);
+		return -ENOKEY;
+	}
+	mutex_lock(&mk->lifecycle_mutex);
+	mutex_unlock(&keyring->management_mutex);
+	down_write(&mk->secret_sem);
+
+	err = -ENOKEY;
+	if (mk->v2_secret.size && mk->v2_secret.hkdf.hmac_tfm) {
+		err = fscrypt_local_v2_add_claim_locked(mk);
+		/* A current-fsuid claim is idempotent, not another quota ticket. */
+		if (err == -EEXIST)
+			err = 0;
+	}
+	up_write(&mk->secret_sem);
+	mutex_unlock(&mk->lifecycle_mutex);
+	fscrypt_local_master_key_put(mk);
+	return err;
+}
+
+/*
+ * Existing incompletely removed V2 owner only. A future authorized
+ * caller owns a real initialized private secret. The provisional quota
+ * ticket is not linked before the active reference is acquired. No
+ * zero-to-one resurrection, new-object fallback or user dispatch.
+ */
+int fscrypt_local_readd_v2_secret(struct super_block *sb,
+				 struct fscrypt_v2_secret *secret)
+{
+	struct fscrypt_local_keyring *keyring;
+	struct fscrypt_local_master_key *mk;
+	struct fscrypt_local_v2_claim *claim;
+	int err;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	if (!sb->s_cop || !secret->hkdf.hmac_tfm ||
+	    secret->size < FSCRYPT_V2_MIN_RAW_KEY_SIZE ||
+	    secret->size > FS_MAX_KEY_SIZE)
+		return -EINVAL;
+	keyring = smp_load_acquire(&sb->s_local_master_keys);
+	if (!keyring)
+		return -ENOKEY;
+	mutex_lock(&keyring->management_mutex);
+	mk = fscrypt_local_find_v2(keyring, secret->identifier);
+	if (!mk) {
+		mutex_unlock(&keyring->management_mutex);
+		return -ENOKEY;
+	}
+	mutex_lock(&mk->lifecycle_mutex);
+	mutex_unlock(&keyring->management_mutex);
+	down_write(&mk->secret_sem);
+
+	err = -EEXIST;
+	if (mk->v2_secret.size)
+		goto out;
+	err = -EINVAL;
+	if (WARN_ON_ONCE(mk->v2_secret.hkdf.hmac_tfm ||
+			 !list_empty(&mk->v2_claims)))
+		goto out;
+	claim = local_alloc_v2_claim(mk);
+	if (IS_ERR(claim)) {
+		err = PTR_ERR(claim);
+		goto out;
+	}
+	if (!refcount_inc_not_zero(&mk->active_refs)) {
+		key_put(claim->quota_key);
+		kfree(claim);
+		err = -ENOKEY;
+		goto out;
+	}
+	/* The active anchor is secure; finish the owned, non-fallible transfer. */
+	mk->v2_secret.hkdf = secret->hkdf;
+	memcpy(mk->v2_secret.identifier, secret->identifier,
+	       sizeof(mk->v2_secret.identifier));
+	list_add(&claim->link, &mk->v2_claims);
+	WRITE_ONCE(mk->v2_secret.size, secret->size);
+	secret->hkdf.hmac_tfm = NULL;
+	secret->size = 0;
+	memzero_explicit(secret->identifier, sizeof(secret->identifier));
+	err = 0;
+out:
+	up_write(&mk->secret_sem);
+	mutex_unlock(&mk->lifecycle_mutex);
+	fscrypt_local_master_key_put(mk);
+	return err;
+}
+#endif
+
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+/*
+ * Dormant private own-claim removal. Until the actual user management
+ * contract is integrated, require CAP_SYS_ADMIN as well as a real claim
+ * by current_fsuid(). Even a privileged caller cannot clear other claims
+ * through this helper. No filesystem/ioctl caller selects it.
+ */
+int fscrypt_local_remove_own_claim_v2(struct super_block *sb,
+				     const u8 *identifier, bool *files_busy)
+{
+	struct fscrypt_local_keyring *keyring;
+	struct fscrypt_local_master_key *mk;
+	bool removed_secret = false;
+	int err;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	if (!sb->s_cop)
+		return -EINVAL;
+	*files_busy = false;
+	keyring = smp_load_acquire(&sb->s_local_master_keys);
+	if (!keyring)
+		return -ENOKEY;
+	mutex_lock(&keyring->management_mutex);
+	mk = fscrypt_local_find_v2(keyring, identifier);
+	if (!mk) {
+		mutex_unlock(&keyring->management_mutex);
+		return -ENOKEY;
+	}
+	mutex_lock(&mk->lifecycle_mutex);
+	mutex_unlock(&keyring->management_mutex);
+
+	down_write(&mk->secret_sem);
+	err = fscrypt_local_v2_remove_claim_locked(mk);
+	if (!err && list_empty(&mk->v2_claims) && mk->v2_secret.size) {
+		fscrypt_destroy_v2_secret(&mk->v2_secret);
+		removed_secret = true;
+	}
+	up_write(&mk->secret_sem);
+
+	if (removed_secret) {
+		/* The structural lookup keeps mk alive through final unlink. */
+		local_put_activeref(mk);
+		if (refcount_read(&mk->active_refs)) {
+			down_read(&sb->s_umount);
+			err = sync_filesystem(sb);
+			up_read(&sb->s_umount);
+			local_evict_inodes_locked(mk);
+		}
+		spin_lock(&mk->inode_lock);
+		*files_busy = !list_empty(&mk->inodes);
+		spin_unlock(&mk->inode_lock);
+	}
+	mutex_unlock(&mk->lifecycle_mutex);
+	fscrypt_local_master_key_put(mk);
+	return err;
+}
+#endif
 
 int fscrypt_local_get_master_key_status_v1(struct super_block *sb,
 					  const u8 *descriptor,

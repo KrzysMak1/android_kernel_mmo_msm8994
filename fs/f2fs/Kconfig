@@ -153,3 +153,16 @@ config F2FS_FAULT_INJECTION
 	  Test F2FS to inject faults such as ENOMEM, ENOSPC, and so on.
 
 	  If unsure, say N.
+
+
+config F2FS_COMPRESS36_DECODE
+	bool "F2FS narrow LZ4 compression decoder groundwork"
+	depends on F2FS_FS=y
+	select LZ4_FS_BOUNDED
+	default n
+	help
+	  Build the private decoder and metadata shape helpers for one narrow
+	  compression profile. No F2FS image admission or file read path
+	  uses them yet. The bounded decoder is independent of EROFS.
+
+	  If unsure, say N.

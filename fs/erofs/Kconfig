@@ -92,6 +92,7 @@ config EROFS_FS_SECURITY
 config EROFS_FS_ZIP
 	bool "EROFS Data Compression Support"
 	depends on EROFS_FS
+	select LZ4_FS_BOUNDED
 	select EROFS_FS_LEGACY_DONTALLOC
 	default y
 	help
@@ -257,3 +258,24 @@ config EROFS_FS_SINGLE_CODEC_XATTR_FILTER
 	  full xattr lookup and enumeration, including security labels.
 	  All existing codec configuration and reserved-byte checks remain.
 	  No other image profile or default is changed.
+
+config EROFS_FS_MIXED_CODEC_CONFIG_HELPER
+	bool "EROFS mixed codec configuration parsing groundwork"
+	depends on EROFS_FS_ZIP
+	default n
+	help
+	  Build an isolated parser for the ordered, length-prefixed on-disk
+	  configuration records of bounded single-page mixed codec images.
+	  No mount, mapping, decompressor or filesystem caller uses it yet.
+	  Existing pure codec loaders, image admission and defaults remain
+	  unchanged.
+
+config EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	bool "EROFS mixed codec inode identity groundwork"
+	depends on EROFS_FS_MIXED_CODEC_CONFIG_HELPER
+	default n
+	help
+	  Build an isolated per-inode HEAD1 and literal PLAIN identity
+	  helper for bounded mixed codec configurations. No mount, map,
+	  caller, decoder or read path uses it yet. HEAD2 and dual compressed
+	  codecs within one file are not selected.

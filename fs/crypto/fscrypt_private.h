@@ -72,6 +72,38 @@ struct fscrypt_local_inode_ref {
 };
 #endif
 
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+/*
+ * Private exact V2 policy/context layouts for the default per-file KDF
+ * subset. Merely defining the format does not admit a policy or expose
+ * any user API. The V1 on-disk context stays unchanged.
+ */
+#define FSCRYPT_V2_POLICY_VERSION 2
+#define FSCRYPT_V2_CONTEXT_VERSION 2
+#define FSCRYPT_V2_PAD_MASK 0x03
+#define FSCRYPT_V2_IDENTIFIER_SIZE 16
+
+struct fscrypt_v2_policy {
+	u8 version;
+	u8 contents_encryption_mode;
+	u8 filenames_encryption_mode;
+	u8 flags;
+	u8 __reserved[4];
+	u8 master_key_identifier[FSCRYPT_V2_IDENTIFIER_SIZE];
+};
+
+struct fscrypt_v2_context {
+	u8 version;
+	u8 contents_encryption_mode;
+	u8 filenames_encryption_mode;
+	u8 flags;
+	u8 __reserved[4];
+	u8 master_key_identifier[FSCRYPT_V2_IDENTIFIER_SIZE];
+	u8 nonce[FS_KEY_DERIVATION_NONCE_SIZE];
+};
+
+#endif
+
 /*
  * A pointer to this structure is stored in the file system's in-core
  * representation of an inode.
@@ -83,6 +115,12 @@ struct fscrypt_info {
 	struct crypto_ablkcipher *ci_ctfm;
 	struct crypto_cipher *ci_essiv_tfm;
 	u8 ci_master_key[FS_KEY_DESCRIPTOR_SIZE];
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+	/* Immutable identity of a fully prepared, private V2 ci. */
+	u8 ci_context_format;
+	struct fscrypt_v2_policy ci_v2_policy;
+	u8 ci_v2_nonce[FS_KEY_DERIVATION_NONCE_SIZE];
+#endif
 #ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
 	struct key *ci_master_key_owner;
 	struct list_head ci_master_key_link;
@@ -174,35 +212,6 @@ int fscrypt_hkdf_expand(const struct fscrypt_hkdf *, u8, const u8 *,
 			unsigned int, u8 *, unsigned int);
 void fscrypt_destroy_hkdf(struct fscrypt_hkdf *);
 
-/*
- * Private exact V2 policy/context layouts for the default per-file KDF
- * subset. Merely defining the format does not admit a policy or expose
- * any user API. The V1 on-disk context stays unchanged.
- */
-#define FSCRYPT_V2_POLICY_VERSION 2
-#define FSCRYPT_V2_CONTEXT_VERSION 2
-#define FSCRYPT_V2_PAD_MASK 0x03
-#define FSCRYPT_V2_IDENTIFIER_SIZE 16
-
-struct fscrypt_v2_policy {
-	u8 version;
-	u8 contents_encryption_mode;
-	u8 filenames_encryption_mode;
-	u8 flags;
-	u8 __reserved[4];
-	u8 master_key_identifier[FSCRYPT_V2_IDENTIFIER_SIZE];
-};
-
-struct fscrypt_v2_context {
-	u8 version;
-	u8 contents_encryption_mode;
-	u8 filenames_encryption_mode;
-	u8 flags;
-	u8 __reserved[4];
-	u8 master_key_identifier[FSCRYPT_V2_IDENTIFIER_SIZE];
-	u8 nonce[FS_KEY_DERIVATION_NONCE_SIZE];
-};
-
 bool fscrypt_v2_default_policy_valid(const struct fscrypt_v2_policy *);
 int fscrypt_v2_context_from_policy(const struct fscrypt_v2_policy *,
 				  const u8 nonce[FS_KEY_DERIVATION_NONCE_SIZE],
@@ -218,6 +227,28 @@ int fscrypt_v2_policy_from_context(const void *raw, size_t raw_size,
  */
 int __init fscrypt_init_v2_claim_type(void);
 struct key *fscrypt_alloc_v2_claim(const u8 identifier[FSCRYPT_V2_IDENTIFIER_SIZE]);
+
+/*
+ * Private policy identity helpers. Compare complete validated policies,
+ * never per-file nonces, and never fall back to V1 identity.
+ */
+bool fscrypt_v2_default_policies_equal(const struct fscrypt_v2_policy *,
+				       const struct fscrypt_v2_policy *);
+bool fscrypt_v2_policy_matches_context(const struct fscrypt_v2_policy *,
+				       const void *raw, size_t raw_size);
+bool fscrypt_v2_default_contexts_equal(const void *left, size_t left_size,
+				       const void *right, size_t right_size);
+
+/*
+ * Dormant private inode identity preparation. Does not set up a cipher,
+ * attach a master key, publish ci or select a provider.
+ */
+int fscrypt_v2_init_inode_identity(struct fscrypt_info *ci,
+				   const void *raw, size_t raw_size);
+bool fscrypt_v2_inode_identities_equal(const struct fscrypt_info *,
+				       const struct fscrypt_info *);
+bool fscrypt_v2_inode_identity_matches_context(const struct fscrypt_info *,
+					       const void *raw, size_t raw_size);
 
 /* Only the normal raw V2 master-key and per-file derivation lower layer. */
 #define FSCRYPT_V2_MIN_RAW_KEY_SIZE 16

@@ -3389,7 +3389,22 @@ int sanity_check_ckpt(struct f2fs_sb_info *sbi);
 f2fs_hash_t f2fs_dentry_hash(const struct qstr *name_info,
 				struct fscrypt_name *fname);
 #ifdef CONFIG_UNICODE
+#define F2FS_FEATURE_CASEFOLD	0x1000	/* raw layout only */
+#define F2FS_CASEFOLD_FL	0x40000000	/* raw directory flag only */
+#define F2FS_ENC_UTF8_12_1	1
+#define F2FS_ENC_STRICT_MODE_FL	(1 << 0)
+bool f2fs_raw_casefold_dir(const struct f2fs_super_block *raw,
+			   const struct f2fs_inode *ri);
+u32 f2fs_casefold_inherited_flag(umode_t child_mode, u32 parent_flags);
 struct unicode_map;
+/* Caller-owned, private to a dormant encoding probe.  Start zeroed. */
+struct f2fs_casefold_encoding {
+	struct unicode_map *map;
+	u16 flags;
+};
+int f2fs_casefold_encoding_load(const struct f2fs_super_block *raw,
+				struct f2fs_casefold_encoding *encoding);
+void f2fs_casefold_encoding_release(struct f2fs_casefold_encoding *encoding);
 int f2fs_prepare_casefold_name(struct inode *dir, const struct unicode_map *um,
 				const struct qstr *name, unsigned char *buffer,
 				size_t size, struct qstr *folded, f2fs_hash_t *hash);
@@ -4254,5 +4269,236 @@ static inline int f2fs_checksum12_layout_readonly(struct f2fs_sb_info *sbi,
 	*layout = result;
 	return 0;
 }
+
+/* Decoded disk metadata only.  UID/GID are raw disk identifiers, not VFS
+ * credentials; blocks includes the inode itself in 4KiB disk units.
+ * first_direct_word is meaningful only if has_direct_word is true and is
+ * the raw first logical address word, not a validated physical block.
+ */
+struct f2fs_checksum12_metadata {
+	struct f2fs_checksum12_layout layout;
+	umode_t mode;
+	u32 uid;
+	u32 gid;
+	u32 links;
+	u64 size;
+	u64 blocks;
+	u32 generation;
+	u8 inline_flags;
+	bool has_direct_word;
+	block_t first_direct_word;
+};
+
+/* Caller owns stable valid node/superblock and checksum driver.  Decode
+ * only after the checksum-only 12-byte layout helper accepts the ordinary
+ * raw shape.  No VFS inode creation, permission/owner mapping, block access,
+ * inline payload read or feature admission follows from this metadata.
+ */
+static inline int f2fs_checksum12_metadata_readonly(struct f2fs_sb_info *sbi,
+					  const struct f2fs_super_block *raw,
+					  const struct f2fs_node *node,
+					  struct f2fs_checksum12_metadata *out)
+{
+	const struct f2fs_inode *ri = &node->i;
+	struct f2fs_checksum12_metadata result = { .layout = { 0 } };
+	int err;
+
+	err = f2fs_checksum12_layout_readonly(sbi, raw, node, &result.layout);
+	if (err)
+		return err;
+
+	result.mode = le16_to_cpu(ri->i_mode);
+	result.uid = le32_to_cpu(ri->i_uid);
+	result.gid = le32_to_cpu(ri->i_gid);
+	result.links = le32_to_cpu(ri->i_links);
+	result.size = le64_to_cpu(ri->i_size);
+	result.blocks = le64_to_cpu(ri->i_blocks);
+	result.generation = le32_to_cpu(ri->i_generation);
+	result.inline_flags = ri->i_inline;
+	if (!(result.inline_flags & F2FS_INLINE_DATA)) {
+		result.first_direct_word = le32_to_cpu(ri->i_addr[result.layout.first_addr]);
+		result.has_direct_word = true;
+	}
+
+	*out = result;
+	return 0;
+}
+
+/* A logical data location only; no physical block authorization.  An
+ * inline location is a byte offset within the caller-owned raw inode.
+ * An external location carries an unvalidated on-disk address word.
+ */
+struct f2fs_checksum12_location {
+	bool is_inline;
+	unsigned int inode_byte_offset;
+	block_t raw_addr;
+	unsigned int bytes;
+};
+
+/* Describe one populated logical block in the qualified 12B raw profile.
+ * No I/O, indirect traversal, hole decoding, or block-owner validation.
+ */
+static inline int f2fs_checksum12_data_location(struct f2fs_sb_info *sbi,
+					const struct f2fs_super_block *raw,
+					const struct f2fs_node *node,
+					u64 index,
+					struct f2fs_checksum12_location *out)
+{
+	struct f2fs_checksum12_metadata meta;
+	struct f2fs_checksum12_location result = { 0 };
+	u64 remain;
+	int err;
+
+	err = f2fs_checksum12_metadata_readonly(sbi, raw, node, &meta);
+	if (err)
+		return err;
+	if (!meta.size || index > ((meta.size - 1) >> F2FS_BLKSIZE_BITS))
+		return -ENODATA;
+	if (meta.inline_flags & F2FS_INLINE_DATA) {
+		if (index)
+			return -EOPNOTSUPP;
+		result.is_inline = true;
+		result.inode_byte_offset = F2FS_OLD_ATTRIBUTE_SIZE +
+				meta.layout.inline_data_word * sizeof(__le32);
+		result.bytes = meta.size;
+	} else {
+		if (index >= meta.layout.direct_addrs)
+			return -EOPNOTSUPP;
+		result.raw_addr = le32_to_cpu(node->i.i_addr[meta.layout.first_addr + index]);
+		if (result.raw_addr == NULL_ADDR || result.raw_addr == NEW_ADDR)
+			return -EOPNOTSUPP;
+		remain = meta.size - (index << F2FS_BLKSIZE_BITS);
+		result.bytes = min_t(u64, F2FS_BLKSIZE, remain);
+	}
+	*out = result;
+	return 0;
+}
+
+/* Ordinary external directory entry bytes, not a resolved inode/path.
+ * name_len counts raw bytes; name is not necessarily NUL terminated.
+ */
+struct f2fs_checksum12_dentry {
+	unsigned int slot;
+	u32 ino;
+	u32 hash;
+	u16 name_len;
+	u8 file_type;
+	u8 name[F2FS_NAME_LEN];
+};
+
+/* Caller owns a complete stable valid aligned directory block associated with the
+ * given stable valid raw inode.  The caller must establish that association
+ * separately; this helper does not read or authenticate the block address.
+ * Start cursor at zero; return 1 for an entry, 0 at end, or an error.
+ * No name lookup, casefold, encryption, or user-facing directory operation.
+ */
+static inline int f2fs_checksum12_dentry_next(struct f2fs_sb_info *sbi,
+					 const struct f2fs_super_block *raw,
+					 const struct f2fs_node *node,
+					 const struct f2fs_dentry_block *block,
+					 unsigned int *cursor,
+					 struct f2fs_checksum12_dentry *out)
+{
+	struct f2fs_checksum12_metadata meta;
+	struct f2fs_checksum12_dentry result = { 0 };
+	const struct f2fs_dir_entry *de;
+	unsigned int slot = *cursor;
+	unsigned int slots;
+	int err;
+
+	err = f2fs_checksum12_metadata_readonly(sbi, raw, node, &meta);
+	if (err)
+		return err;
+	if (!S_ISDIR(meta.mode) || !meta.has_direct_word)
+		return -EOPNOTSUPP;
+	while (slot < NR_DENTRY_IN_BLOCK) {
+		slot = find_next_bit_le(block->dentry_bitmap, NR_DENTRY_IN_BLOCK, slot);
+		if (slot >= NR_DENTRY_IN_BLOCK)
+			break;
+		de = &block->dentry[slot];
+		result.name_len = le16_to_cpu(de->name_len);
+		if (!result.name_len) {
+			slot++;
+			continue;
+		}
+		if (result.name_len > F2FS_NAME_LEN)
+			return -EINVAL;
+		slots = GET_DENTRY_SLOTS(result.name_len);
+		if (slots > NR_DENTRY_IN_BLOCK - slot)
+			return -EINVAL;
+		result.slot = slot;
+		result.ino = le32_to_cpu(de->ino);
+		result.hash = le32_to_cpu(de->hash_code);
+		result.file_type = de->file_type;
+		memcpy(result.name, (const u8 *)block->filename + slot * F2FS_SLOT_LEN,
+		       result.name_len);
+		*out = result;
+		*cursor = slot + slots;
+		return 1;
+	}
+	*cursor = NR_DENTRY_IN_BLOCK;
+	return 0;
+}
+
+/* Raw compression metadata identity only; not a supported mount feature. */
+#define F2FS_FEATURE_COMPRESSION_RAW	0x2000
+#define F2FS_COMPR_FL_RAW		0x00000004
+#define F2FS_COMPRESS_LZ4_RAW		1
+#define F2FS_COMPRESS_EXTRA_36B_SIZE	36
+
+struct f2fs_compression36_layout {
+	unsigned int first_addr;
+	unsigned int direct_addrs;
+	unsigned int cluster_blocks;
+	u64 saved_blocks;
+};
+
+/*
+ * Describe the exact plain 36-byte, LZ4, four-block-cluster, fixed
+ * inline-xattr producer layout. Caller owns stable valid paired raw inode
+ * and superblock. This does not validate cluster addresses, compressed
+ * payload, saved-block accounting or admit any inode or filesystem.
+ */
+static inline int f2fs_compression36_layout_readonly(
+		const struct f2fs_super_block *raw, const struct f2fs_inode *ri,
+		struct f2fs_compression36_layout *layout)
+{
+	struct f2fs_compression36_layout result = { 0 };
+	const u32 features = F2FS_FEATURE_EXTRA_ATTR |
+			     F2FS_FEATURE_COMPRESSION_RAW;
+	unsigned int extra = le16_to_cpu(ri->i_extra_isize);
+
+	if (le32_to_cpu(raw->feature) != features ||
+	    !S_ISREG(le16_to_cpu(ri->i_mode)) ||
+	    le32_to_cpu(ri->i_flags) != F2FS_COMPR_FL_RAW ||
+	    ri->i_inline != (F2FS_EXTRA_ATTR | F2FS_INLINE_XATTR) ||
+	    extra != F2FS_COMPRESS_EXTRA_36B_SIZE ||
+	    !F2FS_FITS_IN_INODE(ri, extra, i_compress_flag) ||
+	    le16_to_cpu(ri->i_inline_xattr_size) ||
+	    le32_to_cpu(ri->i_xattr_nid) ||
+	    ri->i_compress_algorithm != F2FS_COMPRESS_LZ4_RAW ||
+	    ri->i_log_cluster_size != 2 || le16_to_cpu(ri->i_compress_flag))
+		return -EOPNOTSUPP;
+
+	result.first_addr = extra / sizeof(__le32);
+	result.direct_addrs = f2fs_direct_addrs(result.first_addr, true);
+	result.cluster_blocks = 1U << ri->i_log_cluster_size;
+	result.saved_blocks = le64_to_cpu(ri->i_compr_blocks);
+	*layout = result;
+	return 0;
+}
+
+#ifdef CONFIG_UNICODE
+/* Dormant plain-directory dcache primitives.  The caller owns stable names,
+ * the private Unicode map and disjoint scratch (PATH_MAX for hash, twice
+ * PATH_MAX for compare).  No dentry operations or RCU policy installed.
+ */
+int f2fs_casefold_dcache_hash(struct inode *dir, const struct unicode_map *um,
+			     const struct qstr *name, unsigned char *scratch,
+			     size_t size, unsigned int *hash);
+int f2fs_casefold_dcache_compare(struct inode *dir, const struct unicode_map *um,
+				const struct qstr *left, const struct qstr *right,
+				unsigned char *scratch, size_t size);
+#endif
 
 #endif
