@@ -1090,6 +1090,9 @@ struct f2fs_hidden_por_warm_ssa_snapshot {
 	block_t old_node;
 	block_t retained;
 	block_t ssa_blkaddr;
+	unsigned int source_segno;
+	unsigned int source_blkoff;
+	unsigned int destination_segno;
 	struct f2fs_summary_block persisted;
 };
 #endif
@@ -3472,6 +3475,8 @@ int f2fs_hidden_por_check_warm_handoff_locked(struct f2fs_sb_info *sbi,
 int f2fs_hidden_por_read_warm_ssa_locked(struct f2fs_sb_info *sbi,
 				block_t old_node,
 				struct f2fs_hidden_por_warm_ssa_snapshot *snapshot);
+int f2fs_hidden_por_check_warm_switch_locked(struct f2fs_sb_info *sbi,
+				const struct f2fs_hidden_por_warm_ssa_snapshot *snapshot);
 int f2fs_hidden_por_cancel_warm_locked(struct f2fs_sb_info *sbi);
 #endif
 int f2fs_trim_fs(struct f2fs_sb_info *sbi, struct fstrim_range *range);
