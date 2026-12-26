@@ -48,6 +48,11 @@ int z_erofs_mixed_map_index(struct inode *inode,
 			   const struct z_erofs_mixed_inode_identity *identity,
 			   unsigned int headtype, struct page *page,
 			   u64 pos, unsigned int *index);
+struct z_erofs_mixed_cfgs;
+struct z_erofs_decompress_req;
+int z_erofs_mixed_request_check(const struct z_erofs_mixed_cfgs *cfg,
+				const struct z_erofs_decompress_req *rq);
+
 #endif
 
 struct z_erofs_decompress_req {

@@ -502,11 +502,23 @@ static bool z_erofs_try_inplace_io(struct z_erofs_collector *clt,
 }
 
 /* callers must be with collection lock held */
+static int z_erofs_attach_pagevec(struct z_erofs_collector *clt,
+				  struct page *page,
+				  enum z_erofs_page_type type,
+				  bool pvec_safereuse)
+{
+	int ret = z_erofs_pagevec_enqueue(&clt->vector, page, type,
+					 pvec_safereuse);
+
+	clt->cl->vcnt += (unsigned int)ret;
+	return ret ? 0 : -EAGAIN;
+}
+
+/* callers must be with collection lock held */
 static int z_erofs_attach_page(struct z_erofs_collector *clt,
 			       struct page *page, enum z_erofs_page_type type,
 			       bool pvec_safereuse)
 {
-	int ret;
 
 	/* give priority for inplaceio */
 	if (clt->pcl->algorithmformat != Z_EROFS_COMPRESSION_DEFLATE_RUNTIME &&
@@ -518,11 +530,29 @@ static int z_erofs_attach_page(struct z_erofs_collector *clt,
 	    z_erofs_try_inplace_io(clt, page))
 		return 0;
 
-	ret = z_erofs_pagevec_enqueue(&clt->vector, page, type,
-				      pvec_safereuse);
-	clt->cl->vcnt += (unsigned int)ret;
-	return ret ? 0 : -EAGAIN;
+	return z_erofs_attach_pagevec(clt, page, type, pvec_safereuse);
 }
+
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+/*
+ * Dormant mixed attachment: even LZ4 and literal output never becomes a
+ * physical input page. Pagevec retry/metadata reuse ownership is the same
+ * as the existing append-only path; no caller or working group is added.
+ */
+int z_erofs_mixed_attach_page(const struct z_erofs_mixed_cfgs *cfg,
+			      struct z_erofs_collector *clt,
+			      struct page *page, enum z_erofs_page_type type,
+			      bool pvec_safereuse)
+{
+	struct z_erofs_pcluster *pcl = clt->pcl;
+
+	if (!z_erofs_mixed_runtime_allowed(cfg, pcl->algorithmformat) ||
+	    pcl->pclusterpages != 1 || pcl->metadata_input ||
+	    READ_ONCE(pcl->compressed_pages[0]) == page)
+		return -EOPNOTSUPP;
+	return z_erofs_attach_pagevec(clt, page, type, pvec_safereuse);
+}
+#endif
 
 static void z_erofs_try_to_claim_pcluster(struct z_erofs_collector *clt)
 {

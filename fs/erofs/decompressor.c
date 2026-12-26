@@ -6,6 +6,10 @@
 #include "deflate.h"
 #include "microlzma.h"
 #include "zstd_workspace.h"
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+#include "mixed_identity.h"
+#include "zdata.h"
+#endif
 #include <linux/module.h>
 #include "lz4-private/lz4.h"
 
@@ -476,3 +480,30 @@ int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 		return -EOPNOTSUPP;
 	return z_erofs_decompress_generic(rq, pagepool);
 }
+
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+/*
+ * Dormant mixed worker contract. The caller must own the complete valid
+ * request and output array. No workspace/dispatch caller uses this gate.
+ */
+int z_erofs_mixed_request_check(const struct z_erofs_mixed_cfgs *cfg,
+				const struct z_erofs_decompress_req *rq)
+{
+	unsigned int i, nr;
+
+	if (!z_erofs_mixed_runtime_allowed(cfg, rq->alg) ||
+	    rq->metadata_input || rq->inplace_io || rq->pageofs_in ||
+	    rq->inputsize != PAGE_SIZE || rq->pageofs_out >= PAGE_SIZE ||
+	    !rq->outputsize || !rq->in || !*rq->in || !rq->out ||
+	    rq->outputsize > (u64)Z_EROFS_VMAP_GLOBAL_PAGES * PAGE_SIZE -
+			     rq->pageofs_out ||
+	    (rq->alg == Z_EROFS_COMPRESSION_SHIFTED &&
+	     rq->outputsize > PAGE_SIZE))
+		return -EOPNOTSUPP;
+	nr = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+	for (i = 0; i < nr; ++i)
+		if (rq->out[i] == *rq->in)
+			return -EOPNOTSUPP;
+	return 0;
+}
+#endif

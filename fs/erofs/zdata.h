@@ -200,5 +200,14 @@ static inline void z_erofs_onlinepage_endio(struct page *page)
 	min_t(unsigned int, THREAD_SIZE / 8 / sizeof(struct page *), 96U)
 #define Z_EROFS_VMAP_GLOBAL_PAGES	2048
 
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+struct z_erofs_collector;
+struct z_erofs_mixed_cfgs;
+int z_erofs_mixed_attach_page(const struct z_erofs_mixed_cfgs *cfg,
+			      struct z_erofs_collector *clt,
+			      struct page *page, enum z_erofs_page_type type,
+			      bool pvec_safereuse);
+#endif
+
 #endif
 

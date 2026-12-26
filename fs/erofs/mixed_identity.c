@@ -93,3 +93,24 @@ int z_erofs_mixed_resolved_runtime(
 		return -EOPNOTSUPP;
 	}
 }
+
+/* Only a validated mixed disk mask and its real runtime identities. */
+bool z_erofs_mixed_runtime_allowed(const struct z_erofs_mixed_cfgs *cfg,
+				  unsigned int runtime)
+{
+	unsigned int bits = cfg->disk_mask, alg;
+	u8 value;
+
+	if (!bits || !(bits & (bits - 1)) ||
+	    (bits & ~(Z_EROFS_MICROLZMA_DISK_MASK |
+		      Z_EROFS_DEFLATE_DISK_MASK | Z_EROFS_ZSTD_DISK_MASK |
+		      (1U << Z_EROFS_COMPRESSION_LZ4))))
+		return false;
+	if (runtime == Z_EROFS_COMPRESSION_SHIFTED)
+		return true;
+	for (alg = 0; bits; bits >>= 1, ++alg)
+		if ((bits & 1) && !z_erofs_mixed_disk_runtime(alg, &value) &&
+		    runtime == value)
+			return true;
+	return false;
+}

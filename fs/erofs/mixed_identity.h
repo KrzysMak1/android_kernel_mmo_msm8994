@@ -17,4 +17,6 @@ int z_erofs_mixed_decode_inode_identity(
 int z_erofs_mixed_resolved_runtime(
 		const struct z_erofs_mixed_inode_identity *identity,
 		unsigned int headtype, u8 *runtime);
+bool z_erofs_mixed_runtime_allowed(const struct z_erofs_mixed_cfgs *cfg,
+				  unsigned int runtime);
 #endif
