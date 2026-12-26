@@ -10,6 +10,7 @@
 #include <linux/capability.h>
 #include <linux/fscrypt.h>
 #include <linux/kernel.h>
+#include <linux/mount.h>
 #include <linux/random.h>
 #include <linux/string.h>
 #include "fscrypt_private.h"
@@ -131,6 +132,75 @@ int fscrypt_v2_read_inode_context(struct inode *inode,
 }
 
 #ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+/*
+ * Private policy placement preparation/same-policy witness only.
+ * Caller owns an ordinary authorized file reference; the temporary
+ * mount writer and inode lock follow the current SET path. Neither
+ * branch writes context or authorizes a later unlocked mutation.
+ */
+int fscrypt_v2_prepare_policy_placement(struct file *filp,
+				       const struct fscrypt_v2_policy *policy,
+				       struct fscrypt_v2_policy_placement *placement)
+{
+	struct inode *inode = file_inode(filp);
+	const struct fscrypt_operations *cops = inode->i_sb->s_cop;
+	struct fscrypt_v2_policy_placement result = { };
+	struct fscrypt_v2_policy existing;
+	u8 nonce[FS_KEY_DERIVATION_NONCE_SIZE];
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN) || !inode_owner_or_capable(inode))
+		return -EACCES;
+	if (!fscrypt_v2_default_policy_valid(policy))
+		return -EINVAL;
+	if (!cops || !cops->get_context || !cops->set_context ||
+	    !cops->empty_dir || !cops->is_encrypted)
+		return -EOPNOTSUPP;
+	ret = mnt_want_write_file(filp);
+	if (ret)
+		return ret;
+	inode_lock(inode);
+	ret = fscrypt_local_verify_v2_policy_owner(inode, policy);
+	if (ret)
+		goto out;
+
+	/*
+	 * Like the current target SET path, inspect the actual counted
+	 * xattr directly for existing-policy detection. No cached ci.
+	 */
+	ret = cops->get_context(inode, &result.context, sizeof(result.context));
+	if (ret == -ENODATA) {
+		if (cops->is_encrypted(inode)) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if (!cops->empty_dir(inode)) {
+			ret = -ENOTEMPTY;
+			goto out;
+		}
+		get_random_bytes(nonce, sizeof(nonce));
+		ret = fscrypt_v2_context_from_policy(policy, nonce, &result.context);
+	} else if (ret >= 0) {
+		if (!cops->is_encrypted(inode) ||
+		    fscrypt_v2_policy_from_context(&result.context, ret,
+					   &existing, nonce) ||
+		    !fscrypt_v2_default_policies_equal(policy, &existing)) {
+			ret = -EEXIST;
+		} else {
+			result.existing = true;
+			ret = 0;
+		}
+	} else if (ret == -ERANGE) {
+		ret = -EEXIST;
+	}
+	if (!ret)
+		*placement = result;
+out:
+	inode_unlock(inode);
+	mnt_drop_write_file(filp);
+	return ret;
+}
+
 /*
  * Dormant, narrower privileged inheritance preparation only. Caller
  * pins the active SB, parent and unexposed new child; parent inode_lock

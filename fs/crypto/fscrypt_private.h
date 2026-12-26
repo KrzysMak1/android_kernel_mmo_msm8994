@@ -228,6 +228,15 @@ int fscrypt_v2_inode_policy_matches(struct inode *, const struct fscrypt_v2_poli
 				  bool *matches);
 
 #ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+/* Dormant preparation or existing-same-policy witness. No context writes;
+ * mount writer/inode lock are released before return. */
+struct fscrypt_v2_policy_placement {
+	struct fscrypt_v2_context context;
+	bool existing;
+};
+int fscrypt_v2_prepare_policy_placement(struct file *,
+				       const struct fscrypt_v2_policy *,
+				       struct fscrypt_v2_policy_placement *);
 /* Dormant privileged child context preparation, no writes. Caller owns
  * active SB/inodes and holds parent inode_lock; child remains I_NEW. */
 int fscrypt_v2_prepare_inherited_context(struct inode *, struct inode *,
