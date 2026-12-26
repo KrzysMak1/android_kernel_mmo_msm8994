@@ -153,8 +153,20 @@ static ssize_t f2fs_attr_show(struct kobject *kobj,
 	struct f2fs_sb_info *sbi = container_of(kobj, struct f2fs_sb_info,
 								s_kobj);
 	struct f2fs_attr *a = container_of(attr, struct f2fs_attr, attr);
+#ifdef CONFIG_QUOTA
+	ssize_t ret;
 
+	/* Future hidden quota transitions may replace worker controllers.
+	 * Keep attribute dereferences inside the existing lifecycle gate.
+	 */
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return -EAGAIN;
+	ret = a->show ? a->show(a, sbi, buf) : 0;
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return ret;
+#else
 	return a->show ? a->show(a, sbi, buf) : 0;
+#endif
 }
 
 static ssize_t f2fs_attr_store(struct kobject *kobj, struct attribute *attr,
@@ -163,8 +175,28 @@ static ssize_t f2fs_attr_store(struct kobject *kobj, struct attribute *attr,
 	struct f2fs_sb_info *sbi = container_of(kobj, struct f2fs_sb_info,
 									s_kobj);
 	struct f2fs_attr *a = container_of(attr, struct f2fs_attr, attr);
+#ifdef CONFIG_QUOTA
+	ssize_t ret;
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	if (!f2fs_clean_mount_worker_tryget(sbi))
+		return -EAGAIN;
+#endif
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi)) {
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		f2fs_clean_mount_worker_put(sbi);
+#endif
+		return -EAGAIN;
+	}
+	ret = a->store ? a->store(a, sbi, buf, len) : 0;
+	f2fs_hidden_quota_lifecycle_put(sbi);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	f2fs_clean_mount_worker_put(sbi);
+#endif
+	return ret;
+#else
 	return a->store ? a->store(a, sbi, buf, len) : 0;
+#endif
 }
 
 static void f2fs_sb_release(struct kobject *kobj)
@@ -369,6 +401,13 @@ err_out:
 		remove_proc_entry("segment_bits", sbi->s_proc);
 		remove_proc_entry(sb->s_id, f2fs_proc_root);
 	}
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED)) {
+		sbi->s_proc = NULL;
+		kobject_put(&sbi->s_kobj);
+		wait_for_completion(&sbi->s_kobj_unregister);
+	}
+#endif
 	return err;
 }
 

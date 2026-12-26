@@ -1,0 +1,83 @@
+-- Standard CMS Data SignedData subset of the Linux PKCS#7 grammar.
+-- Linux v4.14 crypto/asymmetric_keys/pkcs7.asn1 (David Howells).
+-- No Authenticode, extended certificates, CRLs or legacy SEQUENCE alternatives.
+
+PKCS7ContentInfo ::= SEQUENCE {
+	contentType	ContentType ({ pkcs7_raw_check_content_type }),
+	content		[0] EXPLICIT SignedData
+}
+
+ContentType ::= OBJECT IDENTIFIER ({ pkcs7_raw_note_OID })
+
+SignedData ::= SEQUENCE {
+	version		INTEGER ({ pkcs7_raw_note_signeddata_version }),
+	digestAlgorithms	DigestAlgorithmIdentifiers,
+	contentInfo	ContentInfo,
+	certificates	[0] IMPLICIT Certificates OPTIONAL,
+	signerInfos	SignerInfos
+}
+
+ContentInfo ::= SEQUENCE {
+	contentType	ContentType ({ pkcs7_raw_note_content }),
+	content		[0] EXPLICIT Data OPTIONAL
+}
+
+Data ::= OCTET STRING ({ pkcs7_raw_note_data })
+
+DigestAlgorithmIdentifiers ::= SET OF DigestAlgorithmIdentifier ({ pkcs7_raw_note_digest_set_entry })
+
+DigestAlgorithmIdentifier ::= SEQUENCE {
+	algorithm	OBJECT IDENTIFIER ({ pkcs7_raw_note_OID }),
+	parameters	NULL OPTIONAL ({ pkcs7_raw_note_null_params })
+}
+
+Certificates ::= SET OF Certificate
+Certificate ::= ANY ({ pkcs7_raw_extract_cert })
+
+SignerInfos ::= SET OF SignerInfo
+
+SignerInfo ::= SEQUENCE {
+	version		INTEGER ({ pkcs7_raw_note_signerinfo_version }),
+	sid		SignerIdentifier,
+	digestAlgorithm	DigestAlgorithmIdentifier ({ pkcs7_raw_sig_note_digest_algo }),
+	authenticatedAttributes [0] IMPLICIT SetOfAuthenticatedAttribute
+				OPTIONAL ({ pkcs7_raw_sig_note_set_of_authattrs }),
+	digestEncryptionAlgorithm
+			DigestEncryptionAlgorithmIdentifier ({ pkcs7_raw_sig_note_pkey_algo }),
+	encryptedDigest	EncryptedDigest
+} ({ pkcs7_raw_note_signed_info })
+
+SignerIdentifier ::= CHOICE {
+	issuerAndSerialNumber IssuerAndSerialNumber,
+	subjectKeyIdentifier [0] IMPLICIT SubjectKeyIdentifier
+}
+
+IssuerAndSerialNumber ::= SEQUENCE {
+	issuer		Name ({ pkcs7_raw_sig_note_issuer }),
+	serialNumber	CertificateSerialNumber ({ pkcs7_raw_sig_note_serial })
+}
+
+CertificateSerialNumber ::= INTEGER
+SubjectKeyIdentifier ::= OCTET STRING ({ pkcs7_raw_sig_note_skid })
+
+SetOfAuthenticatedAttribute ::= SET OF AuthenticatedAttribute
+
+AuthenticatedAttribute ::= SEQUENCE {
+	type		OBJECT IDENTIFIER ({ pkcs7_raw_note_OID }),
+	values		SET OF ANY ({ pkcs7_raw_sig_note_authenticated_attr })
+}
+
+DigestEncryptionAlgorithmIdentifier ::= SEQUENCE {
+	algorithm	OBJECT IDENTIFIER ({ pkcs7_raw_note_OID }),
+	parameters	NULL OPTIONAL ({ pkcs7_raw_note_null_params })
+}
+
+EncryptedDigest ::= OCTET STRING ({ pkcs7_raw_sig_note_signature })
+
+Name ::= SEQUENCE OF RelativeDistinguishedName
+RelativeDistinguishedName ::= SET OF AttributeValueAssertion
+
+AttributeValueAssertion ::= SEQUENCE {
+	attributeType	OBJECT IDENTIFIER ({ pkcs7_raw_note_OID }),
+	attributeValue	ANY
+}

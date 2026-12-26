@@ -520,6 +520,383 @@ key_ref_t keyring_search(key_ref_t keyring,
 				  type, description, type->match, false);
 }
 EXPORT_SYMBOL(keyring_search);
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+/*
+ * Direct lookup only for the filesystem's kernel-owned private master-key
+ * ring.  Unlike legacy search, a matching live but inaccessible member is
+ * not indistinguishable from an absent descriptor.  The caller owns the root
+ * reference; both permission checks use current credentials and the actual
+ * caller's possession.  No recursion, no exported/public entrypoint.
+ */
+key_ref_t keyring_search_fscrypt_master(key_ref_t keyring_ref,
+				struct key_type *type, const char *description,
+				bool adding)
+{
+	const struct cred *cred = current_cred();
+	struct key *keyring = key_ref_to_ptr(keyring_ref), *key, *found = NULL;
+	struct keyring_list *keylist;
+	key_ref_t ref, result = ERR_PTR(-ENOKEY);
+	int ret, i, nkeys;
+
+	if (!type || strcmp(type->name, "._fscrypt") || !description ||
+	    keyring->type != &key_type_keyring)
+		return ERR_PTR(-EINVAL);
+
+	/* Link storage and references remain live throughout this RCU read. */
+	rcu_read_lock();
+	ret = key_task_permission(keyring_ref, cred, KEY_SEARCH);
+	if (ret)
+		goto inaccessible;
+	ret = key_validate(keyring);
+	if (ret) {
+		if (ret == -ENOKEY)
+			ret = -EKEYREVOKED;
+		goto inaccessible;
+	}
+	if (!key_is_instantiated(keyring) ||
+	    !is_key_possessed(keyring_ref) ||
+	    keyring->perm != KEY_POS_SEARCH ||
+	    !test_bit(KEY_FLAG_KEEP, &keyring->flags)) {
+		ret = -EKEYREJECTED;
+		goto inaccessible;
+	}
+
+	keylist = rcu_dereference(keyring->payload.subscriptions);
+	if (!keylist)
+		goto out;
+	nkeys = ACCESS_ONCE(keylist->nkeys);
+	smp_rmb();
+	for (i = 0; i < nkeys; i++) {
+		key = rcu_dereference(keylist->keys[i]);
+		if (key->type != type || strcmp(key->description, description))
+			continue;
+		ret = key_validate(key);
+		if (ret == -ENOKEY)
+			continue; /* already invalidated, not a live key */
+		if (ret || !key_is_instantiated(key)) {
+			ret = ret ?: -EKEYREJECTED;
+			goto inaccessible;
+		}
+		ref = make_key_ref(key, is_key_possessed(keyring_ref));
+		ret = key_task_permission(ref, cred, KEY_SEARCH);
+		if (ret)
+			goto inaccessible;
+		if (found) {
+			ret = -EKEYREJECTED;
+			goto inaccessible;
+		}
+		found = key;
+	}
+	if (found) {
+		key_get(found);
+		found->last_used_at = keyring->last_used_at =
+			current_kernel_time().tv_sec;
+		result = make_key_ref(found, is_key_possessed(keyring_ref));
+	} else if (adding && nkeys >= MAX_KEYRING_LINKS) {
+		/*
+		 * Unlike newer keyrings, the legacy link primitive discards a
+		 * live link at its maximum size.  Only the owner may add and
+		 * serializes its additions; background GC can only decrease
+		 * occupancy.  Never enter that replacement path for a new key.
+		 */
+		result = ERR_PTR(-ENOSPC);
+	}
+	goto out;
+
+inaccessible:
+	/* Only true absence may reach the legacy fallback or a new add. */
+	result = ERR_PTR(ret == -ENOKEY ? -EACCES : ret);
+out:
+	rcu_read_unlock();
+	return result;
+}
+#endif
+
+
+#ifdef CONFIG_X509_RAW_KEY_PAYLOAD
+
+/*
+ * Search the same bounded ring tree as ordinary keyring search, but don't
+ * return an arbitrary key when an exact typed identity is ambiguous.
+ * This is a permission-bearing lookup only.  The caller must separately
+ * own/select its ring and must not interpret a lookup as trust.
+ */
+static key_ref_t keyring_search_asymmetric_unique(key_ref_t keyring_ref,
+					struct key_type *type,
+					const void *description,
+					key_match_func_t match)
+{
+	struct {
+		struct key *keyring;
+		struct keyring_list *keylist;
+		int kix;
+	} stack[KEYRING_SEARCH_MAX_DEPTH];
+	struct key *matched_path[KEYRING_SEARCH_MAX_DEPTH + 1];
+	const struct cred *cred = current_cred();
+	struct key *keyring = key_ref_to_ptr(keyring_ref), *key, *found = NULL;
+	struct keyring_list *keylist;
+	unsigned long possessed = is_key_possessed(keyring_ref);
+	key_ref_t result, ref;
+	int ret, nkeys, kix, sp = 0, depth = 0, i;
+	struct timespec now;
+
+	ret = key_task_permission(keyring_ref, cred, KEY_SEARCH);
+	if (ret)
+		return ERR_PTR(ret);
+	if (keyring->type != &key_type_keyring)
+		return ERR_PTR(-ENOTDIR);
+	ret = key_validate(keyring);
+	if (ret)
+		return ERR_PTR(ret);
+	if (!key_is_instantiated(keyring))
+		return ERR_PTR(-ENOKEY);
+
+	rcu_read_lock();
+descend:
+	if (!key_is_instantiated(keyring) || key_validate(keyring))
+		goto not_this_keyring;
+	keylist = rcu_dereference(keyring->payload.subscriptions);
+	if (!keylist)
+		goto not_this_keyring;
+
+	nkeys = keylist->nkeys;
+	smp_rmb();
+	for (kix = 0; kix < nkeys; kix++) {
+		key = rcu_dereference(keylist->keys[kix]);
+		if (key->type != type || !key_is_instantiated(key) ||
+		    key_validate(key) || !match(key, description))
+			continue;
+		ref = make_key_ref(key, possessed);
+		if (key_task_permission(ref, cred, KEY_SEARCH))
+			continue;
+		/* The same actual key may be linked into multiple rings. */
+		if (found == key)
+			continue;
+		if (found) {
+			result = ERR_PTR(-EKEYREJECTED);
+			goto out;
+		}
+		found = key;
+		for (i = 0; i < sp; i++)
+			matched_path[i] = stack[i].keyring;
+		matched_path[sp] = keyring;
+		depth = sp + 1;
+	}
+
+	kix = 0;
+ascend:
+	nkeys = keylist->nkeys;
+	smp_rmb();
+	for (; kix < nkeys; kix++) {
+		key = rcu_dereference(keylist->keys[kix]);
+		if (key->type != &key_type_keyring ||
+		    sp >= KEYRING_SEARCH_MAX_DEPTH)
+			continue;
+		if (key_task_permission(make_key_ref(key, possessed),
+					cred, KEY_SEARCH))
+			continue;
+		stack[sp].keyring = keyring;
+		stack[sp].keylist = keylist;
+		stack[sp].kix = kix;
+		sp++;
+		keyring = key;
+		goto descend;
+	}
+
+not_this_keyring:
+	if (sp > 0) {
+		sp--;
+		keyring = stack[sp].keyring;
+		keylist = stack[sp].keylist;
+		kix = stack[sp].kix + 1;
+		goto ascend;
+	}
+
+	/* A scan without an eligible identity is a normal lookup miss. */
+	result = ERR_PTR(-ENOKEY);
+	if (!found)
+		goto out;
+
+	/* Revalidate the observed authorized path and the actual member
+	 * before taking its reference.  This is an RCU lookup snapshot,
+	 * not permanent ring membership. */
+	for (i = 0; i < depth; i++) {
+		key = matched_path[i];
+		ret = key_task_permission(make_key_ref(key, possessed),
+					  cred, KEY_SEARCH);
+		if (!ret)
+			ret = key_validate(key);
+		if (!ret && !key_is_instantiated(key))
+			ret = -ENOKEY;
+		if (ret) {
+			result = ERR_PTR(ret);
+			goto out;
+		}
+	}
+	ret = key_task_permission(make_key_ref(found, possessed),
+				  cred, KEY_SEARCH);
+	if (!ret)
+		ret = key_validate(found);
+	if (!ret && !key_is_instantiated(found))
+		ret = -ENOKEY;
+	if (ret) {
+		result = ERR_PTR(ret);
+		goto out;
+	}
+	key_get(found);
+	now = current_kernel_time();
+	found->last_used_at = now.tv_sec;
+	for (i = 0; i < depth; i++)
+		matched_path[i]->last_used_at = now.tv_sec;
+	result = make_key_ref(found, possessed);
+out:
+	rcu_read_unlock();
+	return result;
+}
+
+/**
+ * keyring_search_asymmetric_match - Search by typed asymmetric identity
+ * @keyring: held permission-bearing reference to the root keyring
+ * @type: caller-held registered asymmetric key type
+ * @description: immutable typed match criterion for this call
+ * @match: non-sleeping callback, invoked under the existing RCU search
+ *
+ * The caller pins the registered key type as for keyring_search().  The
+ * original engine matches exact type pointer identity, uses current task
+ * credentials, checks state/permission, and returns a held tagged reference.
+ * This is a lookup only; it confers no certificate or signature trust.
+ */
+key_ref_t keyring_search_asymmetric_match(key_ref_t keyring,
+					struct key_type *type,
+					const void *description,
+					int (*match)(const struct key *,
+						     const void *))
+{
+	if (IS_ERR_OR_NULL(keyring) || !key_ref_to_ptr(keyring) ||
+	    !type || !type->name || strcmp(type->name, "asymmetric") ||
+	    !description || !match)
+		return ERR_PTR(-EINVAL);
+
+	return keyring_search_asymmetric_unique(keyring, type, description, match);
+}
+EXPORT_SYMBOL_GPL(keyring_search_asymmetric_match);
+
+/**
+ * key_ref_validate_search - Recheck search permission and state of a held key
+ * @key_ref: held key reference, including its original possession tag
+ */
+int key_ref_validate_search(key_ref_t key_ref)
+{
+	struct key *key;
+	int ret;
+
+	if (IS_ERR_OR_NULL(key_ref))
+		return -EINVAL;
+	key = key_ref_to_ptr(key_ref);
+	if (!key)
+		return -EINVAL;
+	ret = key_task_permission(key_ref, current_cred(), KEY_SEARCH);
+	if (ret)
+		return ret;
+	return key_validate(key);
+}
+EXPORT_SYMBOL_GPL(key_ref_validate_search);
+
+
+/**
+ * keyring_search_sealed_asymmetric_direct - direct held identity lookup
+ * @keyring_ref: caller-held, permission-bearing sealed keyring reference
+ * @type: caller-held registered asymmetric key type
+ * @description: immutable typed match criterion
+ * @match: non-sleeping callback used under RCU
+ *
+ * This deliberately does not follow nested keyrings: restricting links on the
+ * root does not restrict its descendants.  The caller must separately select
+ * a trusted keyring and retain the same legitimate possession context.  A
+ * result is a held direct-member snapshot, not permanent membership or trust.
+ * The root semaphore is acquired for reading; caller must not hold it.
+ * Sealing prevents additions, but removal and revocation remain possible.
+ */
+key_ref_t keyring_search_sealed_asymmetric_direct(key_ref_t keyring_ref,
+					struct key_type *type,
+					const void *description,
+					int (*match)(const struct key *,
+						     const void *))
+{
+	const struct cred *cred = current_cred();
+	struct keyring_list *keylist;
+	struct key *keyring, *key, *found = NULL;
+	key_ref_t ref, result = ERR_PTR(-ENOKEY);
+	unsigned long possessed;
+	int ret, nkeys, i;
+	struct timespec now;
+
+	if (IS_ERR_OR_NULL(keyring_ref) || !key_ref_to_ptr(keyring_ref) ||
+	    !type || !type->name || strcmp(type->name, "asymmetric") ||
+	    !description || !match)
+		return ERR_PTR(-EINVAL);
+	keyring = key_ref_to_ptr(keyring_ref);
+	if (keyring->type != &key_type_keyring)
+		return ERR_PTR(-ENOTDIR);
+	ret = key_ref_validate_search(keyring_ref);
+	if (ret)
+		return ERR_PTR(ret);
+	possessed = is_key_possessed(keyring_ref);
+	/* Serialize the direct-member snapshot with seal, unlink and clear. */
+	down_read(&keyring->sem);
+	rcu_read_lock();
+	ret = key_ref_validate_search(keyring_ref);
+	if (ret) {
+		result = ERR_PTR(ret);
+		goto out;
+	}
+	if (!key_is_instantiated(keyring) ||
+	    !test_bit(KEY_FLAG_LINKS_RESTRICTED, &keyring->flags)) {
+		result = ERR_PTR(-EKEYREJECTED);
+		goto out;
+	}
+	keylist = rcu_dereference_locked_keyring(keyring);
+	if (!keylist)
+		goto out;
+	nkeys = keylist->nkeys;
+	smp_rmb();
+	for (i = 0; i < nkeys; i++) {
+		key = rcu_deref_link_locked(keylist, i, keyring);
+		if (key->type != type || !key_is_instantiated(key) ||
+		    key_validate(key) || !match(key, description))
+			continue;
+		ref = make_key_ref(key, possessed);
+		if (key_task_permission(ref, cred, KEY_SEARCH))
+			continue;
+		/* Do not choose arbitrarily among matching eligible anchors. */
+		if (found) {
+			result = ERR_PTR(-EKEYREJECTED);
+			goto out;
+		}
+		found = key;
+	}
+	if (!found)
+		goto out;
+	/* Revalidate the selected key and root before taking the held ref. */
+	ret = key_ref_validate_search(keyring_ref);
+	if (!ret)
+		ret = key_ref_validate_search(make_key_ref(found, possessed));
+	if (ret) {
+		result = ERR_PTR(ret);
+		goto out;
+	}
+	key_get(found);
+	now = current_kernel_time();
+	found->last_used_at = keyring->last_used_at = now.tv_sec;
+	result = make_key_ref(found, possessed);
+out:
+	rcu_read_unlock();
+	up_read(&keyring->sem);
+	return result;
+}
+EXPORT_SYMBOL_GPL(keyring_search_sealed_asymmetric_direct);
+#endif /* CONFIG_X509_RAW_KEY_PAYLOAD */
+
 
 /*
  * Search the given keyring only (no recursion).
@@ -749,6 +1126,28 @@ static void keyring_unlink_rcu_disposal(struct rcu_head *rcu)
 }
 
 /*
+ * Seal a keyring against further links.  Serialize with the native link
+ * preparation path, which holds this same semaphore until publication.
+ * Typed key restrictions require the full restriction callback API and are
+ * not provided by this legacy NULL/NULL implementation.
+ */
+int keyring_restrict_links(struct key *keyring)
+{
+	int ret = 0;
+
+	if (keyring->type != &key_type_keyring)
+		return -ENOTDIR;
+
+	down_write(&keyring->sem);
+	if (test_bit(KEY_FLAG_LINKS_RESTRICTED, &keyring->flags))
+		ret = -EEXIST;
+	else
+		set_bit(KEY_FLAG_LINKS_RESTRICTED, &keyring->flags);
+	up_write(&keyring->sem);
+	return ret;
+}
+
+/*
  * Preallocate memory so that a key can be linked into to a keyring.
  */
 int __key_link_begin(struct key *keyring, const struct key_type *type,
@@ -772,6 +1171,10 @@ int __key_link_begin(struct key *keyring, const struct key_type *type,
 
 	ret = -EKEYREVOKED;
 	if (test_bit(KEY_FLAG_REVOKED, &keyring->flags))
+		goto error_krsem;
+
+	ret = -EPERM;
+	if (test_bit(KEY_FLAG_LINKS_RESTRICTED, &keyring->flags))
 		goto error_krsem;
 
 	/* serialise link/link calls to prevent parallel calls causing a cycle

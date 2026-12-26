@@ -23,6 +23,9 @@
 #include "gc.h"
 #include <trace/events/f2fs.h>
 
+static int f2fs_gc_common(struct f2fs_sb_info *sbi, bool sync,
+		bool background, unsigned int segno, bool umount_held);
+
 static int gc_thread_func(void *data)
 {
 	struct f2fs_sb_info *sbi = data;
@@ -42,11 +45,19 @@ static int gc_thread_func(void *data)
 			continue;
 		if (kthread_should_stop())
 			break;
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (!f2fs_clean_mount_workers_ready(sbi))
+			continue;
+#endif
 
 		if (sbi->sb->s_writers.frozen >= SB_FREEZE_WRITE) {
 			increase_sleep_time(gc_th, &wait_ms);
 			continue;
 		}
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (!f2fs_clean_mount_worker_tryget(sbi))
+			continue;
+#endif
 
 #ifdef CONFIG_F2FS_FAULT_INJECTION
 		if (time_to_inject(sbi, FAULT_CHECKPOINT)) {
@@ -68,12 +79,19 @@ static int gc_thread_func(void *data)
 		 * invalidated soon after by user update or deletion.
 		 * So, I'd like to wait some time to collect dirty segments.
 		 */
-		if (!mutex_trylock(&sbi->gc_mutex))
+		if (!mutex_trylock(&sbi->gc_mutex)) {
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+			f2fs_clean_mount_worker_put(sbi);
+#endif
 			continue;
+		}
 
 		if (!is_idle(sbi)) {
 			increase_sleep_time(gc_th, &wait_ms);
 			mutex_unlock(&sbi->gc_mutex);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+			f2fs_clean_mount_worker_put(sbi);
+#endif
 			continue;
 		}
 
@@ -85,6 +103,13 @@ static int gc_thread_func(void *data)
 		stat_inc_bggc_count(sbi);
 
 		/* if return value is not zero, no victim was selected */
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED)) {
+			if (f2fs_gc_common(sbi, test_opt(sbi, FORCE_FG_GC),
+					   true, NULL_SEGNO, true))
+				wait_ms = gc_th->no_gc_sleep_time;
+		} else
+#endif
 		if (f2fs_gc(sbi, test_opt(sbi, FORCE_FG_GC), true, NULL_SEGNO))
 			wait_ms = gc_th->no_gc_sleep_time;
 
@@ -92,13 +117,21 @@ static int gc_thread_func(void *data)
 				prefree_segments(sbi), free_segments(sbi));
 
 		/* balancing f2fs's metadata periodically */
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED))
+			f2fs_balance_fs_bg_locked(sbi);
+		else
+#endif
 		f2fs_balance_fs_bg(sbi);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		f2fs_clean_mount_worker_put(sbi);
+#endif
 
 	} while (!kthread_should_stop());
 	return 0;
 }
 
-int start_gc_thread(struct f2fs_sb_info *sbi)
+static int start_gc_thread_common(struct f2fs_sb_info *sbi, bool deferred)
 {
 	struct f2fs_gc_kthread *gc_th;
 	dev_t dev = sbi->sb->s_bdev->bd_dev;
@@ -118,7 +151,11 @@ int start_gc_thread(struct f2fs_sb_info *sbi)
 
 	sbi->gc_thread = gc_th;
 	init_waitqueue_head(&sbi->gc_thread->gc_wait_queue_head);
-	sbi->gc_thread->f2fs_gc_task = kthread_run(gc_thread_func, sbi,
+	if (deferred)
+		sbi->gc_thread->f2fs_gc_task = kthread_create(gc_thread_func, sbi,
+			"f2fs_gc-%u:%u", MAJOR(dev), MINOR(dev));
+	else
+		sbi->gc_thread->f2fs_gc_task = kthread_run(gc_thread_func, sbi,
 			"f2fs_gc-%u:%u", MAJOR(dev), MINOR(dev));
 	if (IS_ERR(gc_th->f2fs_gc_task)) {
 		err = PTR_ERR(gc_th->f2fs_gc_task);
@@ -128,6 +165,37 @@ int start_gc_thread(struct f2fs_sb_info *sbi)
 out:
 	return err;
 }
+
+int start_gc_thread(struct f2fs_sb_info *sbi)
+{
+	return start_gc_thread_common(sbi, false);
+}
+
+#ifdef CONFIG_QUOTA
+int f2fs_prepare_gc_thread_locked(struct f2fs_sb_info *sbi)
+{
+	unsigned int required;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	required = f2fs_hidden_quota_required(sbi);
+	if (!required || sbi->gc_thread ||
+	    (required == F2FS_HIDDEN_PROJECT_QUOTA_MASK &&
+	     (f2fs_hidden_quota_provider_mask(sbi) != required ||
+	      !f2fs_hidden_quota_owner_all_active(sbi))) ||
+	    !test_opt(sbi, BG_GC) || f2fs_readonly(sbi->sb))
+		return -EINVAL;
+	return start_gc_thread_common(sbi, true);
+}
+
+void f2fs_wake_gc_thread_locked(struct f2fs_sb_info *sbi)
+{
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (sbi->gc_thread)
+		wake_up_process(sbi->gc_thread->f2fs_gc_task);
+}
+#endif
 
 void stop_gc_thread(struct f2fs_sb_info *sbi)
 {
@@ -557,6 +625,37 @@ block_t start_bidx_of_node(unsigned int node_ofs, struct inode *inode)
 	return bidx * ADDRS_PER_BLOCK + ADDRS_PER_INODE(inode);
 }
 
+/* GC has the locked raw node page but no live inode owner yet. */
+static int f2fs_gc_data_addr(struct f2fs_sb_info *sbi, struct page *page,
+			     unsigned int ofs, block_t *addr)
+{
+	struct f2fs_node *node = F2FS_NODE(page);
+	const struct f2fs_inode *ri = &node->i;
+	unsigned int direct;
+	int extra;
+
+	if (!IS_INODE(page)) {
+		if (!IS_DNODE(page) || f2fs_has_xattr_block(ofs_of_node(page)) ||
+		    ofs >= ADDRS_PER_BLOCK)
+			return -EINVAL;
+		*addr = le32_to_cpu(node->dn.addr[ofs]);
+		return 0;
+	}
+
+	extra = f2fs_raw_extra_isize(sbi, ri, f2fs_extra_attr_profile_size(sbi,
+					le32_to_cpu(sbi->raw_super->feature)));
+	if (extra < 0)
+		return extra;
+	extra /= sizeof(__le32);
+	direct = DEF_ADDRS_PER_INODE - extra;
+	if (ri->i_inline & F2FS_INLINE_XATTR)
+		direct -= F2FS_INLINE_XATTR_ADDRS;
+	if (ofs >= direct || ri->i_inline & (F2FS_INLINE_DATA | F2FS_INLINE_DENTRY))
+		return -EINVAL;
+	*addr = le32_to_cpu(ri->i_addr[extra + ofs]);
+	return 0;
+}
+
 static bool is_alive(struct f2fs_sb_info *sbi, struct f2fs_summary *sum,
 		struct node_info *dni, block_t blkaddr, unsigned int *nofs)
 {
@@ -564,6 +663,7 @@ static bool is_alive(struct f2fs_sb_info *sbi, struct f2fs_summary *sum,
 	nid_t nid;
 	unsigned int ofs_in_node;
 	block_t source_blkaddr;
+	int err;
 
 	nid = le32_to_cpu(sum->nid);
 	ofs_in_node = le16_to_cpu(sum->ofs_in_node);
@@ -582,16 +682,26 @@ static bool is_alive(struct f2fs_sb_info *sbi, struct f2fs_summary *sum,
 	}
 
 	*nofs = ofs_of_node(node_page);
-	source_blkaddr = datablock_addr(node_page, ofs_in_node);
+	err = f2fs_gc_data_addr(sbi, node_page, ofs_in_node, &source_blkaddr);
 	f2fs_put_page(node_page, 1);
+	if (err) {
+		set_sbi_flag(sbi, SBI_NEED_FSCK);
+		return false;
+	}
 
 	if (source_blkaddr != blkaddr)
 		return false;
 	return true;
 }
 
-static void move_encrypted_block(struct inode *inode, block_t bidx,
-							unsigned int segno, int off)
+/*
+ * Move the existing encrypted regular file's raw block. Read the actual
+ * source before changing its SIT ownership; the phase-4 owner holds both
+ * DIO/GC semaphores and gc_mutex. Do not publish a new dnode address before
+ * the real destination has been accepted by the write path.
+ */
+static int move_data_block_raw(struct inode *inode, block_t bidx,
+				unsigned int segno, int off)
 {
 	struct f2fs_io_info fio = {
 		.sbi = F2FS_I_SB(inode),
@@ -605,20 +715,26 @@ static void move_encrypted_block(struct inode *inode, block_t bidx,
 	struct dnode_of_data dn;
 	struct f2fs_summary sum;
 	struct node_info ni;
-	struct page *page;
+	struct page *page, *mpage;
 	block_t newaddr;
 	int err;
 
-	/* do not read out */
+	lockdep_assert_held(&fio.sbi->gc_mutex);
+	lockdep_assert_held(&F2FS_I(inode)->dio_rwsem[READ]);
+	lockdep_assert_held(&F2FS_I(inode)->dio_rwsem[WRITE]);
+
+	/* Pin and lock the ordinary file page without reading its contents. */
 	page = f2fs_grab_cache_page(inode->i_mapping, bidx, false);
 	if (!page)
-		return;
+		return -ENOMEM;
 
-	if (!check_valid_map(F2FS_I_SB(inode), segno, off))
+	err = -ENOENT;
+	if (!check_valid_map(fio.sbi, segno, off))
 		goto out;
-
-	if (f2fs_is_atomic_file(inode))
+	if (f2fs_is_atomic_file(inode)) {
+		err = -EAGAIN;
 		goto out;
+	}
 
 	set_new_dnode(&dn, inode, NULL, NULL, 0);
 	err = get_dnode_of_data(&dn, bidx, LOOKUP_NODE);
@@ -627,78 +743,120 @@ static void move_encrypted_block(struct inode *inode, block_t bidx,
 
 	if (unlikely(dn.data_blkaddr == NULL_ADDR)) {
 		ClearPageUptodate(page);
+		err = -ENOENT;
+		goto put_out;
+	}
+	if (dn.data_blkaddr != START_BLOCK(fio.sbi, segno) + off) {
+		err = -ENOENT;
 		goto put_out;
 	}
 
-	/*
-	 * don't cache encrypted data into meta inode until previous dirty
-	 * data were writebacked to avoid racing between GC and flush.
-	 */
+	/* Complete any outstanding data and raw block writes first. */
 	f2fs_wait_on_page_writeback(page, DATA, true);
+	f2fs_wait_on_encrypted_page_writeback(fio.sbi, dn.data_blkaddr);
 
 	get_node_info(fio.sbi, dn.nid, &ni);
 	set_summary(&sum, dn.nid, dn.ofs_in_node, ni.version);
-
-	/* read page */
 	fio.page = page;
 	fio.new_blkaddr = fio.old_blkaddr = dn.data_blkaddr;
 
-	allocate_data_block(fio.sbi, NULL, fio.old_blkaddr, &newaddr,
-					&sum, CURSEG_COLD_DATA, NULL, false);
+	/*
+	 * Read raw source bytes in META_MAPPING.  The old cache does not
+	 * have the mature source-cache invalidation contract across IPU/DIO,
+	 * so always submit the disk read instead of reusing PageUptodate.
+	 */
+	mpage = f2fs_grab_cache_page(META_MAPPING(fio.sbi), fio.old_blkaddr,
+					false);
+	if (!mpage) {
+		err = -ENOMEM;
+		goto put_out;
+	}
+	f2fs_wait_on_page_writeback(mpage, DATA, true);
+	if (PageDirty(mpage)) {
+		err = -EAGAIN;
+		goto put_source;
+	}
+	ClearPageUptodate(mpage);
+	ClearPageError(mpage);
+	fio.encrypted_page = mpage;
+	err = f2fs_submit_page_bio(&fio);
+	if (err)
+		goto put_source;
 
+	lock_page(mpage);
+	if (unlikely(mpage->mapping != META_MAPPING(fio.sbi) ||
+		     !PageUptodate(mpage) || PageError(mpage))) {
+		err = -EIO;
+		goto put_source;
+	}
+
+	/* The source is now held; allocation changes actual SIT ownership. */
+	allocate_data_block(fio.sbi, NULL, fio.old_blkaddr, &newaddr,
+			    &sum, CURSEG_COLD_DATA, NULL, false);
 	fio.encrypted_page = f2fs_grab_cache_page(META_MAPPING(fio.sbi),
-							newaddr, true);
+						newaddr, true);
 	if (!fio.encrypted_page) {
 		err = -ENOMEM;
+		f2fs_put_page(mpage, 1);
 		goto recover_block;
 	}
 
-	err = f2fs_submit_page_bio(&fio);
-	if (err)
-		goto put_page_out;
-
-	/* write page */
-	lock_page(fio.encrypted_page);
-
-	if (unlikely(fio.encrypted_page->mapping != META_MAPPING(fio.sbi))) {
-		err = -EIO;
-		goto put_page_out;
-	}
-	if (unlikely(!PageUptodate(fio.encrypted_page))) {
-		err = -EIO;
-		goto put_page_out;
-	}
+	f2fs_wait_on_page_writeback(fio.encrypted_page, DATA, true);
+	memcpy(page_address(fio.encrypted_page), page_address(mpage), PAGE_SIZE);
+	SetPageUptodate(fio.encrypted_page);
+	ClearPageError(fio.encrypted_page);
+	f2fs_put_page(mpage, 1);
+	invalidate_mapping_pages(META_MAPPING(fio.sbi), fio.old_blkaddr,
+				 fio.old_blkaddr);
 
 	set_page_dirty(fio.encrypted_page);
-	f2fs_wait_on_page_writeback(fio.encrypted_page, DATA, true);
 	if (clear_page_dirty_for_io(fio.encrypted_page))
 		dec_page_count(fio.sbi, F2FS_DIRTY_META);
-
 	set_page_writeback(fio.encrypted_page);
 
-	/* allocate block address */
 	f2fs_wait_on_page_writeback(dn.node_page, NODE, true);
-
 	fio.op = REQ_OP_WRITE;
 	fio.op_flags = REQ_SYNC | REQ_NOIDLE;
 	fio.new_blkaddr = newaddr;
-	f2fs_submit_page_write(&fio);
+	err = f2fs_submit_page_write(&fio);
+	if (err) {
+		/* No page was queued by the target's failed submission. */
+		if (PageWriteback(fio.encrypted_page))
+			end_page_writeback(fio.encrypted_page);
+		ClearPageUptodate(fio.encrypted_page);
+		goto put_target;
+	}
 
+	/* Publish the new dnode address only after actual accepted submission. */
 	f2fs_update_data_blkaddr(&dn, newaddr);
 	set_inode_flag(inode, FI_APPEND_WRITE);
 	if (page->index == 0)
 		set_inode_flag(inode, FI_FIRST_BLOCK_WRITTEN);
-put_page_out:
 	f2fs_put_page(fio.encrypted_page, 1);
+	goto put_out;
+
+put_target:
+	f2fs_put_page(fio.encrypted_page, 1);
+	invalidate_mapping_pages(META_MAPPING(fio.sbi), newaddr, newaddr);
 recover_block:
-	if (err)
-		__f2fs_replace_block(fio.sbi, &sum, newaddr, fio.old_blkaddr,
-								true, true);
+	__f2fs_replace_block(fio.sbi, &sum, newaddr, fio.old_blkaddr,
+			     true, true);
+	goto put_out;
+put_source:
+	f2fs_put_page(mpage, 1);
 put_out:
 	f2fs_put_dnode(&dn);
 out:
 	f2fs_put_page(page, 1);
+	return err;
 }
+
+static void move_encrypted_block(struct inode *inode, block_t bidx,
+							unsigned int segno, int off)
+{
+	move_data_block_raw(inode, bidx, segno, off);
+}
+
 
 static void move_data_page(struct inode *inode, block_t bidx, int gc_type,
 							unsigned int segno, int off)
@@ -819,16 +977,26 @@ next_step:
 				continue;
 
 			/* if encrypted inode, let's go phase 3 */
-			if (f2fs_encrypted_inode(inode) &&
-						S_ISREG(inode->i_mode)) {
+			if (f2fs_post_read_required(inode)) {
 				add_gc_inode(gc_list, inode);
 				continue;
 			}
 
+#ifdef CONFIG_FS_VERITY
+			/* A metadata rollback must also exclude GC preread. */
+			if (!down_write_trylock(&F2FS_I(inode)->dio_rwsem[WRITE])) {
+				gc_list->skipped_rwsem = true;
+				iput(inode);
+				continue;
+			}
+#endif
 			start_bidx = start_bidx_of_node(nofs, inode);
 			data_page = get_read_data_page(inode,
 					start_bidx + ofs_in_node, REQ_RAHEAD,
 					true);
+#ifdef CONFIG_FS_VERITY
+			up_write(&F2FS_I(inode)->dio_rwsem[WRITE]);
+#endif
 			if (IS_ERR(data_page)) {
 				iput(inode);
 				continue;
@@ -846,10 +1014,20 @@ next_step:
 			bool locked = false;
 
 			if (S_ISREG(inode->i_mode)) {
+#ifdef CONFIG_FS_VERITY
+				if (!down_write_trylock(&fi->dio_rwsem[READ])) {
+					gc_list->skipped_rwsem = true;
+					continue;
+				}
+#else
 				if (!down_write_trylock(&fi->dio_rwsem[READ]))
 					continue;
+#endif
 				if (!down_write_trylock(
 						&fi->dio_rwsem[WRITE])) {
+#ifdef CONFIG_FS_VERITY
+					gc_list->skipped_rwsem = true;
+#endif
 					up_write(&fi->dio_rwsem[READ]);
 					continue;
 				}
@@ -861,7 +1039,7 @@ next_step:
 
 			start_bidx = start_bidx_of_node(nofs, inode)
 								+ ofs_in_node;
-			if (f2fs_encrypted_inode(inode) && S_ISREG(inode->i_mode))
+			if (f2fs_post_read_required(inode))
 				move_encrypted_block(inode, start_bidx, segno, off);
 			else
 				move_data_page(inode, start_bidx, gc_type, segno, off);
@@ -966,14 +1144,17 @@ next:
 	return sec_freed;
 }
 
-int f2fs_gc(struct f2fs_sb_info *sbi, bool sync,
-			bool background, unsigned int segno)
+static int f2fs_gc_common(struct f2fs_sb_info *sbi, bool sync,
+		bool background, unsigned int segno, bool umount_held)
 {
 	int gc_type = sync ? FG_GC : BG_GC;
 	int sec_freed = 0;
 	int ret;
 	struct cp_control cpc;
 	unsigned int init_segno = segno;
+#ifdef CONFIG_FS_VERITY
+	u64 round = 0, skipped_round = 0;
+#endif
 	struct gc_inode_list gc_list = {
 		.ilist = LIST_HEAD_INIT(gc_list.ilist),
 		.iroot = RADIX_TREE_INIT(GFP_NOFS),
@@ -981,12 +1162,19 @@ int f2fs_gc(struct f2fs_sb_info *sbi, bool sync,
 
 	cpc.reason = __get_cp_reason(sbi);
 gc_more:
+#ifdef CONFIG_FS_VERITY
+	gc_list.skipped_rwsem = false;
+#endif
 	if (unlikely(!(sbi->sb->s_flags & MS_ACTIVE))) {
 		ret = -EINVAL;
 		goto stop;
 	}
 	if (unlikely(f2fs_cp_error(sbi))) {
 		ret = -EIO;
+		goto stop;
+	}
+	if (unlikely(f2fs_hidden_lookup_no_write(sbi))) {
+		ret = f2fs_hidden_terminal_no_write(sbi) ? -EIO : -EROFS;
 		goto stop;
 	}
 
@@ -997,7 +1185,8 @@ gc_more:
 		 * secure free segments which doesn't need fggc any more.
 		 */
 		if (prefree_segments(sbi)) {
-			ret = write_checkpoint(sbi, &cpc);
+			ret = umount_held ? write_checkpoint_locked(sbi, &cpc) :
+				write_checkpoint(sbi, &cpc);
 			if (ret)
 				goto stop;
 		}
@@ -1017,17 +1206,32 @@ gc_more:
 			gc_type == FG_GC)
 		sec_freed++;
 
+#ifdef CONFIG_FS_VERITY
+	if (gc_type == FG_GC) {
+		round++;
+		if (gc_list.skipped_rwsem)
+			skipped_round++;
+	}
+#endif
 	if (gc_type == FG_GC)
 		sbi->cur_victim_sec = NULL_SEGNO;
 
 	if (!sync) {
 		if (has_not_enough_free_secs(sbi, sec_freed, 0)) {
-			segno = NULL_SEGNO;
-			goto gc_more;
+#ifdef CONFIG_FS_VERITY
+			if (gc_type != FG_GC ||
+				f2fs_gc_retry_after_lock_skip(round, skipped_round)) {
+#endif
+				segno = NULL_SEGNO;
+				goto gc_more;
+#ifdef CONFIG_FS_VERITY
+			}
+#endif
 		}
 
 		if (gc_type == FG_GC)
-			ret = write_checkpoint(sbi, &cpc);
+			ret = umount_held ? write_checkpoint_locked(sbi, &cpc) :
+				write_checkpoint(sbi, &cpc);
 	}
 stop:
 	SIT_I(sbi)->last_victim[ALLOC_NEXT] = 0;
@@ -1039,6 +1243,12 @@ stop:
 	if (sync)
 		ret = sec_freed ? 0 : -EAGAIN;
 	return ret;
+}
+
+int f2fs_gc(struct f2fs_sb_info *sbi, bool sync,
+		bool background, unsigned int segno)
+{
+	return f2fs_gc_common(sbi, sync, background, segno, false);
 }
 
 void build_gc_manager(struct f2fs_sb_info *sbi)

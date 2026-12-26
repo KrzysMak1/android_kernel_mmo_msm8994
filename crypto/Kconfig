@@ -86,6 +86,58 @@ config CRYPTO_PCOMP2
 	tristate
 	select CRYPTO_ALGAPI2
 
+config CRYPTO_SIG2
+	tristate
+	select CRYPTO_ALGAPI2
+
+config CRYPTO_SIG
+	tristate
+	select CRYPTO_SIG2
+	select CRYPTO_ALGAPI
+
+config CRYPTO_AKCIPHER2
+	tristate
+	select CRYPTO_ALGAPI2
+
+config CRYPTO_AKCIPHER
+	tristate
+	select CRYPTO_AKCIPHER2
+	select CRYPTO_ALGAPI
+
+# Raw RSA primitive only. No selector until real padding and self-tests exist.
+config CRYPTO_RSA_RAW
+	tristate
+	depends on CRYPTO_MANAGER
+	select CRYPTO_AKCIPHER
+	select MPILIB
+	select ASN1
+
+# Real raw self-tests must be reachable from the crypto manager.
+config CRYPTO_RSA_RAW_TEST
+	bool
+	depends on CRYPTO_MANAGER2 && !CRYPTO_MANAGER_DISABLE_TESTS
+	default y if CRYPTO_RSA_RAW != n
+	select CRYPTO_AKCIPHER2 if CRYPTO_MANAGER2 = y
+
+# Independent RSA signature provider; default-off until explicitly requested.
+config CRYPTO_RSA_SIG
+	tristate "RSA signature provider"
+	depends on CRYPTO_MANAGER
+	select CRYPTO_SIG
+	select CRYPTO_RSA_RAW
+	default n
+	help
+	  Provide the RSA signature template and its raw RSA child.
+	  Signature consumers which require tested providers must also
+	  require the crypto-manager self-test configuration.
+
+# The real testmgr must be able to reach SIG even for a module provider.
+config CRYPTO_RSA_SIG_TEST
+	bool
+	depends on CRYPTO_MANAGER2 && !CRYPTO_MANAGER_DISABLE_TESTS
+	default y if CRYPTO_RSA_SIG != n
+	select CRYPTO_SIG2 if CRYPTO_MANAGER2 = y
+
 config CRYPTO_MANAGER
 	tristate "Cryptographic algorithm manager"
 	select CRYPTO_MANAGER2
@@ -1398,6 +1450,9 @@ config CRYPTO_USER_API_SKCIPHER
 	help
 	  This option enables the user-spaces interface for symmetric
 	  key cipher algorithms.
+
+config CRYPTO_HASH_INFO
+	bool
 
 source "drivers/crypto/Kconfig"
 source crypto/asymmetric_keys/Kconfig

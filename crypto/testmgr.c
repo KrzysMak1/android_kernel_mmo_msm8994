@@ -27,20 +27,35 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <crypto/rng.h>
+#ifdef CONFIG_CRYPTO_RSA_RAW_TEST
+#include <crypto/akcipher.h>
+#endif
+#ifdef CONFIG_CRYPTO_RSA_SIG_TEST
+#include <crypto/sig.h>
+#endif
 
 #include "internal.h"
 
 #ifdef CONFIG_CRYPTO_MANAGER_DISABLE_TESTS
 
-/* a perfect nop */
+/* Preserve legacy disabled-test behavior, never certify untested PKE. */
 int alg_test(const char *driver, const char *alg, u32 type, u32 mask)
 {
+	if ((type & CRYPTO_ALG_TYPE_MASK) == CRYPTO_ALG_TYPE_SIG ||
+	    (type & CRYPTO_ALG_TYPE_MASK) == CRYPTO_ALG_TYPE_AKCIPHER)
+		return -ENOPKG;
 	return 0;
 }
 
 #else
 
 #include "testmgr.h"
+#ifdef CONFIG_CRYPTO_RSA_RAW_TEST
+#include "testmgr_rsa.h"
+#endif
+#ifdef CONFIG_CRYPTO_RSA_SIG_TEST
+#include "testmgr_sig.h"
+#endif
 
 /*
  * Need slab memory for testing (size in number of pages).
@@ -108,6 +123,20 @@ struct cprng_test_suite {
 	unsigned int count;
 };
 
+#ifdef CONFIG_CRYPTO_RSA_SIG_TEST
+struct sig_test_suite {
+	const struct sig_testvec *vecs;
+	unsigned int count;
+};
+#endif
+
+#ifdef CONFIG_CRYPTO_RSA_RAW_TEST
+struct akcipher_test_suite {
+	const struct akcipher_testvec *vecs;
+	unsigned int count;
+};
+#endif
+
 struct alg_test_desc {
 	const char *alg;
 	int (*test)(const struct alg_test_desc *desc, const char *driver,
@@ -121,6 +150,12 @@ struct alg_test_desc {
 		struct pcomp_test_suite pcomp;
 		struct hash_test_suite hash;
 		struct cprng_test_suite cprng;
+#ifdef CONFIG_CRYPTO_RSA_RAW_TEST
+		struct akcipher_test_suite akcipher;
+#endif
+#ifdef CONFIG_CRYPTO_RSA_SIG_TEST
+		struct sig_test_suite sig;
+#endif
 	} suite;
 };
 
@@ -1627,6 +1662,278 @@ static int alg_test_cprng(const struct alg_test_desc *desc, const char *driver,
 	return err;
 }
 
+#ifdef CONFIG_CRYPTO_RSA_SIG_TEST
+/* Adapted from the Linux v6.13 SIG testmgr path; fixed positive vectors. */
+static u8 *test_pack_u32(u8 *dst, u32 val)
+{
+	memcpy(dst, &val, sizeof(val));
+	return dst + sizeof(val);
+}
+
+static int test_sig_one(struct crypto_sig *tfm, const struct sig_testvec *vecs)
+{
+	u8 *ptr, *key, *sig = NULL;
+	int err, sig_size;
+
+	key = kmalloc(vecs->key_len + 2 * sizeof(u32) + vecs->param_len,
+		      GFP_KERNEL);
+	if (!key)
+		return -ENOMEM;
+
+	/* Preserve canonical packed key parameters for the typed API. */
+	memcpy(key, vecs->key, vecs->key_len);
+	ptr = key + vecs->key_len;
+	ptr = test_pack_u32(ptr, vecs->algo);
+	ptr = test_pack_u32(ptr, vecs->param_len);
+	if (vecs->param_len)
+		memcpy(ptr, vecs->params, vecs->param_len);
+
+	if (vecs->public_key_vec)
+		err = crypto_sig_set_pubkey(tfm, key, vecs->key_len);
+	else
+		err = crypto_sig_set_privkey(tfm, key, vecs->key_len);
+	if (err)
+		goto out;
+
+	/* Verify the independently cooked signature before signing. */
+	err = crypto_sig_verify(tfm, vecs->c, vecs->c_size,
+				vecs->m, vecs->m_size);
+	if (err) {
+		pr_err("alg: sig: verify test failed: err %d\n", err);
+		goto out;
+	}
+
+	if (vecs->public_key_vec)
+		goto out;
+
+	/* The v6.13 SIG ABI reports sizes in bytes and zero status on sign. */
+	sig_size = crypto_sig_keysize(tfm);
+	if (sig_size < vecs->c_size) {
+		pr_err("alg: sig: invalid maxsize %u\n", sig_size);
+		err = -EINVAL;
+		goto out;
+	}
+
+	sig = kzalloc(sig_size, GFP_KERNEL);
+	if (!sig) {
+		err = -ENOMEM;
+		goto out;
+	}
+
+	err = crypto_sig_sign(tfm, vecs->m, vecs->m_size, sig, sig_size);
+	if (err) {
+		pr_err("alg: sig: sign test failed: err %d\n", err);
+		goto out;
+	}
+
+	if (memcmp(sig, vecs->c, vecs->c_size) ||
+	    memchr_inv(sig + vecs->c_size, 0, sig_size - vecs->c_size)) {
+		pr_err("alg: sig: sign test failed: invalid output\n");
+		err = -EINVAL;
+	}
+
+out:
+	kzfree(sig);
+	kzfree(key);
+	return err;
+}
+
+static int test_sig(struct crypto_sig *tfm, const struct sig_testvec *vecs,
+		    unsigned int tcount)
+{
+	const char *algo = crypto_tfm_alg_driver_name(crypto_sig_tfm(tfm));
+	int ret, i;
+
+	for (i = 0; i < tcount; i++) {
+		ret = test_sig_one(tfm, vecs++);
+		if (ret) {
+			pr_err("alg: sig: test %d failed for %s: err %d\n",
+			       i + 1, algo, ret);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static int alg_test_sig(const struct alg_test_desc *desc, const char *driver,
+			u32 type, u32 mask)
+{
+	struct crypto_sig *tfm;
+	int err;
+
+	if (!desc->suite.sig.vecs || !desc->suite.sig.count)
+		return -ENOPKG;
+
+	tfm = crypto_alloc_sig(driver, type, mask);
+	if (IS_ERR(tfm)) {
+		pr_err("alg: sig: Failed to load tfm for %s: %ld\n",
+		       driver, PTR_ERR(tfm));
+		return PTR_ERR(tfm);
+	}
+	err = test_sig(tfm, desc->suite.sig.vecs, desc->suite.sig.count);
+	crypto_free_sig(tfm);
+	return err;
+}
+#endif
+
+#ifdef CONFIG_CRYPTO_RSA_RAW_TEST
+/* Linux v6.13 raw AKCIPHER known-answer path. */
+static int raw_rsa_check_cipher(struct akcipher_request *req,
+				const struct akcipher_testvec *vecs,
+				const void *outbuf)
+{
+	if (req->dst_len != vecs->c_size ||
+	    memcmp(vecs->c, outbuf, vecs->c_size)) {
+		pr_err("alg: rsa: public primitive test failed\n");
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static int raw_rsa_check_plain(struct akcipher_request *req,
+			       const struct akcipher_testvec *vecs,
+			       const u8 *outbuf)
+{
+	unsigned int out_len = req->dst_len;
+
+	if (out_len < vecs->m_size ||
+	    memchr_inv(outbuf, 0, out_len - vecs->m_size) ||
+	    memcmp(vecs->m, outbuf + out_len - vecs->m_size, vecs->m_size)) {
+		pr_err("alg: rsa: private primitive test failed\n");
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static int test_akcipher_one(struct crypto_akcipher *tfm,
+			     const struct akcipher_testvec *vecs)
+{
+	char *xbuf[XBUFSIZE];
+	struct akcipher_request *req;
+	void *outbuf_enc = NULL;
+	void *outbuf_dec = NULL;
+	struct crypto_wait wait;
+	unsigned int out_len_max;
+	int err = -ENOMEM;
+	struct scatterlist src, dst, src_tab[2], *input;
+
+	if (!vecs->m_size || !vecs->c || !vecs->c_size)
+		return -ENOPKG;
+	if (testmgr_alloc_buf(xbuf))
+		return err;
+
+	req = akcipher_request_alloc(tfm, GFP_KERNEL);
+	if (!req)
+		goto free_xbuf;
+
+	crypto_init_wait(&wait);
+	if (vecs->public_key_vec)
+		err = crypto_akcipher_set_pub_key(tfm, vecs->key, vecs->key_len);
+	else
+		err = crypto_akcipher_set_priv_key(tfm, vecs->key, vecs->key_len);
+	if (err)
+		goto free_req;
+
+	err = -ENOMEM;
+	out_len_max = crypto_akcipher_maxsize(tfm);
+	outbuf_enc = kzalloc(out_len_max, GFP_KERNEL);
+	if (!outbuf_enc)
+		goto free_req;
+
+	err = -E2BIG;
+	if (WARN_ON(vecs->m_size > PAGE_SIZE))
+		goto free_all;
+	memcpy(xbuf[0], vecs->m, vecs->m_size);
+	if (vecs->m_size > 8) {
+		sg_init_table(src_tab, 2);
+		sg_set_buf(&src_tab[0], xbuf[0], 8);
+		sg_set_buf(&src_tab[1], xbuf[0] + 8, vecs->m_size - 8);
+		input = src_tab;
+	} else {
+		sg_init_one(&src, xbuf[0], vecs->m_size);
+		input = &src;
+	}
+	sg_init_one(&dst, outbuf_enc, out_len_max);
+	akcipher_request_set_crypt(req, input, &dst, vecs->m_size, out_len_max);
+	akcipher_request_set_callback(req, CRYPTO_TFM_REQ_MAY_SLEEP |
+				      CRYPTO_TFM_REQ_MAY_BACKLOG,
+				      crypto_req_done, &wait);
+
+	err = crypto_wait_req(crypto_akcipher_encrypt(req), &wait);
+	if (err)
+		goto free_all;
+	err = raw_rsa_check_cipher(req, vecs, outbuf_enc);
+	if (err || vecs->public_key_vec)
+		goto free_all;
+
+	outbuf_dec = kzalloc(out_len_max, GFP_KERNEL);
+	if (!outbuf_dec) {
+		err = -ENOMEM;
+		goto free_all;
+	}
+	err = -E2BIG;
+	if (WARN_ON(vecs->c_size > PAGE_SIZE))
+		goto free_all;
+	memcpy(xbuf[0], vecs->c, vecs->c_size);
+	sg_init_one(&src, xbuf[0], vecs->c_size);
+	sg_init_one(&dst, outbuf_dec, out_len_max);
+	crypto_init_wait(&wait);
+	akcipher_request_set_crypt(req, &src, &dst, vecs->c_size, out_len_max);
+
+	err = crypto_wait_req(crypto_akcipher_decrypt(req), &wait);
+	if (err)
+		goto free_all;
+	err = raw_rsa_check_plain(req, vecs, outbuf_dec);
+
+free_all:
+	kzfree(outbuf_dec);
+	kzfree(outbuf_enc);
+free_req:
+	akcipher_request_free(req);
+free_xbuf:
+	testmgr_free_buf(xbuf);
+	return err;
+}
+
+static int test_akcipher(struct crypto_akcipher *tfm,
+			 const struct akcipher_testvec *vecs,
+			 unsigned int tcount)
+{
+	const char *algo = crypto_tfm_alg_driver_name(crypto_akcipher_tfm(tfm));
+	int ret, i;
+
+	for (i = 0; i < tcount; i++) {
+		ret = test_akcipher_one(tfm, vecs++);
+		if (ret) {
+			pr_err("alg: akcipher: test %d failed for %s, err=%d\n",
+			       i + 1, algo, ret);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static int alg_test_akcipher(const struct alg_test_desc *desc,
+			     const char *driver, u32 type, u32 mask)
+{
+	struct crypto_akcipher *tfm;
+	int err;
+
+	if (!desc->suite.akcipher.vecs || !desc->suite.akcipher.count)
+		return -ENOPKG;
+	tfm = crypto_alloc_akcipher(driver, type, mask);
+	if (IS_ERR(tfm)) {
+		pr_err("alg: akcipher: Failed to load tfm for %s: %ld\n",
+		       driver, PTR_ERR(tfm));
+		return PTR_ERR(tfm);
+	}
+	err = test_akcipher(tfm, desc->suite.akcipher.vecs,
+			    desc->suite.akcipher.count);
+	crypto_free_akcipher(tfm);
+	return err;
+}
+#endif
+
 static int alg_test_null(const struct alg_test_desc *desc,
 			     const char *driver, u32 type, u32 mask)
 {
@@ -2742,6 +3049,28 @@ static const struct alg_test_desc alg_test_descs[] = {
 				}
 			}
 		}
+#ifdef CONFIG_CRYPTO_RSA_SIG_TEST
+	}, {
+		.alg = "pkcs1(rsa,sha256)",
+		.test = alg_test_sig,
+		.fips_allowed = 1,
+		.suite = {
+			.sig = {
+				.vecs = pkcs1_sha256_tv_template,
+				.count = ARRAY_SIZE(pkcs1_sha256_tv_template),
+			}
+		}
+	}, {
+		.alg = "pkcs1(rsa,sha512)",
+		.test = alg_test_sig,
+		.fips_allowed = 1,
+		.suite = {
+			.sig = {
+				.vecs = pkcs1_sha512_tv_template,
+				.count = ARRAY_SIZE(pkcs1_sha512_tv_template),
+			}
+		}
+#endif
 	}, {
 		.alg = "rfc3686(ctr(aes))",
 		.test = alg_test_skcipher,
@@ -2840,6 +3169,18 @@ static const struct alg_test_desc alg_test_descs[] = {
 				.count = RMD320_TEST_VECTORS
 			}
 		}
+#ifdef CONFIG_CRYPTO_RSA_RAW_TEST
+	}, {
+		.alg = "rsa",
+		.test = alg_test_akcipher,
+		.fips_allowed = 1,
+		.suite = {
+			.akcipher = {
+				.vecs = rsa_tv_template,
+				.count = ARRAY_SIZE(rsa_tv_template),
+			}
+		}
+#endif
 	}, {
 		.alg = "salsa20",
 		.test = alg_test_skcipher,
@@ -3119,6 +3460,26 @@ int alg_test(const char *driver, const char *alg, u32 type, u32 mask)
 
 	i = alg_find_test(alg);
 	j = alg_find_test(driver);
+	/* New typed SIG providers require a genuine signature test descriptor. */
+	if ((type & CRYPTO_ALG_TYPE_MASK) == CRYPTO_ALG_TYPE_SIG) {
+#ifdef CONFIG_CRYPTO_RSA_SIG_TEST
+		if (i < 0 || alg_test_descs[i].test != alg_test_sig ||
+		    (j >= 0 && alg_test_descs[j].test != alg_test_sig))
+			return -ENOPKG;
+#else
+		return -ENOPKG;
+#endif
+	}
+	/* New typed AKCIPHER providers likewise require a real test. */
+	if ((type & CRYPTO_ALG_TYPE_MASK) == CRYPTO_ALG_TYPE_AKCIPHER) {
+#ifdef CONFIG_CRYPTO_RSA_RAW_TEST
+		if (i < 0 || alg_test_descs[i].test != alg_test_akcipher ||
+		    (j >= 0 && alg_test_descs[j].test != alg_test_akcipher))
+			return -ENOPKG;
+#else
+		return -ENOPKG;
+#endif
+	}
 	if (i < 0 && j < 0)
 		goto notest;
 

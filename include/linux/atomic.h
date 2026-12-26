@@ -3,6 +3,11 @@
 #define _LINUX_ATOMIC_H
 #include <asm/atomic.h>
 
+/* Keep the fully ordered cmpxchg when no relaxed primitive is available. */
+#if defined(CONFIG_ARM64) && !defined(cmpxchg_relaxed)
+#define  cmpxchg_release		cmpxchg
+#endif
+
 /*
  * Provide __deprecated wrappers for the new interface, avoid flag day changes.
  * We need the ugly external functions to break header recursion hell.

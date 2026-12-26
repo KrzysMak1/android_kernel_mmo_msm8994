@@ -1,0 +1,50 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+--
+-- Copyright (C) 2008 IETF Trust and the persons identified as authors
+-- of the code
+--
+-- X.509 AuthorityKeyIdentifier
+-- rfc5280 section 4.2.1.1
+
+AuthorityKeyIdentifier ::= SEQUENCE {
+	keyIdentifier			[0] IMPLICIT KeyIdentifier		OPTIONAL,
+	authorityCertIssuer		[1] IMPLICIT GeneralNames		OPTIONAL ({ x509_akid_note_names }),
+	authorityCertSerialNumber	[2] IMPLICIT CertificateSerialNumber	OPTIONAL
+	}
+
+KeyIdentifier ::= OCTET STRING ({ x509_akid_note_kid })
+
+CertificateSerialNumber ::= INTEGER ({ x509_akid_note_serial })
+
+GeneralNames ::= SEQUENCE OF GeneralName
+
+GeneralName ::= CHOICE {
+	otherName			[0] IMPLICIT OtherName ({ x509_akid_note_other_name }),
+	rfc822Name			[1] IMPLICIT IA5String ({ x509_akid_note_other_name }),
+	dNSName				[2] IMPLICIT IA5String ({ x509_akid_note_other_name }),
+	x400Address			[3] ANY ({ x509_akid_note_other_name }),
+	directoryName			[4] Name ({ x509_akid_note_name }),
+	ediPartyName			[5] IMPLICIT EDIPartyName ({ x509_akid_note_other_name }),
+	uniformResourceIdentifier	[6] IMPLICIT IA5String ({ x509_akid_note_other_name }),
+	iPAddress			[7] IMPLICIT OCTET STRING ({ x509_akid_note_other_name }),
+	registeredID			[8] IMPLICIT OBJECT IDENTIFIER ({ x509_akid_note_other_name })
+	}
+
+Name ::= SEQUENCE OF RelativeDistinguishedName
+
+RelativeDistinguishedName ::= SET OF AttributeValueAssertion
+
+AttributeValueAssertion ::= SEQUENCE {
+	attributeType		OBJECT IDENTIFIER ({ x509_note_OID }),
+	attributeValue		ANY ({ x509_extract_name_segment })
+	}
+
+OtherName ::= SEQUENCE {
+	type-id			OBJECT IDENTIFIER,
+	value			[0] ANY
+	}
+
+EDIPartyName ::= SEQUENCE {
+	nameAssigner		[0] ANY OPTIONAL,
+	partyName		[1] ANY
+	}

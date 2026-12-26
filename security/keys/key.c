@@ -301,6 +301,9 @@ struct key *key_alloc(struct key_type *type, const char *desc,
 		key->flags |= 1 << KEY_FLAG_IN_QUOTA;
 	if (flags & KEY_ALLOC_UID_KEYRING)
 		key->flags |= 1 << KEY_FLAG_UID_KEYRING;
+	/* Establish kernel-owned lifetime protection before serial publication. */
+	if (flags & KEY_ALLOC_SET_KEEP)
+		key->flags |= 1 << KEY_FLAG_KEEP;
 
 	memset(&key->type_data, 0, sizeof(key->type_data));
 
@@ -430,6 +433,8 @@ static int __key_instantiate_and_link(struct key *key,
 		if (ret == 0) {
 			/* mark the key as being instantiated */
 			atomic_inc(&key->user->nikeys);
+			/* Publish the completed payload before the positive state. */
+			smp_wmb();
 			set_bit(KEY_FLAG_INSTANTIATED, &key->flags);
 
 			if (test_and_clear_bit(KEY_FLAG_USER_CONSTRUCT, &key->flags))
@@ -552,6 +557,8 @@ int key_reject_and_link(struct key *key,
 	if (keyring)
 		link_ret = __key_link_begin(keyring, key->type,
 					    key->description, &prealloc);
+	if (link_ret == -EPERM)
+		return link_ret;
 
 	mutex_lock(&key_construction_mutex);
 
@@ -559,11 +566,15 @@ int key_reject_and_link(struct key *key,
 	if (!test_bit(KEY_FLAG_INSTANTIATED, &key->flags)) {
 		/* mark the key as being negatively instantiated */
 		atomic_inc(&key->user->nikeys);
-		set_bit(KEY_FLAG_NEGATIVE, &key->flags);
-		set_bit(KEY_FLAG_INSTANTIATED, &key->flags);
 		key->type_data.reject_error = -error;
 		now = current_kernel_time();
 		key->expiry = now.tv_sec + timeout;
+		/* Publish rejection data before the negative state, and
+		 * negative state before marking the key instantiated. */
+		smp_wmb();
+		set_bit(KEY_FLAG_NEGATIVE, &key->flags);
+		smp_wmb();
+		set_bit(KEY_FLAG_INSTANTIATED, &key->flags);
 		key_schedule_gc(key->expiry + key_gc_delay);
 
 		if (test_and_clear_bit(KEY_FLAG_USER_CONSTRUCT, &key->flags))
@@ -732,9 +743,11 @@ static inline key_ref_t __key_update(key_ref_t key_ref,
 	down_write(&key->sem);
 
 	ret = key->type->update(key, prep);
-	if (ret == 0)
-		/* updating a negative key instantiates it */
+	if (ret == 0) {
+		/* Updating a negative key publishes the positive payload. */
+		smp_wmb();
 		clear_bit(KEY_FLAG_NEGATIVE, &key->flags);
+	}
 
 	up_write(&key->sem);
 
@@ -958,9 +971,11 @@ int key_update(key_ref_t key_ref, const void *payload, size_t plen)
 	down_write(&key->sem);
 
 	ret = key->type->update(key, &prep);
-	if (ret == 0)
-		/* updating a negative key instantiates it */
+	if (ret == 0) {
+		/* Updating a negative key publishes the positive payload. */
+		smp_wmb();
 		clear_bit(KEY_FLAG_NEGATIVE, &key->flags);
+	}
 
 	up_write(&key->sem);
 

@@ -22,6 +22,15 @@
 
 struct fscrypt_info;
 
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+extern int fscrypt_drop_inode(struct inode *inode);
+#else
+static inline int fscrypt_drop_inode(struct inode *inode)
+{
+	return 0;
+}
+#endif
+
 struct fscrypt_ctx {
 	union {
 		struct {

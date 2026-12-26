@@ -10,6 +10,7 @@
 #include <linux/seq_file.h>
 #include <linux/crc32c.h>
 #include "xattr.h"
+#include "deflate.h"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/erofs.h>
@@ -142,10 +143,15 @@ static bool check_layout_compatibility(struct super_block *sb,
 	/*
 	 * The Android 12L profile stays single-block by default. The shared
 	 * COMPR_CFGS/BIG_PCLUSTER bit is supported only by the separately
-	 * selected bounded LZ4 profile, with its config checked below.
+	 * selected bounded profiles, with their configs checked below.
 	 */
 	if (feature & EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER) {
-		if (!IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER) ||
+		if ((!IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER) &&
+		     !(IS_ENABLED(CONFIG_EROFS_FS_ZIP_DEFLATE_SINGLE) &&
+		       feature == (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+				   EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) &&
+		       le16_to_cpu(dsb->u1.available_compr_algs) ==
+				   Z_EROFS_DEFLATE_DISK_MASK)) ||
 		    !(feature & EROFS_FEATURE_INCOMPAT_LZ4_0PADDING)) {
 			erofs_err(sb, "compression configuration outside selected profile");
 			return false;
@@ -155,6 +161,37 @@ static bool check_layout_compatibility(struct super_block *sb,
 }
 
 #ifdef CONFIG_EROFS_FS_ZIP
+static int erofs_load_deflate_profile(struct super_block *sb,
+				     struct erofs_super_block *dsb)
+{
+	struct erofs_sb_info *sbi = EROFS_SB(sb);
+	const u8 *record = (const u8 *)dsb + sizeof(*dsb);
+	struct z_erofs_deflate_cfgs cfg;
+	__le16 len;
+
+	BUILD_BUG_ON(sizeof(cfg) != 6);
+	BUILD_BUG_ON(EROFS_SUPER_OFFSET + sizeof(*dsb) + sizeof(len) +
+		     sizeof(cfg) > EROFS_BLKSIZ);
+	if (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_DEFLATE_SINGLE) ||
+	    !z_erofs_deflate_context_ready() ||
+	    sbi->feature_compat != (EROFS_FEATURE_COMPAT_SB_CHKSUM |
+				   EROFS_FEATURE_COMPAT_MTIME) ||
+	    le16_to_cpu(dsb->u1.available_compr_algs) != Z_EROFS_DEFLATE_DISK_MASK ||
+	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+				     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) ||
+	    sbi->sb_size != sizeof(*dsb) ||
+	    memchr_inv(dsb->reserved2, 0, sizeof(dsb->reserved2)))
+		return -EOPNOTSUPP;
+	memcpy(&len, record, sizeof(len));
+	if (le16_to_cpu(len) != sizeof(cfg))
+		return -EOPNOTSUPP;
+	memcpy(&cfg, record + sizeof(len), sizeof(cfg));
+	if (cfg.windowbits != 15 || memchr_inv(cfg.reserved, 0, sizeof(cfg.reserved)))
+		return -EOPNOTSUPP;
+	sbi->available_compr_algs = Z_EROFS_DEFLATE_DISK_MASK;
+	return 0;
+}
+
 /*
  * The selected bounded profile has exactly the original LZ4 config record,
  * adjacent to the unextended superblock in the already-held block 0.
@@ -169,6 +206,8 @@ static int erofs_load_compr_cfgs(struct super_block *sb,
 
 	BUILD_BUG_ON(EROFS_SUPER_OFFSET + sizeof(*dsb) + sizeof(len) +
 		     sizeof(cfg) > EROFS_BLKSIZ);
+	if (le16_to_cpu(dsb->u1.available_compr_algs) == Z_EROFS_DEFLATE_DISK_MASK)
+		return erofs_load_deflate_profile(sb, dsb);
 	if (!IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER) ||
 	    sbi->sb_size != sizeof(*dsb) ||
 	    le16_to_cpu(dsb->u1.available_compr_algs) !=

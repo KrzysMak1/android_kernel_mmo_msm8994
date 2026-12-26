@@ -374,12 +374,14 @@ error:
  * work.  The key type should give up its quota claim when revoked.  The key
  * and any links to the key will be automatically garbage collected after a
  * certain amount of time (/proc/sys/kernel/keys/gc_delay).
+ * Keys with KEY_FLAG_KEEP set should not be revoked.
  *
  * If successful, 0 is returned.
  */
 long keyctl_revoke_key(key_serial_t id)
 {
 	key_ref_t key_ref;
+	struct key *key;
 	long ret;
 
 	key_ref = lookup_user_key(id, 0, KEY_WRITE);
@@ -394,8 +396,12 @@ long keyctl_revoke_key(key_serial_t id)
 		}
 	}
 
-	key_revoke(key_ref_to_ptr(key_ref));
+	key = key_ref_to_ptr(key_ref);
 	ret = 0;
+	if (test_bit(KEY_FLAG_KEEP, &key->flags))
+		ret = -EPERM;
+	else
+		key_revoke(key);
 
 	key_ref_put(key_ref);
 error:
@@ -408,12 +414,14 @@ error:
  * The key must be grant the caller Invalidate permission for this to work.
  * The key and any links to the key will be automatically garbage collected
  * immediately.
+ * Keys with KEY_FLAG_KEEP set should not be invalidated.
  *
  * If successful, 0 is returned.
  */
 long keyctl_invalidate_key(key_serial_t id)
 {
 	key_ref_t key_ref;
+	struct key *key;
 	long ret;
 
 	kenter("%d", id);
@@ -424,8 +432,12 @@ long keyctl_invalidate_key(key_serial_t id)
 		goto error;
 	}
 
-	key_invalidate(key_ref_to_ptr(key_ref));
+	key = key_ref_to_ptr(key_ref);
 	ret = 0;
+	if (test_bit(KEY_FLAG_KEEP, &key->flags))
+		ret = -EPERM;
+	else
+		key_invalidate(key);
 
 	key_ref_put(key_ref);
 error:
@@ -437,12 +449,13 @@ error:
  * Clear the specified keyring, creating an empty process keyring if one of the
  * special keyring IDs is used.
  *
- * The keyring must grant the caller Write permission for this to work.  If
- * successful, 0 will be returned.
+ * The keyring must grant the caller Write permission and must not have
+ * KEY_FLAG_KEEP set for this to work.  If successful, 0 will be returned.
  */
 long keyctl_keyring_clear(key_serial_t ringid)
 {
 	key_ref_t keyring_ref;
+	struct key *keyring;
 	long ret;
 
 	keyring_ref = lookup_user_key(ringid, KEY_LOOKUP_CREATE, KEY_WRITE);
@@ -464,7 +477,11 @@ long keyctl_keyring_clear(key_serial_t ringid)
 	}
 
 clear:
-	ret = keyring_clear(key_ref_to_ptr(keyring_ref));
+	keyring = key_ref_to_ptr(keyring_ref);
+	if (test_bit(KEY_FLAG_KEEP, &keyring->flags))
+		ret = -EPERM;
+	else
+		ret = keyring_clear(keyring);
 error_put:
 	key_ref_put(keyring_ref);
 error:
@@ -514,12 +531,14 @@ error:
  * The keyring must grant the caller Write permission for this to work; the key
  * itself need not grant the caller anything.  If the last link to a key is
  * removed then that key will be scheduled for destruction.
+ * A kept key must not be unlinked from a kept keyring.
  *
  * If successful, 0 will be returned.
  */
 long keyctl_keyring_unlink(key_serial_t id, key_serial_t ringid)
 {
 	key_ref_t keyring_ref, key_ref;
+	struct key *keyring, *key;
 	long ret;
 
 	keyring_ref = lookup_user_key(ringid, 0, KEY_WRITE);
@@ -534,7 +553,13 @@ long keyctl_keyring_unlink(key_serial_t id, key_serial_t ringid)
 		goto error2;
 	}
 
-	ret = key_unlink(key_ref_to_ptr(keyring_ref), key_ref_to_ptr(key_ref));
+	keyring = key_ref_to_ptr(keyring_ref);
+	key = key_ref_to_ptr(key_ref);
+	if (test_bit(KEY_FLAG_KEEP, &keyring->flags) &&
+	    test_bit(KEY_FLAG_KEEP, &key->flags))
+		ret = -EPERM;
+	else
+		ret = key_unlink(keyring, key);
 
 	key_ref_put(key_ref);
 error2:
@@ -1316,6 +1341,7 @@ error:
  * The timeout is either 0 to clear the timeout, or a number of seconds from
  * the current time.  The key and any links to the key will be automatically
  * garbage collected after the timeout expires.
+ * Keys with KEY_FLAG_KEEP set should not be timed out.
  *
  * If successful, 0 is returned.
  */
@@ -1348,10 +1374,12 @@ long keyctl_set_timeout(key_serial_t id, unsigned timeout)
 
 okay:
 	key = key_ref_to_ptr(key_ref);
-	key_set_timeout(key, timeout);
-	key_put(key);
-
 	ret = 0;
+	if (test_bit(KEY_FLAG_KEEP, &key->flags))
+		ret = -EPERM;
+	else
+		key_set_timeout(key, timeout);
+	key_put(key);
 error:
 	return ret;
 }
@@ -1575,6 +1603,27 @@ error_keyring:
 	return ret;
 }
 
+/* Restrict a keyring using the legacy seal-only (NULL/NULL) contract. */
+long keyctl_restrict_keyring(key_serial_t id, const char __user *type,
+			     const char __user *restriction)
+{
+	key_ref_t key_ref;
+	long ret;
+
+	key_ref = lookup_user_key(id, 0, KEY_SETATTR);
+	if (IS_ERR(key_ref))
+		return PTR_ERR(key_ref);
+
+	if (!!type != !!restriction)
+		ret = -EINVAL;
+	else if (type)
+		ret = -EOPNOTSUPP;
+	else
+		ret = keyring_restrict_links(key_ref_to_ptr(key_ref));
+	key_ref_put(key_ref);
+	return ret;
+}
+
 /*
  * The key control system call
  */
@@ -1677,6 +1726,11 @@ SYSCALL_DEFINE5(keyctl, int, option, unsigned long, arg2, unsigned long, arg3,
 
 	case KEYCTL_INVALIDATE:
 		return keyctl_invalidate_key((key_serial_t) arg2);
+
+	case KEYCTL_RESTRICT_KEYRING:
+		return keyctl_restrict_keyring((key_serial_t) arg2,
+					      (const char __user *) arg3,
+					      (const char __user *) arg4);
 
 	default:
 		return -EOPNOTSUPP;
