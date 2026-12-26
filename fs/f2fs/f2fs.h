@@ -3389,7 +3389,18 @@ int sanity_check_ckpt(struct f2fs_sb_info *sbi);
 f2fs_hash_t f2fs_dentry_hash(const struct qstr *name_info,
 				struct fscrypt_name *fname);
 #ifdef CONFIG_UNICODE
+#define F2FS_FEATURE_CASEFOLD	0x1000	/* raw layout only */
+#define F2FS_ENC_UTF8_12_1	1
+#define F2FS_ENC_STRICT_MODE_FL	(1 << 0)
 struct unicode_map;
+/* Caller-owned, private to a dormant encoding probe.  Start zeroed. */
+struct f2fs_casefold_encoding {
+	struct unicode_map *map;
+	u16 flags;
+};
+int f2fs_casefold_encoding_load(const struct f2fs_super_block *raw,
+				struct f2fs_casefold_encoding *encoding);
+void f2fs_casefold_encoding_release(struct f2fs_casefold_encoding *encoding);
 int f2fs_prepare_casefold_name(struct inode *dir, const struct unicode_map *um,
 				const struct qstr *name, unsigned char *buffer,
 				size_t size, struct qstr *folded, f2fs_hash_t *hash);
