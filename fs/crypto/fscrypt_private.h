@@ -219,6 +219,17 @@ int fscrypt_v2_policy_from_context(const void *raw, size_t raw_size,
 int __init fscrypt_init_v2_claim_type(void);
 struct key *fscrypt_alloc_v2_claim(const u8 identifier[FSCRYPT_V2_IDENTIFIER_SIZE]);
 
+/*
+ * Private policy identity helpers. Compare complete validated policies,
+ * never per-file nonces, and never fall back to V1 identity.
+ */
+bool fscrypt_v2_default_policies_equal(const struct fscrypt_v2_policy *,
+				       const struct fscrypt_v2_policy *);
+bool fscrypt_v2_policy_matches_context(const struct fscrypt_v2_policy *,
+				       const void *raw, size_t raw_size);
+bool fscrypt_v2_default_contexts_equal(const void *left, size_t left_size,
+				       const void *right, size_t right_size);
+
 /* Only the normal raw V2 master-key and per-file derivation lower layer. */
 #define FSCRYPT_V2_MIN_RAW_KEY_SIZE 16
 

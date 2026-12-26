@@ -90,3 +90,41 @@ int fscrypt_v2_policy_from_context(const void *raw, size_t raw_size,
 	memcpy(nonce, ctx.nonce, sizeof(ctx.nonce));
 	return 0;
 }
+
+
+/*
+ * Canonical fscrypt policy equality compares the complete policy, not the
+ * per-file nonce. Both operands must first be in the supported V2 subset.
+ * These helpers do not change the existing V1 permitted-context path.
+ */
+bool fscrypt_v2_default_policies_equal(const struct fscrypt_v2_policy *left,
+				       const struct fscrypt_v2_policy *right)
+{
+	if (!fscrypt_v2_default_policy_valid(left) ||
+	    !fscrypt_v2_default_policy_valid(right))
+		return false;
+	return !memcmp(left, right, sizeof(*left));
+}
+
+bool fscrypt_v2_policy_matches_context(const struct fscrypt_v2_policy *policy,
+				       const void *raw, size_t raw_size)
+{
+	struct fscrypt_v2_policy decoded;
+	u8 nonce[FS_KEY_DERIVATION_NONCE_SIZE];
+
+	if (fscrypt_v2_policy_from_context(raw, raw_size, &decoded, nonce))
+		return false;
+	return fscrypt_v2_default_policies_equal(policy, &decoded);
+}
+
+bool fscrypt_v2_default_contexts_equal(const void *left, size_t left_size,
+				       const void *right, size_t right_size)
+{
+	struct fscrypt_v2_policy left_policy, right_policy;
+	u8 nonce[FS_KEY_DERIVATION_NONCE_SIZE];
+
+	if (fscrypt_v2_policy_from_context(left, left_size, &left_policy, nonce) ||
+	    fscrypt_v2_policy_from_context(right, right_size, &right_policy, nonce))
+		return false;
+	return fscrypt_v2_default_policies_equal(&left_policy, &right_policy);
+}
