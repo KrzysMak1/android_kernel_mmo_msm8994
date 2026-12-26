@@ -11,6 +11,7 @@
 #include <linux/crc32c.h>
 #include "xattr.h"
 #include "compress.h"
+#include "bounded_geometry.h"
 #include "deflate.h"
 #include "microlzma.h"
 #include "zstd_workspace.h"
@@ -202,6 +203,9 @@ static bool erofs_single_codec_compat(struct erofs_sb_info *sbi)
 #ifdef CONFIG_EROFS_FS_ZIP
 int erofs_prepare_pure_stream_8k(struct super_block *sb, u8 runtime)
 {
+#ifndef EROFS_BOUNDED_GEOMETRY
+	return -EOPNOTSUPP;
+#else
 	struct erofs_sb_info *sbi = EROFS_SB(sb);
 
 	if (!IS_BUILTIN(CONFIG_EROFS_FS) ||
@@ -220,8 +224,15 @@ int erofs_prepare_pure_stream_8k(struct super_block *sb, u8 runtime)
 	if (READ_ONCE(sbi->mixed_cfg_ready))
 		return -EOPNOTSUPP;
 #endif
+	if (!sb->s_bdev || !sb->s_bdev->bd_inode || !sbi->blocks ||
+	    sbi->xattr_blkaddr >= sbi->blocks ||
+	    blknr_to_addr((u64)sbi->blocks) > i_size_read(sb->s_bdev->bd_inode) ||
+	    !erofs_bounded_inode_span_valid(sbi, sbi->root_nid,
+					   sizeof(struct erofs_inode_compact)))
+		return -EOPNOTSUPP;
 	sbi->pure_stream_8k_runtime = runtime;
 	return 0;
+#endif
 }
 #endif
 
