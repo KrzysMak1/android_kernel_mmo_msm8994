@@ -26,6 +26,9 @@
 #include <linux/file.h>
 
 #include "f2fs.h"
+#ifdef CONFIG_F2FS_FS_V1_KEY_MANAGEMENT
+#include <linux/fscrypt.h>
+#endif
 #ifdef CONFIG_FS_VERITY
 #include <linux/fsverity.h>
 #endif
@@ -2838,9 +2841,47 @@ static int f2fs_ioc_enable_verity(struct file *filp, unsigned long arg)
 }
 #endif
 
+#ifdef CONFIG_F2FS_FS_V1_KEY_MANAGEMENT
+/*
+ * Expose the experimental provider only on a real encryption-feature
+ * volume after both key types are ready. Keep ENOTTY for unavailable
+ * providers, which is the Android userspace's filesystem probe contract.
+ * These are in-memory key operations; the VFS ioctl permission checks and
+ * the actual fscrypt owner still enforce the original access rules.
+ */
+static long f2fs_ioc_v1_key_management(struct file *filp, unsigned int cmd,
+				       unsigned long arg)
+{
+	if (!f2fs_sb_has_crypto(file_inode(filp)->i_sb) ||
+	    !fscrypt_v1_key_management_ready())
+		return -ENOTTY;
+
+	switch (cmd) {
+	case FS_IOC_ADD_ENCRYPTION_KEY:
+		return fscrypt_ioctl_add_key_v1(filp, (void __user *)arg);
+	case FS_IOC_REMOVE_ENCRYPTION_KEY:
+		return fscrypt_ioctl_remove_key_v1(filp, (void __user *)arg);
+	case FS_IOC_REMOVE_ENCRYPTION_KEY_ALL_USERS:
+		return fscrypt_ioctl_remove_key_all_users_v1(filp,
+							    (void __user *)arg);
+	case FS_IOC_GET_ENCRYPTION_KEY_STATUS:
+		return fscrypt_ioctl_get_key_status_v1(filp, (void __user *)arg);
+	default:
+		return -ENOTTY;
+	}
+}
+#endif
+
 long f2fs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	switch (cmd) {
+#ifdef CONFIG_F2FS_FS_V1_KEY_MANAGEMENT
+	case FS_IOC_ADD_ENCRYPTION_KEY:
+	case FS_IOC_REMOVE_ENCRYPTION_KEY:
+	case FS_IOC_REMOVE_ENCRYPTION_KEY_ALL_USERS:
+	case FS_IOC_GET_ENCRYPTION_KEY_STATUS:
+		return f2fs_ioc_v1_key_management(filp, cmd, arg);
+#endif
 #ifdef CONFIG_FS_VERITY
 	case FS_IOC_ENABLE_VERITY:
 		return f2fs_ioc_enable_verity(filp, arg);
@@ -2942,6 +2983,13 @@ static ssize_t f2fs_file_aio_write(struct kiocb *iocb, const struct iovec *iov,
 long f2fs_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	switch (cmd) {
+#ifdef CONFIG_F2FS_FS_V1_KEY_MANAGEMENT
+	case FS_IOC_ADD_ENCRYPTION_KEY:
+	case FS_IOC_REMOVE_ENCRYPTION_KEY:
+	case FS_IOC_REMOVE_ENCRYPTION_KEY_ALL_USERS:
+	case FS_IOC_GET_ENCRYPTION_KEY_STATUS:
+		break;
+#endif
 #ifdef CONFIG_QUOTA
 	case FS_IOC_FSGETXATTR:
 	case FS_IOC_FSSETXATTR:

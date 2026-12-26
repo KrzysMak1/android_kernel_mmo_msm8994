@@ -85,6 +85,18 @@ config F2FS_FS_ENCRYPTION
 	  efficient since it avoids caching the encrypted and
 	  decrypted pages in the page cache.
 
+config F2FS_FS_V1_KEY_MANAGEMENT
+	bool "Experimental F2FS v1 filesystem key management interface"
+	depends on F2FS_FS=y && F2FS_FS_ENCRYPTION
+	depends on FS_ENCRYPTION_MASTER_KEY_OWNER
+	default n
+	help
+	  Connect the existing privileged v1 key management ABI and the
+	  provisioning key type only on encryption-feature F2FS volumes.
+	  This experimental interface requires an explicitly qualified v1
+	  userspace and SELinux policy; it is not selected by default.
+	  It does not implement v2 policies or hardware-wrapped keys.
+
 config F2FS_HIDDEN_QUOTA_CLEAN
 	bool "Experimental clean Android hidden user/group quota mount"
 	depends on F2FS_FS=y && QUOTA && QFMT_V2=y

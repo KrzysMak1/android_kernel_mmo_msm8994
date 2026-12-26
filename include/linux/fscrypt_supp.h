@@ -9,6 +9,15 @@
 
 #include <linux/fscrypt_common.h>
 
+#ifdef CONFIG_F2FS_FS_V1_KEY_MANAGEMENT
+/* Built-in F2FS is the only selected user-ABI provider on this kernel. */
+extern bool fscrypt_v1_key_management_ready(void);
+extern int fscrypt_ioctl_add_key_v1(struct file *, void __user *);
+extern int fscrypt_ioctl_remove_key_v1(struct file *, void __user *);
+extern int fscrypt_ioctl_remove_key_all_users_v1(struct file *, void __user *);
+extern int fscrypt_ioctl_get_key_status_v1(struct file *, void __user *);
+#endif
+
 /* crypto.c */
 extern struct kmem_cache *fscrypt_info_cachep;
 extern struct fscrypt_ctx *fscrypt_get_ctx(const struct inode *, gfp_t);

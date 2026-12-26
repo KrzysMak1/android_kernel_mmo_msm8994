@@ -533,8 +533,36 @@ int __init fscrypt_init_provisioning_keyring_v1(void)
 	return register_key_type(&key_type_fscrypt_provisioning_v1);
 }
 
+#ifdef CONFIG_F2FS_FS_V1_KEY_MANAGEMENT
+/* Old ARM64 acquire/release requires a native 32/64-bit word. */
+static unsigned int fscrypt_v1_key_management_registered;
+
+bool fscrypt_v1_key_management_ready(void)
+{
+	return smp_load_acquire(&fscrypt_v1_key_management_registered) != 0;
+}
+#endif
+
 /* This option is built in only, so the registered type outlives all keys. */
 int __init fscrypt_init_keyring(void)
 {
-	return register_key_type(&key_type_fscrypt);
+	int err;
+
+	err = register_key_type(&key_type_fscrypt);
+	if (err)
+		return err;
+#ifdef CONFIG_F2FS_FS_V1_KEY_MANAGEMENT
+	err = fscrypt_init_provisioning_keyring_v1();
+	if (err) {
+		/*
+		 * The optional provisioning type was not registered. Keep
+		 * the original private owner and its legacy crypto caches;
+		 * leave every new filesystem ioctl unavailable.
+		 */
+		pr_warn("fscrypt: v1 provisioning type unavailable (%d)\n", err);
+		return 0;
+	}
+	smp_store_release(&fscrypt_v1_key_management_registered, 1);
+#endif
+	return 0;
 }
