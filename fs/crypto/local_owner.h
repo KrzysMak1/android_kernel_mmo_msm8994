@@ -98,6 +98,23 @@ int fscrypt_local_v2_add_claim_locked(struct fscrypt_local_master_key *mk);
 int fscrypt_local_v2_remove_claim_locked(struct fscrypt_local_master_key *mk);
 #endif
 
+#ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
+/*
+ * Private, unpublished V2 ci preparation. The future caller retains
+ * active SB/inode ownership and the actual file authorization contract.
+ * On success this owns the ci and a structural key ref plus secret read
+ * semaphore until discard in the same thread. No active inode ref or CAS.
+ */
+struct fscrypt_local_v2_prepared {
+	struct fscrypt_info *ci;
+	struct fscrypt_local_master_key *mk;
+};
+int fscrypt_local_prepare_v2_inode(struct inode *inode,
+				   const void *raw_context, size_t raw_size,
+				   struct fscrypt_local_v2_prepared *prepared);
+void fscrypt_local_discard_v2_inode(struct fscrypt_local_v2_prepared *prepared);
+#endif
+
 /* Internal dormant cipher route; no current filesystem caller. */
 int fscrypt_local_get_encryption_info_v1(struct inode *inode);
 
