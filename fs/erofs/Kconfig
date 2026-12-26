@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config EROFS_FS
+	tristate "EROFS filesystem support"
+	depends on BLOCK
+	select LIBCRC32C
+	help
+	  EROFS (Enhanced Read-Only File System) is a lightweight
+	  read-only file system with modern designs (eg. page-sized
+	  blocks, inline xattrs/data, etc.) for scenarios which need
+	  high-performance read-only requirements, e.g. Android OS
+	  for mobile phones and LIVECDs.
+
+	  It also provides fixed-sized output compression support,
+	  which improves storage density, keeps relatively higher
+	  compression ratios, which is more useful to achieve high
+	  performance for embedded devices with limited memory.
+
+	  If unsure, say N.
+
+config EROFS_FS_DIO
+	bool "EROFS direct reads of aligned flat files"
+	depends on EROFS_FS
+	default n
+	help
+	  Allow O_DIRECT read-only access for regular flat-plain files with
+	  filesystem-block-aligned size and a complete on-disk extent.
+	  Use the mounted block device and the existing Linux 3.10 block DIO
+	  path. Compressed, inline, partial-block and other inode types retain
+	  their existing buffered-only behavior. No image format changes.
+
+	  If unsure, say N.
+
+config EROFS_FS_DEBUG
+	bool "EROFS debugging feature"
+	depends on EROFS_FS
+	help
+	  Print debugging messages and enable more BUG_ONs which check
+	  filesystem consistency and find potential issues aggressively,
+	  which can be used for Android eng build, for example.
+
+	  For daily use, say N.
+
+config EROFS_FS_XATTR
+	bool "EROFS extended attributes"
+	depends on EROFS_FS
+	default y
+	help
+	  Extended attributes are name:value pairs associated with inodes by
+	  the kernel or by users (see the attr(5) manual page, or visit
+	  <http://acl.bestbits.at/> for details).
+
+	  If unsure, say N.
+
+config EROFS_FS_POSIX_ACL
+	bool "EROFS Access Control Lists"
+	depends on EROFS_FS_XATTR
+	select FS_POSIX_ACL
+	default y
+	help
+	  Posix Access Control Lists (ACLs) support permissions for users and
+	  groups beyond the owner/group/world scheme.
+
+	  To learn more about Access Control Lists, visit the POSIX ACLs for
+	  Linux website <http://acl.bestbits.at/>.
+
+	  If you don't know what Access Control Lists are, say N.
+
+config EROFS_FS_SECURITY
+	bool "EROFS Security Labels"
+	depends on EROFS_FS_XATTR
+	default y
+	help
+	  Security labels provide an access control facility to support Linux
+	  Security Models (LSMs) accepted by AppArmor, SELinux, Smack and TOMOYO
+	  Linux. This option enables an extended attribute handler for file
+	  security labels in the erofs filesystem, so that it requires enabling
+	  the extended attribute support in advance.
+
+	  If you are not using a security module, say N.
+
+config EROFS_FS_ZIP
+	bool "EROFS Data Compression Support"
+	depends on EROFS_FS
+	select EROFS_FS_LEGACY_DONTALLOC
+	default y
+	help
+	  Enable fixed-sized output compression for EROFS.
+
+	  If you don't want to enable compression feature, say N.
+
+
+config EROFS_FS_LZ4_8K_PCLUSTER
+	bool "EROFS bounded 8 KiB LZ4 physical clusters"
+	depends on EROFS_FS_ZIP && EROFS_FS_LEGACY_DONTALLOC
+	default n
+	help
+	  Enable the fixed LZ4 compression configuration and at most two
+	  4 KiB input blocks per physical cluster. The older one-block
+	  profile remains the default. Multi-block reads use separate input
+	  pages and the existing buffered decompression path.
+
+config EROFS_FS_LZ4_64K_PCLUSTER
+	bool "EROFS bounded LZ4 physical clusters up to 64 KiB"
+	depends on EROFS_FS_LZ4_8K_PCLUSTER
+	default n
+	help
+	  Extend the selected bounded LZ4 profile to at most sixteen 4 KiB
+	  physical input blocks. Reserve every slot before collection ownership;
+	  multi-block inputs retain separate buffered I/O and decompression.
+	  Leave this disabled for the four- or eight-KiB profiles.
+
+config EROFS_FS_LZ4_128K_PCLUSTER
+	bool "EROFS bounded LZ4 physical clusters up to 128 KiB"
+	depends on EROFS_FS_LZ4_64K_PCLUSTER
+	default n
+	help
+	  Extend the selected bounded LZ4 profile to at most thirty-two
+	  4 KiB input blocks, only in the single-device LZ4 compression
+	  configuration profile. The logical output limit is unchanged.
+	  Multi-block input has separate reserved pages and cannot use
+	  in-place I/O. Existing smaller profiles remain unchanged.
+
+config EROFS_FS_LZ4_256K_PCLUSTER
+	bool "EROFS bounded LZ4 physical clusters up to 256 KiB"
+	depends on EROFS_FS_LZ4_128K_PCLUSTER
+	default n
+	help
+	  Extend the selected bounded LZ4 profile to at most sixty-four
+	  4 KiB input blocks, only in the single-device LZ4 compression
+	  configuration profile. The logical output limit is unchanged.
+	  Multi-block input has separate reserved pages and cannot use
+	  in-place I/O. Existing smaller profiles remain unchanged.
+
+config EROFS_FS_ZTAILPACKING
+	bool "EROFS single-device compressed-file inline tails"
+	depends on EROFS_FS_ZIP && EROFS_FS_LEGACY_DONTALLOC
+	default n
+	help
+	  Enable the bounded single-device 4 KiB LZ4 profile with compressed
+	  or literal final extents stored in metadata. Use private retained
+	  metadata pages and the existing buffered decompression path.
+	  Combinations with big pclusters, chunked files, or other additional
+	  incompatible features are not selected by this option.
+
+config EROFS_FS_CHUNKED_FILE
+	bool "EROFS single-device chunk-based files"
+	depends on EROFS_FS
+	default n
+	help
+	  Read regular chunk-based files stored on the mounted block device
+	  using the standard block map or device-zero chunk indexes. The
+	  existing buffered read path handles chunk extents and holes.
+	  Multi-device images and further on-disk features are not supported.
+
+config EROFS_FS_LEGACY_DONTALLOC
+	bool
+	help
+	  Mandatory Linux 3.10 bounded-cluster compressed I/O policy.
+	  Reserve fallible input pages before collection ownership.
+	  Existing cached compressed pages and in-place I/O remain;
+	  speculative managed-cache allocation is unavailable.
+
+config EROFS_FS_LEGACY_DELAYED_CACHE
+	bool "EROFS optional reserved compressed-page cache"
+	depends on EROFS_FS_ZIP && EROFS_FS_LEGACY_DONTALLOC
+	default n
+	help
+	  Allow explicit mount-time cache_strategy=readahead or readaround.
+	  Keep the legacy disabled default and use the already reserved
+	  input page for cache insertion without direct reclaim or emergency
+	  reserves. If cache insertion cannot proceed, keep ordinary
+	  buffered I/O using its existing temporary input page.
