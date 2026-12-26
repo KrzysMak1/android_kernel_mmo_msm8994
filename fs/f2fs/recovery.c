@@ -212,6 +212,22 @@ static void recover_inode(struct inode *inode, struct page *page)
 			ino_of_node(page), name);
 }
 
+/* get_tmp_page retains a locked page even when its actual device
+ * read stopped checkpointing. Do not interpret that page as a node.
+ * The helper returns the exact referenced page only on ordinary success. */
+static struct page *get_recovery_node_page(struct f2fs_sb_info *sbi,
+						block_t blkaddr)
+{
+	struct page *page = get_tmp_page(sbi, blkaddr);
+
+	if (page->mapping != META_MAPPING(sbi) || page->index != blkaddr ||
+	    !PageUptodate(page) || PageError(page) || f2fs_cp_error(sbi)) {
+		f2fs_put_page(page, 1);
+		return ERR_PTR(-EIO);
+	}
+	return page;
+}
+
 static int find_fsync_dnodes(struct f2fs_sb_info *sbi, struct list_head *head,
 				bool check_only)
 {
@@ -230,7 +246,9 @@ static int find_fsync_dnodes(struct f2fs_sb_info *sbi, struct list_head *head,
 		if (!is_valid_blkaddr(sbi, blkaddr, META_POR))
 			return 0;
 
-		page = get_tmp_page(sbi, blkaddr);
+		page = get_recovery_node_page(sbi, blkaddr);
+		if (IS_ERR(page))
+			return PTR_ERR(page);
 
 		if (!is_recoverable_dnode(page))
 			break;
@@ -523,7 +541,11 @@ static int recover_data(struct f2fs_sb_info *sbi, struct list_head *inode_list,
 
 		ra_meta_pages_cond(sbi, blkaddr);
 
-		page = get_tmp_page(sbi, blkaddr);
+		page = get_recovery_node_page(sbi, blkaddr);
+		if (IS_ERR(page)) {
+			err = PTR_ERR(page);
+			break;
+		}
 
 		if (!is_recoverable_dnode(page)) {
 			f2fs_put_page(page, 1);
