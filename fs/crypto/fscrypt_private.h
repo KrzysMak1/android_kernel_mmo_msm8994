@@ -173,6 +173,31 @@ int fscrypt_init_hkdf(struct fscrypt_hkdf *, const u8 *, unsigned int);
 int fscrypt_hkdf_expand(const struct fscrypt_hkdf *, u8, const u8 *,
 			unsigned int, u8 *, unsigned int);
 void fscrypt_destroy_hkdf(struct fscrypt_hkdf *);
+
+/* Only the normal raw V2 master-key and per-file derivation lower layer. */
+#define FSCRYPT_V2_IDENTIFIER_SIZE 16
+#define FSCRYPT_V2_MIN_RAW_KEY_SIZE 16
+
+struct fscrypt_v2_secret {
+	struct fscrypt_hkdf hkdf;
+	unsigned int size;
+	u8 identifier[FSCRYPT_V2_IDENTIFIER_SIZE];
+};
+
+struct fscrypt_v2_derived_key {
+	unsigned int size;
+	u8 raw[FS_MAX_KEY_SIZE];
+};
+
+/* Caller owns a zero-initialized secret and a mutable private raw input. */
+int fscrypt_init_v2_secret(struct fscrypt_v2_secret *secret,
+			  struct fscrypt_key *raw);
+void fscrypt_destroy_v2_secret(struct fscrypt_v2_secret *secret);
+/* Default per-file nonce only; caller holds active secret ownership. */
+int fscrypt_derive_v2_per_file_key(const struct fscrypt_v2_secret *secret,
+				  u8 mode,
+				  const u8 nonce[FS_KEY_DERIVATION_NONCE_SIZE],
+				  struct fscrypt_v2_derived_key *derived);
 #endif
 
 /* crypto.c */
