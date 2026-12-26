@@ -1878,6 +1878,13 @@ static void z_erofs_runqueue(struct super_block *sb,
 
 	if (f->clt.owned_head == Z_EROFS_PCLUSTER_TAIL)
 		return;
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	/* Keep the mixed config and typed workspace within the foreground
+	 * inode/read caller lifetime; no mixed decode from asynchronous endio.
+	 */
+	if (erofs_mixed_config(sb))
+		force_fg = true;
+#endif
 	z_erofs_submit_queue(sb, f, pagepool, io, &force_fg);
 
 	/* handle bypass queue (no i/o pclusters) immediately */
