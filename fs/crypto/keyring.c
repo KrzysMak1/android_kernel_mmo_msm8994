@@ -8,6 +8,8 @@
 #include <linux/capability.h>
 #include <linux/cred.h>
 #include <linux/err.h>
+#include <linux/kernel.h>
+#include <linux/slab.h>
 #include "fscrypt_private.h"
 
 static DEFINE_MUTEX(fscrypt_add_key_mutex);
@@ -421,6 +423,121 @@ int fscrypt_get_master_key_status_v1(struct super_block *sb, const u8 *descripto
 	up_read(&mk->mk_secret_sem);
 	key_put(key);
 	return 0;
+}
+
+
+/*
+ * Dormant v1 provisioning-key owner, from Linux v5.10's fscrypt keyring.
+ * This payload matches Android's fixed 8-byte provisioning header.
+ * Registering the type is deliberately a separate integration step.
+ */
+struct fscrypt_provisioning_v1_payload {
+	u32 type;
+	u32 __reserved;
+	u8 raw[];
+};
+
+#define FSCRYPT_PROVISIONING_V1_DESCRIPTOR 1
+
+static int fscrypt_provisioning_v1_instantiate(struct key *key,
+					       struct key_preparsed_payload *prep)
+{
+	const struct fscrypt_provisioning_v1_payload *input = prep->data;
+	struct fscrypt_provisioning_v1_payload *payload;
+	size_t size;
+	int err;
+
+	if (!input || prep->datalen < sizeof(*input) + FS_CRYPTO_BLOCK_SIZE ||
+	    prep->datalen > sizeof(*input) + FS_MAX_KEY_SIZE ||
+	    input->type != FSCRYPT_PROVISIONING_V1_DESCRIPTOR ||
+	    input->__reserved)
+		return -EINVAL;
+	size = prep->datalen - sizeof(*input);
+	if (size % FS_CRYPTO_BLOCK_SIZE)
+		return -EINVAL;
+
+	err = key_payload_reserve(key, prep->datalen);
+	if (err)
+		return err;
+	payload = kmemdup(input, prep->datalen, GFP_KERNEL);
+	if (!payload)
+		return -ENOMEM;
+	/* Instantiation owns the copy until the ordinary key GC callback. */
+	key->payload.data = payload;
+	return 0;
+}
+
+static void fscrypt_provisioning_v1_destroy(struct key *key)
+{
+	kzfree(key->payload.data);
+}
+
+static struct key_type key_type_fscrypt_provisioning_v1 = {
+	.name		= "fscrypt-provisioning",
+	.instantiate	= fscrypt_provisioning_v1_instantiate,
+	.match		= fscrypt_key_match,
+	.destroy	= fscrypt_provisioning_v1_destroy,
+	/* Deliberately no read or update operation. */
+};
+
+/*
+ * The serial is resolved under the current credentials with the original
+ * SEARCH permission checks, including the key LSM decision. Hold the returned
+ * key and its semaphore while copying. Only the existing privileged v1
+ * owner consumes the temporary copy, which is erased before returning.
+ * This helper is not exported or reachable from a user opcode.
+ */
+int fscrypt_add_master_key_v1_by_id(struct super_block *sb,
+				   const u8 *descriptor, u32 key_id)
+{
+	const struct fscrypt_provisioning_v1_payload *payload;
+	struct fscrypt_key secret = { };
+	key_ref_t ref;
+	struct key *key;
+	int err;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	if (!key_id || key_id > INT_MAX)
+		return -EINVAL;
+
+	ref = lookup_user_key((key_serial_t)key_id, 0, KEY_NEED_SEARCH);
+	if (IS_ERR(ref))
+		return PTR_ERR(ref);
+	key = key_ref_to_ptr(ref);
+	down_read(&key->sem);
+	err = key_validate(key);
+	if (err)
+		goto out_unlock;
+	err = -EKEYREJECTED;
+	if (key->type != &key_type_fscrypt_provisioning_v1)
+		goto out_unlock;
+	payload = key->payload.data;
+	if (!payload || key->datalen < sizeof(*payload) + FS_CRYPTO_BLOCK_SIZE ||
+	    key->datalen > sizeof(*payload) + FS_MAX_KEY_SIZE ||
+	    payload->type != FSCRYPT_PROVISIONING_V1_DESCRIPTOR ||
+	    payload->__reserved)
+		goto out_unlock;
+	secret.size = key->datalen - sizeof(*payload);
+	if (secret.size % FS_CRYPTO_BLOCK_SIZE)
+		goto out_unlock;
+	memcpy(secret.raw, payload->raw, secret.size);
+	err = 0;
+out_unlock:
+	up_read(&key->sem);
+	key_ref_put(ref);
+	if (!err)
+		err = fscrypt_add_master_key_v1(sb, descriptor, &secret);
+	memzero_explicit(&secret, sizeof(secret));
+	return err;
+}
+
+/* Not called until the actual filesystem and selected userspace contract
+ * are qualified, including sensitive temporary key input cleanup.
+ */
+int __init fscrypt_init_provisioning_keyring_v1(void)
+{
+	return register_key_type(&key_type_fscrypt_provisioning_v1);
 }
 
 /* This option is built in only, so the registered type outlives all keys. */

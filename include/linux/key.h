@@ -315,6 +315,8 @@ extern int keyring_add_key(struct key *keyring,
 			   struct key *key);
 
 extern struct key *key_lookup(key_serial_t id);
+extern key_ref_t lookup_user_key(key_serial_t id, unsigned long flags,
+				 key_perm_t perm);
 
 static inline key_serial_t key_serial(const struct key *key)
 {
