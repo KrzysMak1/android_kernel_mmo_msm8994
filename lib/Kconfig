@@ -432,4 +432,22 @@ config QMI_ENCDEC_DEBUG
 	  library. This will log the information regarding the element
 	  and message being encoded & decoded.
 
+config XXHASH
+	tristate
+	default n
+
+config ZSTD_COMMON
+	tristate
+	default n
+
+config ZSTD_DECOMPRESS
+	tristate "Optional Zstandard decompression support"
+	select XXHASH
+	select ZSTD_COMMON
+	default n
+	help
+	  Build the Zstandard 1.5.7 decompression provider and common
+	  support library from Linux v6.18. This does not select any
+	  filesystem codec or change existing decompression support.
+
 endmenu

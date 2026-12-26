@@ -4,6 +4,8 @@
  *             https://www.huawei.com/
  */
 #include "deflate.h"
+#include "microlzma.h"
+#include "zstd_workspace.h"
 #include <linux/module.h>
 #include "lz4-private/lz4.h"
 
@@ -423,7 +425,9 @@ static int z_erofs_shifted_transform(const struct z_erofs_decompress_req *rq,
 
 int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 		       struct list_head *pagepool,
-		       struct z_erofs_deflate_ctx *ctx)
+		       struct z_erofs_deflate_ctx *ctx,
+		       struct xz_dec_microlzma *microlzma,
+		       struct z_erofs_zstd_ctx *zstd)
 {
 	if (rq->metadata_input) {
 		unsigned int i, nr;
@@ -457,6 +461,16 @@ int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 	if (rq->alg == Z_EROFS_COMPRESSION_DEFLATE_RUNTIME)
 		return ctx ? z_erofs_deflate_decompress(rq, ctx->workspace,
 						       ctx->scratch) : -EOPNOTSUPP;
+#endif
+#ifdef CONFIG_EROFS_FS_ZIP_MICROLZMA_WORKSPACE
+	if (rq->alg == Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME)
+		return microlzma ? z_erofs_microlzma_decompress(rq, microlzma) :
+				   -EOPNOTSUPP;
+#endif
+#ifdef CONFIG_EROFS_FS_ZIP_ZSTD_WORKSPACE
+	if (rq->alg == Z_EROFS_COMPRESSION_ZSTD_RUNTIME)
+		return zstd ? z_erofs_zstd_decompress(rq, zstd) :
+				   -EOPNOTSUPP;
 #endif
 	if (rq->alg != Z_EROFS_COMPRESSION_LZ4)
 		return -EOPNOTSUPP;

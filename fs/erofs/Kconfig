@@ -191,3 +191,46 @@ config EROFS_FS_ZIP_DEFLATE_SINGLE
 	  profile with its exact compression configuration. Compressed input
 	  uses separate reserved pages and cannot use in-place I/O.
 	  Combined formats and other compression algorithms are not selected.
+
+
+config EROFS_FS_ZIP_MICROLZMA_WORKSPACE
+	bool "EROFS optional private MicroLZMA worker workspace"
+	depends on EROFS_FS_ZIP
+	select XZ_DEC
+	select XZ_DEC_MICROLZMA
+	default n
+	help
+	  Prepare one serialized MicroLZMA decoder context with the fixed
+	  32 KiB dictionary used by the qualified one-page producer profile.
+	  No MicroLZMA image is admitted by this option. Existing LZ4,
+	  literal and DEFLATE decoders remain unchanged.
+
+config EROFS_FS_ZIP_MICROLZMA_SINGLE
+	bool "EROFS bounded single-page MicroLZMA profile"
+	depends on EROFS_FS_ZIP_MICROLZMA_WORKSPACE
+	default n
+	help
+	  Allow the qualified pure single-device 4 KiB MicroLZMA image
+	  profile with its exact fixed 32 KiB dictionary. Compressed input
+	  uses separate reserved pages and cannot use in-place I/O.
+	  Combined formats and other compression algorithms are not selected.
+
+config EROFS_FS_ZIP_ZSTD_WORKSPACE
+	bool "EROFS optional private Zstandard worker workspace"
+	depends on EROFS_FS_ZIP
+	select ZSTD_DECOMPRESS
+	default n
+	help
+	  Prepare one serialized Zstandard stream with a fixed 32 KiB
+	  window and private page-sized discard buffer. No Zstandard
+	  filesystem image is admitted by this option.
+
+config EROFS_FS_ZIP_ZSTD_SINGLE
+	bool "EROFS bounded single-page Zstandard profile"
+	depends on EROFS_FS_ZIP_ZSTD_WORKSPACE
+	default n
+	help
+	  Allow the qualified pure single-device 4 KiB Zstandard image
+	  profile with its exact fixed 32 KiB window. Compressed input
+	  uses separate reserved pages and cannot use in-place I/O.
+	  Combined formats and other compression algorithms are not selected.

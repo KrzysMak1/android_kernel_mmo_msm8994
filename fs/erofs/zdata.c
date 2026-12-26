@@ -5,6 +5,8 @@
  */
 #include "zdata.h"
 #include "deflate.h"
+#include "microlzma.h"
+#include "zstd_workspace.h"
 #include <linux/prefetch.h>
 
 #include <trace/events/erofs.h>
@@ -241,6 +243,8 @@ static struct workqueue_struct *z_erofs_workqueue __read_mostly;
 void z_erofs_exit_zip_subsystem(void)
 {
 	destroy_workqueue(z_erofs_workqueue);
+	z_erofs_zstd_context_exit();
+	z_erofs_microlzma_context_exit();
 	z_erofs_deflate_context_exit();
 	/* Wait for the existing RCU pcluster-free callbacks before slab teardown. */
 	rcu_barrier();
@@ -270,8 +274,11 @@ int __init z_erofs_init_zip_subsystem(void)
 	err = z_erofs_init_workqueue();
 	if (err)
 		z_erofs_destroy_pcluster_pool();
-	else
+	else {
 		z_erofs_deflate_context_init();
+		z_erofs_microlzma_context_init();
+		z_erofs_zstd_context_init();
+	}
 	return err;
 }
 
@@ -500,6 +507,8 @@ static int z_erofs_attach_page(struct z_erofs_collector *clt,
 
 	/* give priority for inplaceio */
 	if (clt->pcl->algorithmformat != Z_EROFS_COMPRESSION_DEFLATE_RUNTIME &&
+	    clt->pcl->algorithmformat != Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME &&
+	    clt->pcl->algorithmformat != Z_EROFS_COMPRESSION_ZSTD_RUNTIME &&
 	    clt->pcl->pclusterpages == 1 &&
 	    clt->mode >= COLLECT_PRIMARY_FOLLOWED &&
 	    type == Z_EROFS_PAGE_TYPE_EXCLUSIVE &&
@@ -855,10 +864,14 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 	/* Runtime IDs must agree with the selected superblock codec. */
 	if (map->m_algorithmformat != ((map->m_flags & EROFS_MAP_ZIPPED) ?
 	    (erofs_sb_is_deflate(EROFS_I_SB(inode)) ?
-	     Z_EROFS_COMPRESSION_DEFLATE_RUNTIME : Z_EROFS_COMPRESSION_LZ4) :
+	     Z_EROFS_COMPRESSION_DEFLATE_RUNTIME :
+	     erofs_sb_is_microlzma(EROFS_I_SB(inode)) ?
+	     Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME :
+	     erofs_sb_is_zstd(EROFS_I_SB(inode)) ?
+	     Z_EROFS_COMPRESSION_ZSTD_RUNTIME : Z_EROFS_COMPRESSION_LZ4) :
 	    Z_EROFS_COMPRESSION_SHIFTED))
 		return -EOPNOTSUPP;
-	if (erofs_sb_is_deflate(EROFS_I_SB(inode)) &&
+	if (erofs_sb_uses_single_codec(EROFS_I_SB(inode)) &&
 	    ((map->m_flags & EROFS_MAP_META) || map->m_plen != PAGE_SIZE))
 		return -EOPNOTSUPP;
 
@@ -1141,6 +1154,8 @@ static int z_erofs_decompress_pcluster(struct super_block *sb,
 	bool overlapped, partial;
 	struct z_erofs_collection *cl;
 	struct z_erofs_deflate_ctx *deflate = NULL;
+	struct xz_dec_microlzma *microlzma = NULL;
+	struct z_erofs_zstd_ctx *zstd = NULL;
 	int err;
 
 	might_sleep();
@@ -1150,6 +1165,10 @@ static int z_erofs_decompress_pcluster(struct super_block *sb,
 	/* Acquire the private stream before either collection or pagemap lock. */
 	if (pcl->algorithmformat == Z_EROFS_COMPRESSION_DEFLATE_RUNTIME)
 		deflate = z_erofs_deflate_context_get();
+	else if (pcl->algorithmformat == Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME)
+		microlzma = z_erofs_microlzma_context_get();
+	else if (pcl->algorithmformat == Z_EROFS_COMPRESSION_ZSTD_RUNTIME)
+		zstd = z_erofs_zstd_context_get();
 	mutex_lock(&cl->lock);
 	nr_pages = cl->nr_pages;
 	/* All collected relative page indices were validated before attachment. */
@@ -1295,9 +1314,11 @@ decode_ready:
 					.alg = pcl->algorithmformat,
 					.inplace_io = overlapped,
 					.partial_decoding = partial
-				 }, pagepool, deflate);
+				 }, pagepool, deflate, microlzma, zstd);
 
 out:
+	z_erofs_zstd_context_put(zstd);
+	z_erofs_microlzma_context_put(microlzma);
 	z_erofs_deflate_context_put(deflate);
 	/* Ordinary compressed pages are handled before ending output pages. */
 	for (i = 0; !pcl->metadata_input && i < pcl->pclusterpages; ++i) {

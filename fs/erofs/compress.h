@@ -11,6 +11,8 @@
 enum {
 	Z_EROFS_COMPRESSION_SHIFTED = Z_EROFS_COMPRESSION_MAX,
 	/* Private runtime identity, not an on-disk algorithm value. */
+	Z_EROFS_COMPRESSION_ZSTD_RUNTIME = 0xfc,
+	Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME = 0xfd,
 	Z_EROFS_COMPRESSION_DEFLATE_RUNTIME = 0xfe,
 	Z_EROFS_COMPRESSION_RUNTIME_MAX
 };
@@ -86,8 +88,12 @@ static inline bool z_erofs_put_shortlivedpage(struct list_head *pagepool,
 }
 
 struct z_erofs_deflate_ctx;
+struct xz_dec_microlzma;
+struct z_erofs_zstd_ctx;
 int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 		       struct list_head *pagepool,
-		       struct z_erofs_deflate_ctx *ctx);
+		       struct z_erofs_deflate_ctx *ctx,
+		       struct xz_dec_microlzma *microlzma,
+		       struct z_erofs_zstd_ctx *zstd);
 
 #endif

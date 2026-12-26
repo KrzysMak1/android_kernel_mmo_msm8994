@@ -242,7 +242,27 @@ enum {
 };
 #define Z_EROFS_ALL_COMPR_ALGS		(1 << (Z_EROFS_COMPRESSION_MAX - 1))
 
-/* Selected DEFLATE disk ID is distinct from internal literal/codec IDs. */
+/* Selected disk IDs are distinct from internal literal/codec IDs. */
+#define Z_EROFS_COMPRESSION_MICROLZMA_DISK 1
+#define Z_EROFS_MICROLZMA_DISK_MASK (1U << Z_EROFS_COMPRESSION_MICROLZMA_DISK)
+
+struct z_erofs_microlzma_cfgs {
+	__le32 dict_size;
+	__le16 format;
+	u8 reserved[8];
+} __packed;
+
+
+#define Z_EROFS_COMPRESSION_ZSTD_DISK 3
+#define Z_EROFS_ZSTD_DISK_MASK (1U << Z_EROFS_COMPRESSION_ZSTD_DISK)
+
+struct z_erofs_zstd_cfgs {
+	u8 format;
+	u8 windowlog;
+	u8 reserved[4];
+} __packed;
+
+
 #define Z_EROFS_COMPRESSION_DEFLATE_DISK 2
 #define Z_EROFS_DEFLATE_DISK_MASK (1U << Z_EROFS_COMPRESSION_DEFLATE_DISK)
 
