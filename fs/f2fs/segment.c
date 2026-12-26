@@ -2515,6 +2515,38 @@ bool exist_trim_candidates(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 	return has_candidate;
 }
 
+/*
+ * FSTRIM has a mount writer, but not s_umount. Try the hidden quota
+ * checkpoint owner before gc_mutex; never wait for a remount here.
+ * Each batch drops its ownership before the caller can reschedule.
+ */
+static int f2fs_trim_checkpoint(struct f2fs_sb_info *sbi,
+				struct cp_control *cpc)
+{
+	int err;
+#ifdef CONFIG_QUOTA
+	bool owned = f2fs_has_any_hidden_quota_identity(sbi);
+
+	if (owned && !down_read_trylock(&sbi->sb->s_umount))
+		return -EAGAIN;
+#endif
+
+	mutex_lock(&sbi->gc_mutex);
+#ifdef CONFIG_QUOTA
+	if (owned)
+		err = write_checkpoint_locked(sbi, cpc);
+	else
+#endif
+		err = write_checkpoint(sbi, cpc);
+	mutex_unlock(&sbi->gc_mutex);
+
+#ifdef CONFIG_QUOTA
+	if (owned)
+		up_read(&sbi->sb->s_umount);
+#endif
+	return err;
+}
+
 int f2fs_trim_fs(struct f2fs_sb_info *sbi, struct fstrim_range *range)
 {
 	__u64 start = F2FS_BYTES_TO_BLK(range->start);
@@ -2557,9 +2589,7 @@ int f2fs_trim_fs(struct f2fs_sb_info *sbi, struct fstrim_range *range)
 				BATCHED_TRIM_SEGMENTS(sbi),
 				sbi->segs_per_sec) - 1, end_segno);
 
-		mutex_lock(&sbi->gc_mutex);
-		err = write_checkpoint(sbi, &cpc);
-		mutex_unlock(&sbi->gc_mutex);
+		err = f2fs_trim_checkpoint(sbi, &cpc);
 		if (err)
 			break;
 
