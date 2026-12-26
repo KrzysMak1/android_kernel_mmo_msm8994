@@ -220,6 +220,29 @@ int fscrypt_v2_policy_from_context(const void *raw, size_t raw_size,
 				  struct fscrypt_v2_policy *,
 				  u8 nonce[FS_KEY_DERIVATION_NONCE_SIZE]);
 
+/* Dormant counted existing inode xattr read; caller pins inode/SB and
+ * retains ordinary filesystem authorization. No policy mutation. */
+int fscrypt_v2_read_inode_context(struct inode *, struct fscrypt_v2_context *,
+				 struct fscrypt_v2_policy *);
+int fscrypt_v2_inode_policy_matches(struct inode *, const struct fscrypt_v2_policy *,
+				  bool *matches);
+
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+/* Dormant preparation or existing-same-policy witness. No context writes;
+ * mount writer/inode lock are released before return. */
+struct fscrypt_v2_policy_placement {
+	struct fscrypt_v2_context context;
+	bool existing;
+};
+int fscrypt_v2_prepare_policy_placement(struct file *,
+				       const struct fscrypt_v2_policy *,
+				       struct fscrypt_v2_policy_placement *);
+/* Dormant privileged child context preparation, no writes. Caller owns
+ * active SB/inodes and holds parent inode_lock; child remains I_NEW. */
+int fscrypt_v2_prepare_inherited_context(struct inode *, struct inode *,
+					struct fscrypt_v2_context *);
+#endif
+
 /*
  * Private quota-backed V2 claim-ticket prerequisite. Do not initialize
  * its key type until the complete per-user claim owner is integrated.
@@ -267,6 +290,10 @@ struct fscrypt_v2_derived_key {
 /* Caller owns a zero-initialized secret and a mutable private raw input. */
 int fscrypt_init_v2_secret(struct fscrypt_v2_secret *secret,
 			  struct fscrypt_key *raw);
+/* Dormant V2 typed provisioning checks; current registered type is V1. */
+int fscrypt_validate_v2_provisioning_payload(const void *payload, size_t len);
+int fscrypt_prepare_v2_provisioning_key(u32 key_id,
+				       struct fscrypt_v2_secret *secret);
 void fscrypt_destroy_v2_secret(struct fscrypt_v2_secret *secret);
 /* Default per-file nonce only; caller holds active secret ownership. */
 int fscrypt_derive_v2_per_file_key(const struct fscrypt_v2_secret *secret,

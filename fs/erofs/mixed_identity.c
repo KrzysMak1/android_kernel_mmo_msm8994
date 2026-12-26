@@ -24,6 +24,24 @@ static int z_erofs_mixed_disk_runtime(unsigned int disk_id, u8 *runtime)
 	return 0;
 }
 
+/* Reconstruct the identity from a previously validated stable inode ID. */
+int z_erofs_mixed_identity_from_disk(const struct z_erofs_mixed_cfgs *cfg,
+                                    unsigned int disk_id,
+                                    struct z_erofs_mixed_inode_identity *out)
+{
+	struct z_erofs_mixed_inode_identity identity;
+	int ret = z_erofs_mixed_disk_runtime(disk_id, &identity.runtime_id);
+
+	if (ret)
+		return ret;
+	if (!(cfg->disk_mask & (1U << disk_id)) ||
+	    !z_erofs_mixed_runtime_allowed(cfg, identity.runtime_id))
+		return -EOPNOTSUPP;
+	identity.disk_id = disk_id;
+	*out = identity;
+	return 0;
+}
+
 /*
  * Official erofs-utils v1.8.4 chooses one compressed codec per inode:
  * low nibble = HEAD1 disk ID, high nibble = 0. Only its genuinely tested
