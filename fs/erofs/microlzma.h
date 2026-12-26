@@ -16,6 +16,9 @@ struct xz_dec_microlzma;
  */
 int z_erofs_microlzma_decompress(const struct z_erofs_decompress_req *rq,
 			       struct xz_dec_microlzma *state);
+/* Dormant two-page entry; identical exclusive provider ownership. */
+int z_erofs_microlzma_decompress_8k(const struct z_erofs_decompress_req *rq,
+			       struct xz_dec_microlzma *state);
 
 #ifdef CONFIG_EROFS_FS_ZIP_MICROLZMA_WORKSPACE
 void z_erofs_microlzma_context_init(void);

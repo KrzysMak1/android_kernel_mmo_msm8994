@@ -6,6 +6,7 @@
  */
 #include <linux/xz_microlzma.h>
 #include "microlzma.h"
+#include "stream_input.h"
 
 static DEFINE_MUTEX(microlzma_workspace_mutex);
 static struct xz_dec_microlzma *microlzma_workspace;
@@ -45,8 +46,8 @@ void z_erofs_microlzma_context_put(struct xz_dec_microlzma *state)
 		mutex_unlock(&microlzma_workspace_mutex);
 }
 
-int z_erofs_microlzma_decompress(const struct z_erofs_decompress_req *rq,
-			       struct xz_dec_microlzma *state)
+static int __z_erofs_microlzma_decompress(const struct z_erofs_decompress_req *rq,
+			       struct xz_dec_microlzma *state, bool wide)
 {
 	struct xz_buf buf = {};
 	u8 *input;
@@ -55,17 +56,26 @@ int z_erofs_microlzma_decompress(const struct z_erofs_decompress_req *rq,
 	int ret = -EIO;
 
 	if (!state || !rq->in || !*rq->in || !rq->out ||
-	    rq->inputsize != PAGE_SIZE || rq->pageofs_in ||
+	    rq->inputsize != (wide ? 2 : 1) * PAGE_SIZE || rq->pageofs_in ||
 	    !rq->outputsize || rq->pageofs_out >= PAGE_SIZE ||
 	    rq->outputsize > (8U << 20) - rq->pageofs_out ||
 	    rq->metadata_input || rq->inplace_io)
 		return -EINVAL;
 
 	might_sleep();
-	input = kmap(*rq->in);
-	while (pad < rq->inputsize && !input[pad])
+	if (wide) {
+		int err = z_erofs_stream_map_8k(rq,
+					Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME,
+					&input);
+
+		if (err)
+			return err;
+	} else {
+		input = kmap(*rq->in);
+	}
+	while (pad < PAGE_SIZE && !input[pad])
 		++pad;
-	if (pad == rq->inputsize)
+	if (pad == PAGE_SIZE)
 		goto out_input;
 
 	buf.in = input + pad;
@@ -107,6 +117,22 @@ int z_erofs_microlzma_decompress(const struct z_erofs_decompress_req *rq,
 	    (rq->partial_decoding || buf.in_pos == buf.in_size))
 		ret = 0;
 out_input:
-	kunmap(*rq->in);
+	if (wide)
+		z_erofs_stream_unmap_8k(input);
+	else
+		kunmap(*rq->in);
 	return ret;
+}
+
+int z_erofs_microlzma_decompress(const struct z_erofs_decompress_req *rq,
+			       struct xz_dec_microlzma *state)
+{
+	return __z_erofs_microlzma_decompress(rq, state, false);
+}
+
+/* Dormant lower-only entry; no current dispatcher or mount caller. */
+int z_erofs_microlzma_decompress_8k(const struct z_erofs_decompress_req *rq,
+			       struct xz_dec_microlzma *state)
+{
+	return __z_erofs_microlzma_decompress(rq, state, true);
 }

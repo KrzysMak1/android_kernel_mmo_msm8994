@@ -10,6 +10,9 @@ struct z_erofs_zstd_ctx;
  */
 int z_erofs_zstd_decompress(const struct z_erofs_decompress_req *rq,
 			     struct z_erofs_zstd_ctx *ctx);
+/* Dormant two-page entry; identical exclusive provider ownership. */
+int z_erofs_zstd_decompress_8k(const struct z_erofs_decompress_req *rq,
+			     struct z_erofs_zstd_ctx *ctx);
 #ifdef CONFIG_EROFS_FS_ZIP_ZSTD_WORKSPACE
 void z_erofs_zstd_context_init(void);
 void z_erofs_zstd_context_exit(void);

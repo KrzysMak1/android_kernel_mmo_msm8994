@@ -14,7 +14,8 @@
  */
 static int __erofs_prepare_mixed_config(struct super_block *sb,
 					struct erofs_super_block *dsb,
-					bool publish_mask, bool lz4_8k)
+					bool publish_mask, bool lz4_8k,
+					unsigned int stream_8k_mask)
 {
 	struct erofs_sb_info *sbi = EROFS_SB(sb);
 	struct z_erofs_mixed_cfgs cfg;
@@ -25,6 +26,10 @@ static int __erofs_prepare_mixed_config(struct super_block *sb,
 	if (publish_mask && lz4_8k)
 		return -EOPNOTSUPP;
 #endif
+	/* Stream physical width is explicit private owner policy only. */
+	if (stream_8k_mask &&
+	    (publish_mask || !IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER)))
+		return -EOPNOTSUPP;
 	if (READ_ONCE(sbi->mixed_cfg_ready) || sbi->sb_size != sizeof(*dsb) ||
 	    sbi->feature_compat != le32_to_cpu(dsb->feature_compat) ||
 	    sbi->feature_incompat != le32_to_cpu(dsb->feature_incompat) ||
@@ -40,6 +45,12 @@ static int __erofs_prepare_mixed_config(struct super_block *sb,
 	if (ret)
 		return ret;
 	mask = cfg.disk_mask;
+	if (stream_8k_mask & ~(Z_EROFS_MICROLZMA_DISK_MASK |
+			       Z_EROFS_DEFLATE_DISK_MASK |
+			       Z_EROFS_ZSTD_DISK_MASK) ||
+	    (stream_8k_mask & ~mask))
+		return -EOPNOTSUPP;
+	cfg.stream_8k_mask = stream_8k_mask;
 	if ((mask & Z_EROFS_DEFLATE_DISK_MASK) &&
 	    (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_DEFLATE_SINGLE) ||
 	     !z_erofs_deflate_context_ready()))
@@ -76,14 +87,25 @@ static int __erofs_prepare_mixed_config(struct super_block *sb,
 int erofs_prepare_mixed_config(struct super_block *sb,
 			      struct erofs_super_block *dsb)
 {
-	return __erofs_prepare_mixed_config(sb, dsb, false, false);
+	return __erofs_prepare_mixed_config(sb, dsb, false, false, 0);
 }
 
 /* Dormant private owner preparation: no checked installer/mount caller. */
 int erofs_prepare_mixed_config_8k(struct super_block *sb,
 			      struct erofs_super_block *dsb)
 {
-	return __erofs_prepare_mixed_config(sb, dsb, false, true);
+	return __erofs_prepare_mixed_config(sb, dsb, false, true, 0);
+}
+
+/* Dormant explicit stream authority; no checked mount caller or disk field. */
+int erofs_prepare_mixed_stream_8k_config(struct super_block *sb,
+			      struct erofs_super_block *dsb, bool lz4_8k,
+			      unsigned int stream_8k_mask)
+{
+	if (!stream_8k_mask)
+		return -EOPNOTSUPP;
+	return __erofs_prepare_mixed_config(sb, dsb, false, lz4_8k,
+					   stream_8k_mask);
 }
 
 #ifdef CONFIG_EROFS_FS_MIXED_LZ4_8K_ADMISSION
@@ -147,10 +169,10 @@ int erofs_install_checked_mixed_config(struct super_block *sb, void *block0)
 	if (erofs_mixed_lz4_8k_selected(dsb)) {
 		if (!(sb->s_flags & MS_RDONLY))
 			return -EROFS;
-		return __erofs_prepare_mixed_config(sb, dsb, true, true);
+		return __erofs_prepare_mixed_config(sb, dsb, true, true, 0);
 	}
 #endif
-	return __erofs_prepare_mixed_config(sb, dsb, true, false);
+	return __erofs_prepare_mixed_config(sb, dsb, true, false, 0);
 }
 bool erofs_mixed_inode_span_valid(struct erofs_sb_info *sbi,
 				  erofs_nid_t nid, u64 bytes)
@@ -280,6 +302,34 @@ int z_erofs_mixed_worker_decompress(struct z_erofs_mixed_worker *worker,
 	ret = z_erofs_mixed_request_check(worker->cfg, rq);
 	if (ret)
 		return ret;
+	/* Only the explicitly authorized dormant stream width reaches
+	 * these private lower entries; pure and LZ4 routing stays unchanged.
+	 */
+	if (rq->inputsize == 2 * PAGE_SIZE) {
+		switch (rq->alg) {
+#ifdef CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE
+		case Z_EROFS_COMPRESSION_DEFLATE_RUNTIME:
+			return worker->deflate ?
+				z_erofs_deflate_decompress_8k(rq, worker->deflate->workspace,
+							    worker->deflate->scratch) :
+				-EOPNOTSUPP;
+#endif
+#ifdef CONFIG_EROFS_FS_ZIP_MICROLZMA_WORKSPACE
+		case Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME:
+			return worker->microlzma ?
+				z_erofs_microlzma_decompress_8k(rq, worker->microlzma) :
+				-EOPNOTSUPP;
+#endif
+#ifdef CONFIG_EROFS_FS_ZIP_ZSTD_WORKSPACE
+		case Z_EROFS_COMPRESSION_ZSTD_RUNTIME:
+			return worker->zstd ?
+				z_erofs_zstd_decompress_8k(rq, worker->zstd) :
+				-EOPNOTSUPP;
+#endif
+		default:
+			break;
+		}
+	}
 	return z_erofs_decompress(rq, pagepool, worker->deflate,
 				 worker->microlzma, worker->zstd);
 }
