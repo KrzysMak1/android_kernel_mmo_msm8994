@@ -153,21 +153,41 @@ out:
 }
 
 /*
- * Secret read locking lets a future inode publication hold an active
- * reference before dropping its temporary lookup ref. The caller owns a
- * private, initialized token until publication completes.
+ * Caller retains the structural lookup ref and present-secret read
+ * semaphore across publication. Link the actual embedded token and take
+ * its active ref before CAS. List observers cannot see a losing token;
+ * the winner's token is initialized before the inode exposes ci.
+ * The current key derivation/provider does not select this helper.
  */
-bool fscrypt_local_link_inode_locked(struct fscrypt_local_master_key *mk,
-				      struct fscrypt_local_inode_ref *ref)
+bool fscrypt_local_publish_inode(struct inode *inode, struct fscrypt_info *ci,
+				 struct fscrypt_local_master_key *mk)
 {
-	if (!mk->secret.size || WARN_ON_ONCE(ref->mk || !list_empty(&ref->link)))
+	struct fscrypt_local_inode_ref *ref = &ci->ci_local_ref;
+	bool published;
+
+	if (!mk->secret.size ||
+	    WARN_ON_ONCE(ci->ci_inode != inode || ci->ci_master_key_owner ||
+			 ref->mk || ref->inode || !list_empty(&ref->link) ||
+			 mk->keyring != smp_load_acquire(&inode->i_sb->s_local_master_keys) ||
+			 memcmp(ci->ci_master_key, mk->descriptor,
+				FS_KEY_DESCRIPTOR_SIZE)))
 		return false;
+
 	refcount_inc(&mk->active_refs);
 	spin_lock(&mk->inode_lock);
 	ref->mk = mk;
+	ref->inode = inode;
 	list_add(&ref->link, &mk->inodes);
+	published = cmpxchg(&inode->i_crypt_info, NULL, ci) == NULL;
+	if (!published) {
+		list_del_init(&ref->link);
+		ref->inode = NULL;
+		ref->mk = NULL;
+	}
 	spin_unlock(&mk->inode_lock);
-	return true;
+	if (!published)
+		local_put_activeref(mk);
+	return published;
 }
 
 void fscrypt_local_unlink_inode(struct fscrypt_local_inode_ref *ref)
@@ -178,6 +198,7 @@ void fscrypt_local_unlink_inode(struct fscrypt_local_inode_ref *ref)
 		return;
 	spin_lock(&mk->inode_lock);
 	list_del_init(&ref->link);
+	ref->inode = NULL;
 	ref->mk = NULL;
 	spin_unlock(&mk->inode_lock);
 	local_put_activeref(mk);

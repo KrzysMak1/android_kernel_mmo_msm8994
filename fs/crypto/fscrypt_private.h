@@ -61,6 +61,16 @@ struct fscrypt_master_key {
 };
 #endif
 
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+struct fscrypt_local_master_key;
+/* Embedded in one actual fscrypt_info; list readers hold mk->inode_lock. */
+struct fscrypt_local_inode_ref {
+	struct fscrypt_local_master_key *mk;
+	struct inode *inode;
+	struct list_head link;
+};
+#endif
+
 /*
  * A pointer to this structure is stored in the file system's in-core
  * representation of an inode.
@@ -77,6 +87,9 @@ struct fscrypt_info {
 	struct list_head ci_master_key_link;
 	struct inode *ci_inode;
 	bool ci_eviction_epoch;
+#endif
+#ifdef CONFIG_FS_ENCRYPTION_LOCAL_OWNER
+	struct fscrypt_local_inode_ref ci_local_ref;
 #endif
 };
 
