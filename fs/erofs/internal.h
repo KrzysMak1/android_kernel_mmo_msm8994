@@ -275,10 +275,16 @@ EROFS_FEATURE_FUNCS(sb_chksum, compat, COMPAT_SB_CHKSUM)
 
 #ifdef CONFIG_EROFS_FS_ZIP
 /* One immutable physical-size policy for collection and codec entry. */
+static inline bool erofs_sb_is_deflate(struct erofs_sb_info *sbi)
+{
+	return sbi->available_compr_algs == Z_EROFS_DEFLATE_DISK_MASK;
+}
+
 static inline bool erofs_lz4_multiblock_supported(struct erofs_sb_info *sbi,
 						u64 inputsize)
 {
-	return inputsize > PAGE_SIZE && PAGE_ALIGNED(inputsize) &&
+	return !erofs_sb_is_deflate(sbi) &&
+	       inputsize > PAGE_SIZE && PAGE_ALIGNED(inputsize) &&
 	       (inputsize >> PAGE_SHIFT) <= EROFS_LZ4_MAX_PCLUSTER_BLOCKS &&
 	       (inputsize >> PAGE_SHIFT) <= sbi->lz4.max_pclusterblks &&
 	       erofs_sb_has_big_pcluster(sbi) && erofs_sb_has_lz4_0padding(sbi);

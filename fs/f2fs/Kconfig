@@ -85,6 +85,57 @@ config F2FS_FS_ENCRYPTION
 	  efficient since it avoids caching the encrypted and
 	  decrypted pages in the page cache.
 
+config F2FS_FS_V1_KEY_MANAGEMENT
+	bool "Experimental F2FS v1 filesystem key management interface"
+	depends on F2FS_FS=y && F2FS_FS_ENCRYPTION
+	depends on FS_ENCRYPTION_MASTER_KEY_OWNER
+	default n
+	help
+	  Connect the existing privileged v1 key management ABI and the
+	  provisioning key type only on encryption-feature F2FS volumes.
+	  This experimental interface requires an explicitly qualified v1
+	  userspace and SELinux policy; it is not selected by default.
+	  It does not implement v2 policies or hardware-wrapped keys.
+
+config F2FS_HIDDEN_QUOTA_CLEAN
+	bool "Experimental clean Android hidden user/group quota mount"
+	depends on F2FS_FS=y && QUOTA && QFMT_V2=y
+	default n
+	help
+	  Qualify the bounded initial clean user/group system-file quota
+	  owner for selected Android layouts, with actual typed quota
+	  lifecycle ownership. This does not enable project quota,
+	  dirty recovery or remount transitions. Volumes outside the
+	  exact selected feature and geometry profiles remain unsupported.
+	  Leave disabled for the normal device configuration until
+	  real signed-image and device qualification is complete.
+
+config F2FS_HIDDEN_QUOTA_PROJECT_CLEAN
+	bool "Experimental clean Android hidden project quota mount"
+	depends on F2FS_HIDDEN_QUOTA_CLEAN && F2FS_FS_ENCRYPTION && FS_VERITY
+	default n
+	help
+	  Qualify the exact Android 12L project-quota layout with eight
+	  bytes of inode extra attributes, including user and group quota.
+	  This requires actual fs-verity readiness and the same clean,
+	  single-device initial owner and terminal lifecycle as U/G.
+	  It does not enable dirty recovery or remount transitions.
+	  Leave disabled until the project-specific device qualification
+	  is complete.
+
+config F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+	bool "Experimental quiet CRC checkpoint owner for Android hidden U/G quota"
+	depends on F2FS_HIDDEN_QUOTA_CLEAN
+	default n
+	help
+	  Qualify initial writable mounts of the selected U/G layout where
+	  the existing ordinary CRC checkpoint is not a clean unmount, but
+	  the complete read-only warm-node scan requires no replay. Load and
+	  verify the actual hidden quota owner, commit a real clean checkpoint
+	  and verify its persisted checkpoint blocks before publishing.
+	  No orphan, fsync replay, project quota or read-only unclean mount.
+	  Leave disabled until real device and image qualification.
+
 config F2FS_IO_TRACE
 	bool "F2FS IO tracer"
 	depends on F2FS_FS

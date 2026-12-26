@@ -3,7 +3,7 @@
  * Copyright (C) 2019 HUAWEI, Inc.
  *             https://www.huawei.com/
  */
-#include "compress.h"
+#include "deflate.h"
 #include <linux/module.h>
 #include "lz4-private/lz4.h"
 
@@ -422,7 +422,8 @@ static int z_erofs_shifted_transform(const struct z_erofs_decompress_req *rq,
 }
 
 int z_erofs_decompress(struct z_erofs_decompress_req *rq,
-		       struct list_head *pagepool)
+		       struct list_head *pagepool,
+		       struct z_erofs_deflate_ctx *ctx)
 {
 	if (rq->metadata_input) {
 		unsigned int i, nr;
@@ -452,5 +453,12 @@ int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 		return -EOPNOTSUPP;
 	if (rq->alg == Z_EROFS_COMPRESSION_SHIFTED)
 		return z_erofs_shifted_transform(rq, pagepool);
+#ifdef CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE
+	if (rq->alg == Z_EROFS_COMPRESSION_DEFLATE_RUNTIME)
+		return ctx ? z_erofs_deflate_decompress(rq, ctx->workspace,
+						       ctx->scratch) : -EOPNOTSUPP;
+#endif
+	if (rq->alg != Z_EROFS_COMPRESSION_LZ4)
+		return -EOPNOTSUPP;
 	return z_erofs_decompress_generic(rq, pagepool);
 }

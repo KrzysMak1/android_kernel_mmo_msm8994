@@ -12,6 +12,7 @@
 #define EROFS_SUPER_OFFSET      1024
 
 #define EROFS_FEATURE_COMPAT_SB_CHKSUM          0x00000001
+#define EROFS_FEATURE_COMPAT_MTIME              0x00000002
 
 /*
  * Any bits that aren't in EROFS_ALL_FEATURE_INCOMPAT should
@@ -240,6 +241,15 @@ enum {
 	Z_EROFS_COMPRESSION_MAX
 };
 #define Z_EROFS_ALL_COMPR_ALGS		(1 << (Z_EROFS_COMPRESSION_MAX - 1))
+
+/* Selected DEFLATE disk ID is distinct from internal literal/codec IDs. */
+#define Z_EROFS_COMPRESSION_DEFLATE_DISK 2
+#define Z_EROFS_DEFLATE_DISK_MASK (1U << Z_EROFS_COMPRESSION_DEFLATE_DISK)
+
+struct z_erofs_deflate_cfgs {
+	u8 windowbits;
+	u8 reserved[5];
+} __packed;
 
 /* 14 bytes (+ length field = 16 bytes) */
 struct z_erofs_lz4_cfgs {

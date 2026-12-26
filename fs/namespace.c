@@ -504,7 +504,16 @@ static void __mnt_unmake_readonly(struct mount *mnt)
 	br_write_unlock(&vfsmount_lock);
 }
 
-int sb_prepare_remount_readonly(struct super_block *sb)
+/* s_readonly_remount is a boolean writer admission gate to its readers.
+ * A strict all-alias proof can survive within that same gate while the
+ * exclusive s_umount owner performs a bounded filesystem transition.
+ * Ordinary and forced remount gates do not imply this proof. */
+enum remount_writehold_state {
+	REMOUNT_WRITEHOLD_BLOCKED = 1,
+	REMOUNT_WRITEHOLD_STRICT = 2,
+};
+
+static __always_inline int sb_prepare_remount_writehold(struct super_block *sb, bool all_mounts)
 {
 	struct mount *mnt;
 	int err = 0;
@@ -515,7 +524,7 @@ int sb_prepare_remount_readonly(struct super_block *sb)
 
 	br_write_lock(&vfsmount_lock);
 	list_for_each_entry(mnt, &sb->s_mounts, mnt_instance) {
-		if (!(mnt->mnt.mnt_flags & MNT_READONLY)) {
+		if (all_mounts || !(mnt->mnt.mnt_flags & MNT_READONLY)) {
 			mnt->mnt.mnt_flags |= MNT_WRITE_HOLD;
 			smp_mb();
 			if (mnt_get_writers(mnt) > 0) {
@@ -528,7 +537,8 @@ int sb_prepare_remount_readonly(struct super_block *sb)
 		err = -EBUSY;
 
 	if (!err) {
-		sb->s_readonly_remount = 1;
+		sb->s_readonly_remount = all_mounts ? REMOUNT_WRITEHOLD_STRICT :
+					REMOUNT_WRITEHOLD_BLOCKED;
 		smp_wmb();
 	}
 	list_for_each_entry(mnt, &sb->s_mounts, mnt_instance) {
@@ -539,6 +549,72 @@ int sb_prepare_remount_readonly(struct super_block *sb)
 
 	return err;
 }
+
+int sb_prepare_remount_readonly(struct super_block *sb)
+{
+	return sb_prepare_remount_writehold(sb, false);
+}
+
+/*
+ * A filesystem may need temporary RW internally during an ordinary RO->RW
+ * remount before it can accept userspace writes. Establish the same mount
+ * write-hold ordering as a readonly remount, but check every alias, even
+ * MNT_READONLY mounts: a prior forced RO may have left writer references.
+ *
+ * Caller is the ->remount_fs callback, with exclusive s_umount. This does
+ * not change MS_RDONLY. On success do_remount_sb2() owns clearing the
+ * transition flag on callback return. If the callback temporarily clears
+ * MS_RDONLY and then fails, it must first restore MS_RDONLY and order that
+ * store before returning. Not a freeze of internal filesystem operations;
+ * the filesystem must separately quiesce its own workers.
+ */
+int sb_prepare_remount_rw(struct super_block *sb)
+{
+	lockdep_assert_held(&sb->s_umount);
+	if (WARN_ON_ONCE(down_read_trylock(&sb->s_umount))) {
+		up_read(&sb->s_umount);
+		return -EINVAL;
+	}
+	if (!(sb->s_flags & MS_RDONLY) || !(sb->s_flags & MS_BORN) ||
+			!sb->s_root)
+		return -EINVAL;
+	if (sb->s_readonly_remount || sb->s_writers.frozen != SB_UNFROZEN)
+		return -EBUSY;
+
+	return sb_prepare_remount_writehold(sb, true);
+}
+EXPORT_SYMBOL_GPL(sb_prepare_remount_rw);
+
+/*
+ * The VFS sets s_readonly_remount even on a forced RO transition, without
+ * checking open writers in that case. A filesystem that must finish an
+ * ordinary clean stop before losing RW must verify the actual writer
+ * exclusion, not infer it from that flag. Keep the existing transition
+ * flag intact on return; do_remount_sb2() still owns clearing it.
+ */
+int sb_recheck_remount_ro(struct super_block *sb)
+{
+	lockdep_assert_held(&sb->s_umount);
+	if (WARN_ON_ONCE(down_read_trylock(&sb->s_umount))) {
+		up_read(&sb->s_umount);
+		return -EINVAL;
+	}
+	if ((sb->s_flags & MS_RDONLY) || !(sb->s_flags & MS_BORN) ||
+			!sb->s_root)
+		return -EINVAL;
+	if (!sb->s_readonly_remount || sb->s_writers.frozen != SB_UNFROZEN)
+		return -EBUSY;
+
+	/* A previous strict scan already excluded every admitted mount
+	 * writer, and the same superblock gate is still held by this
+	 * s_umount owner. A new alias cannot admit a writer either.
+	 * Do not count transient pre-admission writer references again. */
+	if (sb->s_readonly_remount == REMOUNT_WRITEHOLD_STRICT)
+		return atomic_long_read(&sb->s_remove_count) ? -EBUSY : 0;
+
+	return sb_prepare_remount_writehold(sb, true);
+}
+EXPORT_SYMBOL_GPL(sb_recheck_remount_ro);
 
 static void free_vfsmnt(struct mount *mnt)
 {

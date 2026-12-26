@@ -4,7 +4,7 @@
  *             https://www.huawei.com/
  */
 #include "zdata.h"
-#include "compress.h"
+#include "deflate.h"
 #include <linux/prefetch.h>
 
 #include <trace/events/erofs.h>
@@ -241,6 +241,7 @@ static struct workqueue_struct *z_erofs_workqueue __read_mostly;
 void z_erofs_exit_zip_subsystem(void)
 {
 	destroy_workqueue(z_erofs_workqueue);
+	z_erofs_deflate_context_exit();
 	/* Wait for the existing RCU pcluster-free callbacks before slab teardown. */
 	rcu_barrier();
 	z_erofs_destroy_pcluster_pool();
@@ -269,6 +270,8 @@ int __init z_erofs_init_zip_subsystem(void)
 	err = z_erofs_init_workqueue();
 	if (err)
 		z_erofs_destroy_pcluster_pool();
+	else
+		z_erofs_deflate_context_init();
 	return err;
 }
 
@@ -496,7 +499,8 @@ static int z_erofs_attach_page(struct z_erofs_collector *clt,
 	int ret;
 
 	/* give priority for inplaceio */
-	if (clt->pcl->pclusterpages == 1 &&
+	if (clt->pcl->algorithmformat != Z_EROFS_COMPRESSION_DEFLATE_RUNTIME &&
+	    clt->pcl->pclusterpages == 1 &&
 	    clt->mode >= COLLECT_PRIMARY_FOLLOWED &&
 	    type == Z_EROFS_PAGE_TYPE_EXCLUSIVE &&
 	    z_erofs_try_inplace_io(clt, page))
@@ -848,9 +852,14 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 	BUILD_BUG_ON((u64)Z_EROFS_VMAP_GLOBAL_PAGES * PAGE_SIZE >
 		     (UINT_MAX >> Z_EROFS_PCLUSTER_LENGTH_BIT));
 
-	/* Keep admission of the current LZ4 and literal profiles unchanged. */
+	/* Runtime IDs must agree with the selected superblock codec. */
 	if (map->m_algorithmformat != ((map->m_flags & EROFS_MAP_ZIPPED) ?
-		Z_EROFS_COMPRESSION_LZ4 : Z_EROFS_COMPRESSION_SHIFTED))
+	    (erofs_sb_is_deflate(EROFS_I_SB(inode)) ?
+	     Z_EROFS_COMPRESSION_DEFLATE_RUNTIME : Z_EROFS_COMPRESSION_LZ4) :
+	    Z_EROFS_COMPRESSION_SHIFTED))
+		return -EOPNOTSUPP;
+	if (erofs_sb_is_deflate(EROFS_I_SB(inode)) &&
+	    ((map->m_flags & EROFS_MAP_META) || map->m_plen != PAGE_SIZE))
 		return -EOPNOTSUPP;
 
 	if (!map->m_llen || map->m_llen > maxbytes - pageofs) {
@@ -1131,12 +1140,16 @@ static int z_erofs_decompress_pcluster(struct super_block *sb,
 	enum z_erofs_page_type page_type;
 	bool overlapped, partial;
 	struct z_erofs_collection *cl;
+	struct z_erofs_deflate_ctx *deflate = NULL;
 	int err;
 
 	might_sleep();
 	cl = z_erofs_primarycollection(pcl);
 	DBG_BUGON(!READ_ONCE(cl->nr_pages));
 
+	/* Acquire the private stream before either collection or pagemap lock. */
+	if (pcl->algorithmformat == Z_EROFS_COMPRESSION_DEFLATE_RUNTIME)
+		deflate = z_erofs_deflate_context_get();
 	mutex_lock(&cl->lock);
 	nr_pages = cl->nr_pages;
 	/* All collected relative page indices were validated before attachment. */
@@ -1282,9 +1295,10 @@ decode_ready:
 					.alg = pcl->algorithmformat,
 					.inplace_io = overlapped,
 					.partial_decoding = partial
-				 }, pagepool);
+				 }, pagepool, deflate);
 
 out:
+	z_erofs_deflate_context_put(deflate);
 	/* Ordinary compressed pages are handled before ending output pages. */
 	for (i = 0; !pcl->metadata_input && i < pcl->pclusterpages; ++i) {
 		page = compressed_pages[i];

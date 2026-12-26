@@ -190,6 +190,9 @@ static void put_crypt_info(struct fscrypt_info *ci)
 
 	crypto_free_ablkcipher(ci->ci_ctfm);
 	crypto_free_cipher(ci->ci_essiv_tfm);
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+	fscrypt_put_master_key(ci);
+#endif
 	kmem_cache_free(fscrypt_info_cachep, ci);
 }
 
@@ -268,6 +271,10 @@ int fscrypt_get_encryption_info(struct inode *inode)
 	int keysize;
 	u8 *raw_key = NULL;
 	int res;
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+	struct key *master_key = NULL;
+	struct fscrypt_master_key *mk;
+#endif
 
 	if (inode->i_crypt_info)
 		return 0;
@@ -306,6 +313,12 @@ int fscrypt_get_encryption_info(struct inode *inode)
 	crypt_info->ci_filename_mode = ctx.filenames_encryption_mode;
 	crypt_info->ci_ctfm = NULL;
 	crypt_info->ci_essiv_tfm = NULL;
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+	crypt_info->ci_master_key_owner = NULL;
+	INIT_LIST_HEAD(&crypt_info->ci_master_key_link);
+	crypt_info->ci_inode = inode;
+	crypt_info->ci_eviction_epoch = 0;
+#endif
 	memcpy(crypt_info->ci_master_key, ctx.master_key_descriptor,
 				sizeof(crypt_info->ci_master_key));
 
@@ -322,6 +335,28 @@ int fscrypt_get_encryption_info(struct inode *inode)
 	if (!raw_key)
 		goto out;
 
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+	master_key = fscrypt_find_master_key(inode->i_sb,
+					    ctx.master_key_descriptor);
+	if (!IS_ERR(master_key)) {
+		mk = master_key->payload.data;
+		down_read(&mk->mk_secret_sem);
+		if (mk->mk_secret.size < keysize ||
+		    mk->mk_secret.size > FS_MAX_KEY_SIZE ||
+		    mk->mk_secret.size % AES_BLOCK_SIZE) {
+			res = -ENOKEY;
+			goto out;
+		}
+		res = derive_key_aes(ctx.nonce, &mk->mk_secret, raw_key);
+		if (res)
+			goto out;
+		goto derived;
+	}
+	res = PTR_ERR(master_key);
+	master_key = NULL;
+	if (res != -ENOKEY)
+		goto out;
+#endif
 	res = validate_user_key(crypt_info, &ctx, raw_key, FS_KEY_DESC_PREFIX,
 				keysize);
 	if (res && inode->i_sb->s_cop->key_prefix) {
@@ -336,6 +371,9 @@ int fscrypt_get_encryption_info(struct inode *inode)
 	} else if (res) {
 		goto out;
 	}
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+derived:
+#endif
 	ctfm = crypto_alloc_ablkcipher(cipher_str, 0, 0);
 	if (!ctfm || IS_ERR(ctfm)) {
 		res = ctfm ? PTR_ERR(ctfm) : -ENOMEM;
@@ -363,9 +401,21 @@ int fscrypt_get_encryption_info(struct inode *inode)
 			goto out;
 		}
 	}
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+	if (master_key) {
+		if (fscrypt_publish_master_key(inode, crypt_info, master_key))
+			crypt_info = NULL;
+	} else
+#endif
 	if (cmpxchg(&inode->i_crypt_info, NULL, crypt_info) == NULL)
 		crypt_info = NULL;
 out:
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+	if (master_key) {
+		up_read(&mk->mk_secret_sem);
+		key_put(master_key);
+	}
+#endif
 	if (res == -ENOKEY)
 		res = 0;
 	put_crypt_info(crypt_info);
@@ -390,3 +440,28 @@ void fscrypt_put_encryption_info(struct inode *inode, struct fscrypt_info *ci)
 	put_crypt_info(ci);
 }
 EXPORT_SYMBOL(fscrypt_put_encryption_info);
+
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+/*
+ * Last-reference drop_inode query.  The caller holds inode->i_lock and
+ * must not be in a filesystem-specific early-detach/writeback path.
+ * This is advisory only: removal also explicitly visits the owner's
+ * decrypted inode list and reports anything still in use.
+ */
+int fscrypt_drop_inode(struct inode *inode)
+{
+	struct fscrypt_info *ci = READ_ONCE(inode->i_crypt_info);
+	struct fscrypt_master_key *mk;
+
+	if (!ci || !ci->ci_master_key_owner)
+		return 0;
+	mk = ci->ci_master_key_owner->payload.data;
+
+	/* Leave dirty inodes to ordinary writeback before eviction. */
+	if (inode->i_state & I_DIRTY)
+		return 0;
+
+	return !READ_ONCE(mk->mk_secret.size);
+}
+EXPORT_SYMBOL_GPL(fscrypt_drop_inode);
+#endif

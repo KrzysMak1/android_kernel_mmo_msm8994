@@ -16,3 +16,12 @@ config FS_ENCRYPTION
 	  feature is similar to ecryptfs, but it is more memory
 	  efficient since it avoids caching the encrypted and
 	  decrypted pages in the page cache.
+
+config FS_ENCRYPTION_MASTER_KEY_OWNER
+	bool "Filesystem-level v1 encryption master-key owner"
+	depends on FS_ENCRYPTION=y && KEYS=y
+	default n
+	help
+	  Build the private filesystem master-key owner and v1 lookup lifecycle.
+	  This does not add any userspace key management ioctls. Existing v1
+	  process-keyring lookup remains available when no filesystem key exists.

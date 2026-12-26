@@ -24,3 +24,8 @@ obj-$(CONFIG_SYSCTL) += sysctl.o
 #
 obj-$(CONFIG_TRUSTED_KEYS) += trusted.o
 obj-$(CONFIG_ENCRYPTED_KEYS) += encrypted-keys/
+
+obj-$(CONFIG_SYSTEM_BLACKLIST_KEYRING) += system_blacklist.o
+ifneq ($(CONFIG_SYSTEM_BLACKLIST_HASH_LIST),"")
+CFLAGS_system_blacklist.o += -DSYSTEM_BLACKLIST_HAVE_HASH_LIST -I$(srctree)
+endif

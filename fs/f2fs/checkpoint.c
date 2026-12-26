@@ -258,7 +258,9 @@ static int f2fs_write_meta_page(struct page *page,
 		goto redirty_out;
 	if (wbc->for_reclaim && page->index < GET_SUM_BLOCK(sbi, 0))
 		goto redirty_out;
-	if (unlikely(f2fs_cp_error(sbi)))
+	if (unlikely(f2fs_cp_error(sbi) || f2fs_hidden_selected_no_write(sbi)))
+		goto redirty_out;
+	if (!f2fs_hidden_terminal_write_begin(sbi, wbc->for_reclaim))
 		goto redirty_out;
 
 	write_meta_page(sbi, page);
@@ -273,6 +275,7 @@ static int f2fs_write_meta_page(struct page *page,
 	if (unlikely(f2fs_cp_error(sbi)))
 		f2fs_submit_merged_write(sbi, META);
 
+	f2fs_hidden_terminal_write_end(sbi);
 	return 0;
 
 redirty_out:
@@ -286,7 +289,8 @@ static int f2fs_write_meta_pages(struct address_space *mapping,
 	struct f2fs_sb_info *sbi = F2FS_M_SB(mapping);
 	long diff, written;
 
-	if (unlikely(is_sbi_flag_set(sbi, SBI_POR_DOING)))
+	if (unlikely(is_sbi_flag_set(sbi, SBI_POR_DOING) ||
+			f2fs_hidden_selected_no_write(sbi)))
 		goto skip_write;
 
 	/* collect a number of dirty meta pages and write together */
@@ -576,6 +580,14 @@ static int recover_orphan_inode(struct f2fs_sb_info *sbi, nid_t ino)
 		return PTR_ERR(inode);
 	}
 
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		err = f2fs_initialize_dquot(inode);
+		if (err) {
+			iput(inode);
+			set_sbi_flag(sbi, SBI_NEED_FSCK);
+			return err;
+		}
+	}
 	clear_nlink(inode);
 
 	/* truncate all the data during iput */
@@ -684,6 +696,314 @@ static void write_orphan_inodes(struct f2fs_sb_info *sbi, block_t start_blk)
 		f2fs_put_page(page, 1);
 	}
 }
+
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CRC_CHECKPOINT
+/* This unpublished owner has no independent reader or writer. Require
+ * an actual cache eviction before the fresh checked metadata read.
+ * Neither dirty cache invalidation nor a cached CRC comparison proves
+ * that the new checkpoint reached its committed media address. */
+static struct page *f2fs_read_quiet_checkpoint_page(struct f2fs_sb_info *sbi,
+						block_t blkaddr, bool is_meta)
+{
+	struct address_space *mapping = META_MAPPING(sbi);
+	struct page *page;
+	int ret;
+
+	ret = invalidate_inode_pages2_range(mapping, blkaddr, blkaddr);
+	if (ret)
+		return ERR_PTR(ret);
+	page = find_get_page(mapping, blkaddr);
+	if (page) {
+		put_page(page);
+		return ERR_PTR(-EBUSY);
+	}
+	page = f2fs_get_summary_page(sbi, blkaddr, is_meta);
+	if (!IS_ERR(page) && (PageDirty(page) || PageWriteback(page))) {
+		f2fs_put_page(page, 1);
+		return ERR_PTR(-EBUSY);
+	}
+	return page;
+}
+
+static int f2fs_verify_quiet_checkpoint_block(struct f2fs_sb_info *sbi,
+						block_t blkaddr, unsigned int offset)
+{
+	struct f2fs_checkpoint *ckpt = F2FS_CKPT(sbi), *disk;
+	struct page *page;
+	int ret = 0;
+
+	page = f2fs_read_quiet_checkpoint_page(sbi, blkaddr, true);
+	if (IS_ERR(page))
+		return PTR_ERR(page);
+	disk = page_address(page);
+	if (memcmp(disk, ckpt, F2FS_BLKSIZE) ||
+	    !f2fs_crc_valid(sbi, cur_cp_crc(ckpt), disk, offset))
+		ret = -EIO;
+	f2fs_put_page(page, 1);
+	return ret;
+}
+
+/* The committed header was freshly verified, including the NAT bitmap.
+ * Select the actual HOT_DATA journal in the same committed pack, not the
+ * in-memory current summary. For each held inode, resolve the real
+ * journal/NAT owner and read its physical inode from storage. This is
+ * identity/readback evidence, not a full checkpoint or filesystem audit.
+ */
+static int f2fs_verify_quiet_checkpoint_inodes(struct f2fs_sb_info *sbi,
+			struct inode *root, struct inode * const *held,
+			unsigned int blocks, unsigned int checksum_offset)
+{
+	struct f2fs_nm_info *nm_i = NM_I(sbi);
+	struct f2fs_checkpoint *ckpt = F2FS_CKPT(sbi);
+	struct f2fs_journal *journal;
+	struct f2fs_nat_entry entries[3];
+	struct inode *inodes[3];
+	bool found[3] = { false, false, false };
+	unsigned int sum_offset, data_blocks, nat_offset;
+	block_t sum_addr;
+	u64 nat_end;
+	struct page *page;
+	int i, j, ret;
+
+	lockdep_assert_held(&sbi->cp_mutex);
+	if (!root || !held || !held[USRQUOTA] || !held[GRPQUOTA] ||
+	    held[PRJQUOTA] || root->i_sb != sbi->sb ||
+	    root->i_ino != F2FS_ROOT_INO(sbi) || !S_ISDIR(root->i_mode) ||
+	    !root->i_nlink || !nm_i || !nm_i->nat_bitmap || nm_i->dirty_nat_cnt)
+		return -EINVAL;
+	inodes[0] = root;
+	inodes[1] = held[USRQUOTA];
+	inodes[2] = held[GRPQUOTA];
+	for (i = 1; i < ARRAY_SIZE(inodes); i++) {
+		struct inode *inode = inodes[i];
+		int type = i == 1 ? USRQUOTA : GRPQUOTA;
+
+		if (inode->i_sb != sbi->sb ||
+		    inode->i_ino != sbi->hidden_quota_nid[type] ||
+		    !S_ISREG(inode->i_mode) || !IS_NOQUOTA(inode) ||
+		    !IS_IMMUTABLE(inode) || inode->i_nlink != 1)
+			return -EINVAL;
+	}
+	for (i = 0; i < ARRAY_SIZE(inodes); i++) {
+		if (check_nid_range(sbi, inodes[i]->i_ino))
+			return -EINVAL;
+		for (j = 0; j < i; j++)
+			if (inodes[i]->i_ino == inodes[j]->i_ino)
+				return -EINVAL;
+	}
+
+	/* With or without CP payload the NAT bitmap is in the first block.
+	 * The exact bytes there have already been compared to media and CRC
+	 * checked. Do not select a NAT address using unverified bitmap data.
+	 */
+	nat_offset = offsetof(struct f2fs_checkpoint, sit_nat_version_bitmap);
+	if (!__cp_payload(sbi)) {
+		if (__bitmap_size(sbi, SIT_BITMAP) > checksum_offset - nat_offset)
+			return -EINVAL;
+		nat_offset += __bitmap_size(sbi, SIT_BITMAP);
+	}
+	if (nm_i->bitmap_size != __bitmap_size(sbi, NAT_BITMAP) ||
+	    nat_offset > checksum_offset ||
+	    nm_i->bitmap_size > checksum_offset - nat_offset ||
+	    memcmp(nm_i->nat_bitmap, __bitmap_ptr(sbi, NAT_BITMAP), nm_i->bitmap_size))
+		return -EIO;
+	nat_end = (u64)nm_i->nat_blkaddr + (u64)nm_i->nat_blocks * 2;
+	if (nm_i->nat_blkaddr != le32_to_cpu(sbi->raw_super->nat_blkaddr) ||
+	    nat_end != le32_to_cpu(sbi->raw_super->ssa_blkaddr))
+		return -EINVAL;
+
+	sum_offset = le32_to_cpu(ckpt->cp_pack_start_sum);
+	/* CP_UMOUNT was verified and no orphan block is admitted. */
+	if (sum_offset != 1 + __cp_payload(sbi) ||
+	    sum_offset >= blocks || blocks - sum_offset <= NR_CURSEG_NODE_TYPE + 1)
+		return -EINVAL;
+	data_blocks = blocks - sum_offset - NR_CURSEG_NODE_TYPE - 1;
+	if (is_set_ckpt_flags(sbi, CP_COMPACT_SUM_FLAG)) {
+		if (!data_blocks || data_blocks >= NR_CURSEG_DATA_TYPE)
+			return -EINVAL;
+		sum_addr = start_sum_block(sbi);
+	} else {
+		if (data_blocks != NR_CURSEG_DATA_TYPE)
+			return -EINVAL;
+		sum_addr = sum_blk_addr(sbi, NR_CURSEG_TYPE, CURSEG_HOT_DATA);
+	}
+	if (sum_addr != start_sum_block(sbi) ||
+	    !is_valid_blkaddr(sbi, sum_addr, META_CP))
+		return -EINVAL;
+	page = f2fs_read_quiet_checkpoint_page(sbi, sum_addr, true);
+	if (IS_ERR(page))
+		return PTR_ERR(page);
+	if (is_set_ckpt_flags(sbi, CP_COMPACT_SUM_FLAG)) {
+		journal = page_address(page);
+	} else {
+		struct f2fs_summary_block *sum = page_address(page);
+
+		if (GET_SUM_TYPE((&sum->footer)) != SUM_TYPE_DATA) {
+			ret = -EIO;
+			goto out_summary;
+		}
+		journal = &sum->journal;
+	}
+	ret = -EIO;
+	if (nats_in_cursum(journal) > NAT_JOURNAL_ENTRIES)
+		goto out_summary;
+	for (i = 0; i < nats_in_cursum(journal); i++) {
+		for (j = 0; j < ARRAY_SIZE(inodes); j++) {
+			if (le32_to_cpu(nid_in_journal(journal, i)) != inodes[j]->i_ino)
+				continue;
+			if (found[j])
+				goto out_summary;
+			entries[j] = nat_in_journal(journal, i);
+			found[j] = true;
+		}
+	}
+	ret = 0;
+out_summary:
+	f2fs_put_page(page, 1);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < ARRAY_SIZE(inodes); i++) {
+		struct inode *inode = inodes[i];
+		nid_t nid = inode->i_ino;
+		struct node_info live = { .nid = nid };
+		struct f2fs_inode *ri;
+		block_t addr;
+		struct page *cached;
+		unsigned int block_off = NAT_BLOCK_OFFSET(nid);
+
+		if (!found[i]) {
+			pgoff_t index;
+
+			if (block_off >= nm_i->nat_blocks ||
+			    block_off / BITS_PER_BYTE >= nm_i->bitmap_size)
+				return -EINVAL;
+			index = current_nat_addr(sbi, nid);
+			if (index < nm_i->nat_blkaddr || index >= nat_end)
+				return -EINVAL;
+			page = f2fs_read_quiet_checkpoint_page(sbi, index, true);
+			if (IS_ERR(page))
+				return PTR_ERR(page);
+			entries[i] = ((struct f2fs_nat_block *)page_address(page))->
+					entries[nid - START_NID(nid)];
+			f2fs_put_page(page, 1);
+		}
+		addr = le32_to_cpu(entries[i].block_addr);
+		if (le32_to_cpu(entries[i].ino) != nid ||
+		    !is_valid_blkaddr(sbi, addr, META_POR))
+			return -EIO;
+		get_node_info(sbi, nid, &live);
+		if (f2fs_cp_error(sbi) || live.ino != nid || live.blk_addr != addr ||
+		    live.version != entries[i].version)
+			return -EIO;
+		/* Read the physical node through a freshly invalidated META page;
+		 * the live NODE mapping is independent of that media read. */
+		page = f2fs_read_quiet_checkpoint_page(sbi, addr, false);
+		if (IS_ERR(page))
+			return PTR_ERR(page);
+		ri = F2FS_INODE(page);
+		ret = -EIO;
+		if (!IS_INODE(page) || ofs_of_node(page) || nid_of_node(page) != nid ||
+		    le16_to_cpu(ri->i_mode) != inode->i_mode ||
+		    le32_to_cpu(ri->i_links) != inode->i_nlink ||
+		    le32_to_cpu(ri->i_uid) != i_uid_read(inode) ||
+		    le32_to_cpu(ri->i_gid) != i_gid_read(inode) ||
+		    le32_to_cpu(ri->i_generation) != inode->i_generation ||
+		    (i && !f2fs_valid_quiet_hidden_quota_node(sbi, nid, F2FS_NODE(page))) ||
+		    le64_to_cpu(ri->i_size) != i_size_read(inode) ||
+		    le64_to_cpu(ri->i_blocks) != SECTOR_TO_BLOCK(inode->i_blocks) + 1)
+			goto out_node;
+		/* A real extant NODE cache page offers an additional byte-level
+		 * comparison. A cache miss is ordinary reclaim: do not refill
+		 * from the same media and mislabel it independent evidence. */
+		cached = find_lock_page(NODE_MAPPING(sbi), nid);
+		if (cached) {
+			if (cached->mapping != NODE_MAPPING(sbi) || cached->index != nid ||
+			    PageDirty(cached) || PageWriteback(cached) || PageError(cached) ||
+			    (PageUptodate(cached) &&
+			     memcmp(F2FS_NODE(cached), F2FS_NODE(page), F2FS_BLKSIZE))) {
+				f2fs_put_page(cached, 1);
+				goto out_node;
+			}
+			f2fs_put_page(cached, 1);
+		}
+		ret = 0;
+	out_node:
+		f2fs_put_page(page, 1);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+int f2fs_verify_quiet_checkpoint_locked(struct f2fs_sb_info *sbi,
+					unsigned long long version, int old_pack,
+					struct inode *root, struct inode * const *held)
+{
+	struct super_block *sb = sbi->sb;
+	struct f2fs_checkpoint *ckpt = F2FS_CKPT(sbi);
+	unsigned int blocks, offset;
+	block_t start;
+	int ret;
+
+	lockdep_assert_held(&sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	lockdep_assert_held(&sbi->gc_mutex);
+	lockdep_assert_held(&sbi->cp_mutex);
+
+	if (!is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) ||
+	    f2fs_hidden_quota_provider_mask(sbi) != F2FS_HIDDEN_QUOTA_MASK ||
+	    sbi->hidden_mount_phase != F2FS_HIDDEN_MOUNT_INITIAL_CP ||
+	    !f2fs_hidden_quota_owner_all_active(sbi) ||
+	    sb->s_root || (sb->s_flags & (MS_BORN | MS_ACTIVE | MS_RDONLY)) ||
+	    is_sbi_flag_set(sbi, SBI_POR_DOING) ||
+	    (old_pack != 1 && old_pack != 2) ||
+	    sbi->cur_cp_pack != 3 - old_pack ||
+	    cur_cp_version(ckpt) != version + 1 ||
+	    !is_set_ckpt_flags(sbi, CP_UMOUNT_FLAG) ||
+	    !is_set_ckpt_flags(sbi, CP_CRC_RECOVERY_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_NOCRC_RECOVERY_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_FASTBOOT_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_ORPHAN_PRESENT_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG) ||
+	    is_set_ckpt_flags(sbi, CP_FSCK_FLAG) || f2fs_cp_error(sbi) ||
+	    is_sbi_flag_set(sbi, SBI_NEED_FSCK) ||
+	    is_sbi_flag_set(sbi, SBI_IS_DIRTY) ||
+	    is_sbi_flag_set(sbi, SBI_NEED_CP) ||
+	    is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) ||
+	    f2fs_hidden_quota_cp_pending(sbi))
+		return -EIO;
+
+	f2fs_wait_bio_lifetime(sbi);
+	if (f2fs_cp_error(sbi) || !f2fs_hidden_por_cache_clean(sbi))
+		return -EIO;
+	offset = le32_to_cpu(ckpt->checksum_offset);
+	blocks = le32_to_cpu(ckpt->cp_pack_total_block_count);
+	if (sbi->blocksize != F2FS_BLKSIZE ||
+	    offset < offsetof(struct f2fs_checkpoint, sit_nat_version_bitmap) ||
+	    offset > F2FS_BLKSIZE - sizeof(__le32) ||
+	    blocks < F2FS_CP_PACKS || blocks > sbi->blocks_per_seg)
+		return -EIO;
+
+	start = __start_cp_addr(sbi);
+	ret = f2fs_verify_quiet_checkpoint_block(sbi, start, offset);
+	if (!ret)
+		ret = f2fs_verify_quiet_checkpoint_block(sbi, start + blocks - 1,
+							offset);
+	if (!ret)
+		ret = f2fs_verify_quiet_checkpoint_inodes(sbi, root, held, blocks, offset);
+	f2fs_wait_bio_lifetime(sbi);
+	if (!ret && (f2fs_cp_error(sbi) || !f2fs_hidden_por_cache_clean(sbi)))
+		ret = -EIO;
+	/* These MAIN physical read pages are temporary, like the earlier POR
+	 * scan. No stale physical alias survives publication. Cancellation
+	 * owns the dying cache if a real read or ownership check failed. */
+	if (!ret)
+		truncate_inode_pages_range(META_MAPPING(sbi),
+			(loff_t)MAIN_BLKADDR(sbi) << PAGE_SHIFT, -1);
+	return ret;
+}
+#endif
 
 static int get_checkpoint_version(struct f2fs_sb_info *sbi, block_t cp_addr,
 		struct f2fs_checkpoint **cp_block, struct page **cp_page,
@@ -986,10 +1306,56 @@ static void __prepare_cp_block(struct f2fs_sb_info *sbi)
 	ckpt->next_free_nid = cpu_to_le32(last_nid);
 }
 
+#ifdef CONFIG_QUOTA
+#define DEFAULT_RETRY_QUOTA_FLUSH_COUNT	8
+
+enum hidden_quota_flush_state {
+	QUOTA_FLUSH_IDLE,
+	QUOTA_FLUSH_PENDING,
+	QUOTA_FLUSH_OWNER_BUSY,
+};
+
+/* Only the checkpoint tries this writer; quota I/O callbacks take reads. */
+static enum hidden_quota_flush_state need_flush_hidden_quota(
+				struct f2fs_sb_info *sbi, bool consume,
+				bool retry_marker)
+{
+	bool pending = false;
+
+	if (!f2fs_hidden_quota_cp_enabled(sbi) ||
+			is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) ||
+			is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR))
+		return QUOTA_FLUSH_IDLE;
+	if (!down_write_trylock(&sbi->hidden_quota_sem))
+		return QUOTA_FLUSH_OWNER_BUSY;
+
+	if (!is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) &&
+			!is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR)) {
+		if (consume)
+			pending = test_and_clear_bit(SBI_QUOTA_NEED_FLUSH,
+							&sbi->s_flag);
+		else
+			pending = is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH);
+		pending |= atomic_read(&sbi->hidden_quota_dirty_pages) != 0;
+		pending |= retry_marker && f2fs_hidden_quota_retry_marker(sbi);
+	}
+	up_write(&sbi->hidden_quota_sem);
+	return pending ? QUOTA_FLUSH_PENDING : QUOTA_FLUSH_IDLE;
+}
+#endif
+
 /*
  * Freeze all the FS-operations for checkpoint.
+ * Hidden quota checkpoints already own s_umount for the whole operation.
  */
+#ifdef CONFIG_QUOTA
+static int block_operations(struct f2fs_sb_info *sbi, bool *quota_cp,
+						bool *quota_synced,
+						bool *quota_held,
+						bool *retry_owner)
+#else
 static int block_operations(struct f2fs_sb_info *sbi)
+#endif
 {
 	struct writeback_control wbc = {
 		.sync_mode = WB_SYNC_ALL,
@@ -998,11 +1364,52 @@ static int block_operations(struct f2fs_sb_info *sbi)
 	};
 	struct blk_plug plug;
 	int err = 0;
+#ifdef CONFIG_QUOTA
+	int quota_retries = 0;
+	bool skip_set_here = false;
+	enum hidden_quota_flush_state quota_state;
+#endif
 
 	blk_start_plug(&plug);
 
-retry_flush_dents:
+retry_flush_quotas:
 	f2fs_lock_all(sbi);
+#ifdef CONFIG_QUOTA
+	quota_state = need_flush_hidden_quota(sbi, true, !*quota_synced);
+	if (quota_state == QUOTA_FLUSH_OWNER_BUSY) {
+		f2fs_unlock_all(sbi);
+		goto owner_busy;
+	}
+	if (quota_state == QUOTA_FLUSH_PENDING) {
+		int ret;
+
+		*quota_cp = true;
+		if (++quota_retries > DEFAULT_RETRY_QUOTA_FLUSH_COUNT) {
+			set_sbi_flag(sbi, SBI_QUOTA_SKIP_FLUSH);
+			skip_set_here = true;
+			f2fs_hidden_quota_mark_pending(sbi);
+			goto retry_flush_dents;
+		}
+
+		f2fs_unlock_all(sbi);
+		*quota_synced = false;
+		ret = f2fs_sync_hidden_quota_locked(sbi, -1);
+		if (!ret)
+			*quota_synced = true;
+		else {
+			f2fs_hidden_quota_mark_pending(sbi);
+			if (ret != -EAGAIN && ret != -ESRCH)
+				f2fs_hidden_quota_mark_repair(sbi);
+		}
+		if (f2fs_cp_error(sbi)) {
+			err = -EIO;
+			goto out;
+		}
+		cond_resched();
+		goto retry_flush_quotas;
+	}
+retry_flush_dents:
+#endif
 	/* write all the dirty dentry pages */
 	if (get_pages(sbi, F2FS_DIRTY_DENTS)) {
 		f2fs_unlock_all(sbi);
@@ -1010,7 +1417,7 @@ retry_flush_dents:
 		if (err)
 			goto out;
 		cond_resched();
-		goto retry_flush_dents;
+		goto retry_flush_quotas;
 	}
 
 	/*
@@ -1019,6 +1426,16 @@ retry_flush_dents:
 	 */
 	down_write(&sbi->node_change);
 
+#ifdef CONFIG_QUOTA
+	quota_state = need_flush_hidden_quota(sbi, false, !*quota_synced);
+	if (quota_state != QUOTA_FLUSH_IDLE) {
+		up_write(&sbi->node_change);
+		f2fs_unlock_all(sbi);
+		if (quota_state == QUOTA_FLUSH_OWNER_BUSY)
+			goto owner_busy;
+		goto retry_flush_quotas;
+	}
+#endif
 	if (get_pages(sbi, F2FS_DIRTY_IMETA)) {
 		up_write(&sbi->node_change);
 		f2fs_unlock_all(sbi);
@@ -1026,12 +1443,23 @@ retry_flush_dents:
 		if (err)
 			goto out;
 		cond_resched();
-		goto retry_flush_dents;
+		goto retry_flush_quotas;
 	}
 
 retry_flush_nodes:
 	down_write(&sbi->node_write);
 
+#ifdef CONFIG_QUOTA
+	quota_state = need_flush_hidden_quota(sbi, false, !*quota_synced);
+	if (quota_state != QUOTA_FLUSH_IDLE) {
+		up_write(&sbi->node_write);
+		up_write(&sbi->node_change);
+		f2fs_unlock_all(sbi);
+		if (quota_state == QUOTA_FLUSH_OWNER_BUSY)
+			goto owner_busy;
+		goto retry_flush_quotas;
+	}
+#endif
 	if (get_pages(sbi, F2FS_DIRTY_NODES)) {
 		up_write(&sbi->node_write);
 		err = sync_node_pages(sbi, &wbc);
@@ -1044,19 +1472,70 @@ retry_flush_nodes:
 		goto retry_flush_nodes;
 	}
 
+#ifdef CONFIG_QUOTA
+	/*
+	 * Keep the actual provider callbacks frozen until the checkpoint pack
+	 * completes. Never block on this writer while holding CP or node locks.
+	 */
+	if (f2fs_hidden_quota_cp_enabled(sbi)) {
+		if (!down_write_trylock(&sbi->hidden_quota_sem)) {
+			up_write(&sbi->node_write);
+			up_write(&sbi->node_change);
+			f2fs_unlock_all(sbi);
+			goto owner_busy;
+		}
+		if (!is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH) &&
+				!is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) &&
+				(is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) ||
+				 atomic_read(&sbi->hidden_quota_dirty_pages) ||
+				 (!*quota_synced &&
+				  f2fs_hidden_quota_retry_marker(sbi)))) {
+			*quota_cp = true;
+			up_write(&sbi->hidden_quota_sem);
+			up_write(&sbi->node_write);
+			up_write(&sbi->node_change);
+			f2fs_unlock_all(sbi);
+			goto retry_flush_quotas;
+		}
+		*quota_held = true;
+	}
+#endif
 	/*
 	 * sbi->node_change is used only for AIO write_begin path which produces
 	 * dirty node blocks and some checkpoint values by block allocation.
 	 */
 	__prepare_cp_block(sbi);
 	up_write(&sbi->node_change);
+	goto out;
+#ifdef CONFIG_QUOTA
+owner_busy:
+	/* No FS/node locks remain held. Do not treat lock ownership as
+	 * dirty quota work or consume the real quota flush retry budget.
+	 * The caller sees this internal disposition separately from errors.
+	 */
+	*retry_owner = true;
+#endif
 out:
+#ifdef CONFIG_QUOTA
+	if ((err || *retry_owner) && skip_set_here) {
+		clear_sbi_flag(sbi, SBI_QUOTA_SKIP_FLUSH);
+		f2fs_hidden_quota_mark_pending(sbi);
+	}
+#endif
 	blk_finish_plug(&plug);
 	return err;
 }
 
+#ifdef CONFIG_QUOTA
+static void unblock_operations(struct f2fs_sb_info *sbi, bool quota_held)
+#else
 static void unblock_operations(struct f2fs_sb_info *sbi)
+#endif
 {
+#ifdef CONFIG_QUOTA
+	if (quota_held)
+		up_write(&sbi->hidden_quota_sem);
+#endif
 	up_write(&sbi->node_write);
 	f2fs_unlock_all(sbi);
 }
@@ -1076,7 +1555,12 @@ static void wait_on_all_pages_writeback(struct f2fs_sb_info *sbi)
 	finish_wait(&sbi->cp_wait, &wait);
 }
 
+#ifdef CONFIG_QUOTA
+static void update_ckpt_flags(struct f2fs_sb_info *sbi, struct cp_control *cpc,
+						bool quota_synced)
+#else
 static void update_ckpt_flags(struct f2fs_sb_info *sbi, struct cp_control *cpc)
+#endif
 {
 	unsigned long orphan_num = sbi->im[ORPHAN_INO].ino_num;
 	struct f2fs_checkpoint *ckpt = F2FS_CKPT(sbi);
@@ -1109,14 +1593,28 @@ static void update_ckpt_flags(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 
 	if (is_sbi_flag_set(sbi, SBI_NEED_FSCK))
 		__set_ckpt_flags(ckpt, CP_FSCK_FLAG);
+#ifdef CONFIG_QUOTA
+	f2fs_update_hidden_quota_repair(sbi, quota_synced);
+#endif
 
 	/* set this flag to activate crc|cp_ver for recovery */
 	__set_ckpt_flags(ckpt, CP_CRC_RECOVERY_FLAG);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	/* A real checkpoint from this selected owner now has CRC-tagged
+	 * node versions. Do not retain the formatter's NOCRC mode. */
+	if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED))
+		__clear_ckpt_flags(ckpt, CP_NOCRC_RECOVERY_FLAG);
+#endif
 
 	spin_unlock_irqrestore(&sbi->cp_lock, flags);
 }
 
+#ifdef CONFIG_QUOTA
+static int do_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc,
+						bool quota_synced)
+#else
 static int do_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
+#endif
 {
 	struct f2fs_checkpoint *ckpt = F2FS_CKPT(sbi);
 	struct f2fs_nm_info *nm_i = NM_I(sbi);
@@ -1183,7 +1681,11 @@ static int do_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 				orphan_blocks);
 
 	/* update ckpt flag for checkpoint */
+#ifdef CONFIG_QUOTA
+	update_ckpt_flags(sbi, cpc, quota_synced);
+#else
 	update_ckpt_flags(sbi, cpc);
+#endif
 
 	/* update SIT/NAT bitmap */
 	get_sit_bitmap(sbi, __bitmap_ptr(sbi, SIT_BITMAP));
@@ -1271,6 +1773,14 @@ static int do_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 	/* wait for previous submitted meta pages writeback */
 	wait_on_all_pages_writeback(sbi);
 
+#ifdef CONFIG_FS_VERITY
+	/* Raw migration borrows main-area pages from the meta mapping. */
+	if (f2fs_sb_has_crypto(sbi->sb) ||
+			F2FS_HAS_FEATURE(sbi->sb, F2FS_FEATURE_VERITY))
+		invalidate_mapping_pages(META_MAPPING(sbi), MAIN_BLKADDR(sbi),
+					 MAX_BLKADDR(sbi) - 1);
+#endif
+
 	release_ino_entry(sbi, false);
 
 	if (unlikely(f2fs_cp_error(sbi)))
@@ -1287,6 +1797,11 @@ static int do_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 	if (get_pages(sbi, F2FS_DIRTY_NODES) ||
 			get_pages(sbi, F2FS_DIRTY_IMETA))
 		set_sbi_flag(sbi, SBI_IS_DIRTY);
+#ifdef CONFIG_QUOTA
+	if (f2fs_hidden_quota_cp_enabled(sbi))
+		clear_sbi_flag(sbi, SBI_QUOTA_SKIP_FLUSH);
+	f2fs_redirty_hidden_quota(sbi);
+#endif
 
 	f2fs_bug_on(sbi, get_pages(sbi, F2FS_DIRTY_DENTS));
 
@@ -1296,15 +1811,58 @@ static int do_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 /*
  * We guarantee that this checkpoint procedure will not fail.
  */
+#ifdef CONFIG_QUOTA
+static int write_checkpoint_common(struct f2fs_sb_info *sbi,
+				struct cp_control *cpc, bool quota_locked)
+#else
 int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
+#endif
 {
 	struct f2fs_checkpoint *ckpt = F2FS_CKPT(sbi);
 	unsigned long long ckpt_ver;
 	int err = 0;
+#ifdef CONFIG_QUOTA
+	bool quota_cp, quota_synced, quota_held, retry_owner;
+	bool had_quota_marker;
+
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	bool owner_waited = false;
+
+retry_checkpoint:
+#endif
+	if (is_sbi_flag_set(sbi, SBI_QUOTA_TERMINAL_DETACH))
+		return -EIO;
+	if (f2fs_has_any_hidden_quota_identity(sbi) && !quota_locked)
+		return -EAGAIN;
+	quota_synced = quota_held = retry_owner = false;
+	err = 0;
+#endif
 
 	mutex_lock(&sbi->cp_mutex);
 
-	if (!is_sbi_flag_set(sbi, SBI_IS_DIRTY) &&
+#ifdef CONFIG_QUOTA
+	quota_cp = f2fs_hidden_quota_cp_pending(sbi);
+	had_quota_marker = is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	/* A restarted owner must not mistake a new real error for a
+	 * successful clean fast-path checkpoint.
+	 */
+	if (owner_waited && f2fs_cp_error(sbi)) {
+		err = -EIO;
+		goto out;
+	}
+	if (owner_waited && f2fs_readonly(sbi->sb)) {
+		err = -EROFS;
+		goto out;
+	}
+#endif
+#endif
+
+	if (
+#ifdef CONFIG_QUOTA
+		!quota_cp &&
+#endif
+		!is_sbi_flag_set(sbi, SBI_IS_DIRTY) &&
 		((cpc->reason & CP_FASTBOOT) || (cpc->reason & CP_SYNC) ||
 		((cpc->reason & CP_DISCARD) && !sbi->discard_blks)))
 		goto out;
@@ -1319,18 +1877,73 @@ int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 
 	trace_f2fs_write_checkpoint(sbi->sb, cpc->reason, "start block_ops");
 
+#ifdef CONFIG_QUOTA
+	err = block_operations(sbi, &quota_cp, &quota_synced, &quota_held,
+							 &retry_owner);
+#else
 	err = block_operations(sbi);
-	if (err)
+#endif
+#ifdef CONFIG_QUOTA
+	if (retry_owner) {
+		/* Preserve actual consumed quota work, not mere contention. */
+		if (quota_cp && f2fs_hidden_quota_cp_enabled(sbi))
+			f2fs_hidden_quota_mark_pending(sbi);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED) &&
+		    f2fs_hidden_quota_cp_enabled(sbi) && !f2fs_cp_error(sbi) &&
+		    !f2fs_readonly(sbi->sb)) {
+			/* The selected quota-file callbacks have no foreground
+			 * GC path. All CP and node locks, including the plug
+			 * and cp_mutex, must be released before rendezvous.
+			 * The actual caller owns s_umount and gc_mutex.
+			 */
+			lockdep_assert_held(&sbi->sb->s_umount);
+			lockdep_assert_held(&sbi->gc_mutex);
+			mutex_unlock(&sbi->cp_mutex);
+			down_write(&sbi->hidden_quota_sem);
+			up_write(&sbi->hidden_quota_sem);
+			owner_waited = true;
+			goto retry_checkpoint;
+		}
+#endif
+		if (f2fs_cp_error(sbi) ||
+		    is_sbi_flag_set(sbi, SBI_QUOTA_TERMINAL_DETACH))
+			err = -EIO;
+		else if (f2fs_readonly(sbi->sb))
+			err = -EROFS;
+		else
+			err = -EAGAIN;
 		goto out;
+	}
+#endif
+	if (err) {
+#ifdef CONFIG_QUOTA
+		/* A pre-flush may already have consumed NEED_FLUSH. */
+		if (quota_cp && f2fs_hidden_quota_cp_enabled(sbi))
+			f2fs_hidden_quota_mark_pending(sbi);
+#endif
+		goto out;
+	}
 
 	trace_f2fs_write_checkpoint(sbi->sb, cpc->reason, "finish block_ops");
 
 	f2fs_flush_merged_writes(sbi);
 
-	/* this is the case of multiple fstrims without any changes */
-	if (cpc->reason & CP_DISCARD) {
+#ifdef CONFIG_QUOTA
+	quota_cp |= f2fs_hidden_quota_cp_pending(sbi);
+#endif
+	/* Quota work must reach a real checkpoint pack, even for fstrim. */
+	if ((cpc->reason & CP_DISCARD)
+#ifdef CONFIG_QUOTA
+			&& !quota_cp
+#endif
+		) {
 		if (!exist_trim_candidates(sbi, cpc)) {
+#ifdef CONFIG_QUOTA
+			unblock_operations(sbi, quota_held);
+#else
 			unblock_operations(sbi);
+#endif
 			goto out;
 		}
 
@@ -1339,7 +1952,11 @@ int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 				prefree_segments(sbi) == 0) {
 			flush_sit_entries(sbi, cpc);
 			clear_prefree_segments(sbi, cpc);
+#ifdef CONFIG_QUOTA
+			unblock_operations(sbi, quota_held);
+#else
 			unblock_operations(sbi);
+#endif
 			goto out;
 		}
 	}
@@ -1357,13 +1974,30 @@ int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 	flush_sit_entries(sbi, cpc);
 
 	/* unlock all the fs_lock[] in do_checkpoint() */
+#ifdef CONFIG_QUOTA
+	err = do_checkpoint(sbi, cpc, quota_synced);
+#else
 	err = do_checkpoint(sbi, cpc);
-	if (err)
+#endif
+	if (err) {
+#ifdef CONFIG_QUOTA
+		/* Do not lose a previous marker on an uncommitted clear. */
+		if (had_quota_marker &&
+				!is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG))
+			set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG);
+		if (quota_cp && f2fs_hidden_quota_cp_enabled(sbi))
+			f2fs_hidden_quota_mark_pending(sbi);
+#endif
 		release_discard_addrs(sbi);
-	else
+	} else {
 		clear_prefree_segments(sbi, cpc);
+	}
 
+#ifdef CONFIG_QUOTA
+	unblock_operations(sbi, quota_held);
+#else
 	unblock_operations(sbi);
+#endif
 	stat_inc_cp_count(sbi->stat_info);
 
 	if (cpc->reason & CP_RECOVERY)
@@ -1377,6 +2011,31 @@ out:
 	mutex_unlock(&sbi->cp_mutex);
 	return err;
 }
+
+#ifdef CONFIG_QUOTA
+/* Known VFS/mount/recovery callers already hold s_umount. */
+int write_checkpoint_locked(struct f2fs_sb_info *sbi, struct cp_control *cpc)
+{
+	if (f2fs_has_any_hidden_quota_identity(sbi))
+		lockdep_assert_held(&sbi->sb->s_umount);
+	return write_checkpoint_common(sbi, cpc, true);
+}
+
+/* Direct filesystem callers cannot assume ownership of s_umount. */
+int write_checkpoint(struct f2fs_sb_info *sbi, struct cp_control *cpc)
+{
+	if (f2fs_has_any_hidden_quota_identity(sbi)) {
+		int ret;
+
+		if (!down_read_trylock(&sbi->sb->s_umount))
+			return -EAGAIN;
+		ret = write_checkpoint_locked(sbi, cpc);
+		up_read(&sbi->sb->s_umount);
+		return ret;
+	}
+	return write_checkpoint_common(sbi, cpc, false);
+}
+#endif
 
 void init_ino_entry_info(struct f2fs_sb_info *sbi)
 {

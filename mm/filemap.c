@@ -33,6 +33,9 @@
 #include <linux/hardirq.h> /* for BUG_ON(!in_atomic()) only */
 #include <linux/memcontrol.h>
 #include <linux/cleancache.h>
+#ifdef CONFIG_FS_VERITY
+#include <linux/fsverity.h>
+#endif
 #include "internal.h"
 
 #define CREATE_TRACE_POINTS
@@ -1137,6 +1140,23 @@ static void shrink_readahead_size_eio(struct file *filp,
  * This is really ugly. But the goto's actually try to clarify some
  * of the logic when it comes to error handling etc.
  */
+#ifdef CONFIG_FS_VERITY
+static bool stable_verity_eof(struct inode *inode, pgoff_t index,
+			     unsigned long offset)
+{
+	loff_t size;
+
+	if (!fsverity_read_size_stable(inode))
+		return false;
+	size = i_size_read(inode);
+	if (!size)
+		return true;
+	return index > (size - 1) >> PAGE_CACHE_SHIFT ||
+		(index == (size - 1) >> PAGE_CACHE_SHIFT &&
+		 offset > ((size - 1) & ~PAGE_CACHE_MASK));
+}
+#endif
+
 static void do_generic_file_read(struct file *filp, loff_t *ppos,
 		read_descriptor_t *desc, read_actor_t actor)
 {
@@ -1166,6 +1186,13 @@ static void do_generic_file_read(struct file *filp, loff_t *ppos,
 
 		cond_resched();
 find_page:
+#ifdef CONFIG_FS_VERITY
+		/* A real writer-denial owner stabilizes the visible EOF and uses
+		 * pages beyond it internally. Do not populate those pages here.
+		 */
+		if (stable_verity_eof(inode, index, offset))
+			goto out;
+#endif
 		if (fatal_signal_pending(current)) {
 			error = -EINTR;
 			goto out;
@@ -1325,6 +1352,13 @@ readpage:
 		goto page_ok;
 
 readpage_error:
+#ifdef CONFIG_FS_VERITY
+		/* Enable may have started after this ordinary read checked EOF. */
+		if (stable_verity_eof(inode, index, offset)) {
+			page_cache_release(page);
+			goto out;
+		}
+#endif
 		/* UHHUH! A synchronous read error occurred. Report it */
 		desc->error = error;
 		page_cache_release(page);

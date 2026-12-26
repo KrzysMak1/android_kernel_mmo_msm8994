@@ -76,23 +76,37 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 	vi->z_algorithmtype[0] = h->h_algorithmtype & 15;
 	vi->z_algorithmtype[1] = h->h_algorithmtype >> 4;
 
-	if (vi->z_algorithmtype[0] >= Z_EROFS_COMPRESSION_MAX) {
-		erofs_err(sb, "unknown compression format %u for nid %llu, please upgrade kernel",
-			  vi->z_algorithmtype[0], vi->nid);
-		err = -EOPNOTSUPP;
-		goto unmap_done;
-	}
+	if (erofs_sb_is_deflate(EROFS_SB(sb))) {
+		if (h->h_algorithmtype != Z_EROFS_COMPRESSION_DEFLATE_DISK ||
+		    h->h_reserved1 || h->h_idata_size || h->h_clusterbits ||
+		    (vi->datalayout == EROFS_INODE_FLAT_COMPRESSION_LEGACY ?
+		     vi->z_advise != Z_EROFS_ADVISE_BIG_PCLUSTER_1 :
+		     vi->z_advise != (Z_EROFS_ADVISE_COMPACTED_2B |
+				      Z_EROFS_ADVISE_BIG_PCLUSTER_1 |
+				      Z_EROFS_ADVISE_BIG_PCLUSTER_2))) {
+			err = -EOPNOTSUPP;
+			goto unmap_done;
+		}
+		vi->z_logical_clusterbits = LOG_BLOCK_SIZE;
+	} else {
+		if (vi->z_algorithmtype[0] >= Z_EROFS_COMPRESSION_MAX) {
+			erofs_err(sb, "unknown compression format %u for nid %llu, please upgrade kernel",
+				  vi->z_algorithmtype[0], vi->nid);
+			err = -EOPNOTSUPP;
+			goto unmap_done;
+		}
 
-	vi->z_logical_clusterbits = LOG_BLOCK_SIZE + (h->h_clusterbits & 7);
-	if ((erofs_sb_has_big_pcluster(EROFS_SB(sb)) ||
-	     erofs_sb_has_ztailpacking(EROFS_SB(sb))) &&
-	    (h->h_reserved1 || h->h_algorithmtype || h->h_clusterbits ||
-	     (vi->z_advise & ~(Z_EROFS_ADVISE_COMPACTED_2B |
-		Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2 |
-		(erofs_sb_has_ztailpacking(EROFS_SB(sb)) ?
-		 Z_EROFS_ADVISE_INLINE_PCLUSTER : 0))))) {
-		err = -EOPNOTSUPP;
-		goto unmap_done;
+		vi->z_logical_clusterbits = LOG_BLOCK_SIZE + (h->h_clusterbits & 7);
+		if ((erofs_sb_has_big_pcluster(EROFS_SB(sb)) ||
+		     erofs_sb_has_ztailpacking(EROFS_SB(sb))) &&
+		    (h->h_reserved1 || h->h_algorithmtype || h->h_clusterbits ||
+		     (vi->z_advise & ~(Z_EROFS_ADVISE_COMPACTED_2B |
+			Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2 |
+			(erofs_sb_has_ztailpacking(EROFS_SB(sb)) ?
+			 Z_EROFS_ADVISE_INLINE_PCLUSTER : 0))))) {
+			err = -EOPNOTSUPP;
+			goto unmap_done;
+		}
 	}
 	if (!erofs_sb_has_big_pcluster(EROFS_SB(sb)) &&
 	    vi->z_advise & (Z_EROFS_ADVISE_BIG_PCLUSTER_1 |
@@ -539,7 +553,8 @@ static int z_erofs_get_extent_compressedlen(struct z_erofs_maprecorder *m,
 	}
 out:
 	if (!m->compressedlcs || m->compressedlcs >
-	    EROFS_I_SB(m->inode)->lz4.max_pclusterblks)
+	    (erofs_sb_is_deflate(EROFS_I_SB(m->inode)) ? 1U :
+	     EROFS_I_SB(m->inode)->lz4.max_pclusterblks))
 		return -EOPNOTSUPP;
 	map->m_plen = (u64)m->compressedlcs << lclusterbits;
 	return 0;
@@ -636,7 +651,9 @@ static int z_erofs_do_map_blocks(struct inode *inode,
 
 	/* The resolved extent head, including lookback, owns the codec. */
 	map->m_algorithmformat = (map->m_flags & EROFS_MAP_ZIPPED) ?
-		vi->z_algorithmtype[0] : Z_EROFS_COMPRESSION_SHIFTED;
+		(erofs_sb_is_deflate(EROFS_I_SB(inode)) ?
+		 Z_EROFS_COMPRESSION_DEFLATE_RUNTIME : vi->z_algorithmtype[0]) :
+		Z_EROFS_COMPRESSION_SHIFTED;
 
 	if (findtail) {
 		u64 devicebytes = blknr_to_addr(EROFS_I_SB(inode)->blocks);

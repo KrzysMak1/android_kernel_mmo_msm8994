@@ -171,6 +171,8 @@ struct key {
 #define KEY_FLAG_NEGATIVE	5	/* set if key is negative */
 #define KEY_FLAG_ROOT_CAN_CLEAR	6	/* set if key can be cleared by root without permission */
 #define KEY_FLAG_INVALIDATED	7	/* set if key has been invalidated */
+#define KEY_FLAG_LINKS_RESTRICTED	8	/* reject new links to this keyring */
+#define KEY_FLAG_KEEP		9	/* set if key should not be removed */
 #define KEY_FLAG_UID_KEYRING	11	/* set if key is a user or user session keyring */
 
 	/* the description string
@@ -214,6 +216,7 @@ extern struct key *key_alloc(struct key_type *type,
 #define KEY_ALLOC_QUOTA_OVERRUN	0x0001	/* add to quota, permit even if overrun */
 #define KEY_ALLOC_NOT_IN_QUOTA	0x0002	/* not in quota */
 #define KEY_ALLOC_UID_KEYRING	0x0010	/* allocating a user or user session keyring */
+#define KEY_ALLOC_SET_KEEP	0x0020	/* Set the KEEP flag on the key/keyring */
 
 extern void key_revoke(struct key *key);
 extern void key_invalidate(struct key *key);
@@ -285,11 +288,35 @@ extern int keyring_clear(struct key *keyring);
 extern key_ref_t keyring_search(key_ref_t keyring,
 				struct key_type *type,
 				const char *description);
+#ifdef CONFIG_FS_ENCRYPTION_MASTER_KEY_OWNER
+extern key_ref_t keyring_search_fscrypt_master(key_ref_t keyring,
+				struct key_type *type, const char *description,
+				bool adding);
+#endif
+
+
+#ifdef CONFIG_X509_RAW_KEY_PAYLOAD
+/* Asymmetric typed search: caller holds the registered type and keyring ref. */
+extern key_ref_t keyring_search_asymmetric_match(key_ref_t keyring,
+					struct key_type *type,
+					const void *description,
+					int (*match)(const struct key *,
+						     const void *));
+/* Direct, unique eligible member lookup in an explicitly supplied sealed ring. */
+extern key_ref_t keyring_search_sealed_asymmetric_direct(key_ref_t keyring,
+					struct key_type *type,
+					const void *description,
+					int (*match)(const struct key *,
+						     const void *));
+extern int key_ref_validate_search(key_ref_t key_ref);
+#endif /* CONFIG_X509_RAW_KEY_PAYLOAD */
 
 extern int keyring_add_key(struct key *keyring,
 			   struct key *key);
 
 extern struct key *key_lookup(key_serial_t id);
+extern key_ref_t lookup_user_key(key_serial_t id, unsigned long flags,
+				 key_perm_t perm);
 
 static inline key_serial_t key_serial(const struct key *key)
 {
@@ -307,8 +334,15 @@ extern void key_set_timeout(struct key *, unsigned);
  */
 static inline bool key_is_instantiated(const struct key *key)
 {
-	return test_bit(KEY_FLAG_INSTANTIATED, &key->flags) &&
-		!test_bit(KEY_FLAG_NEGATIVE, &key->flags);
+	unsigned long flags = ACCESS_ONCE(key->flags);
+
+	if (!(flags & (1UL << KEY_FLAG_INSTANTIATED)) ||
+	    (flags & (1UL << KEY_FLAG_NEGATIVE)))
+		return false;
+	/* Pair with publication of the positive key payload, including
+	 * a successful update of a negatively instantiated key. */
+	smp_rmb();
+	return true;
 }
 
 #define rcu_dereference_key(KEY)					\
