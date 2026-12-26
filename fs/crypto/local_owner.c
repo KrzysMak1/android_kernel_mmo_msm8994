@@ -179,12 +179,46 @@ out:
 
 #ifdef CONFIG_FS_ENCRYPTION_HKDF_V2
 /*
+ * The current Android common private owner keeps a separate list of
+ * quota-backed user claims instead of a named keyring. Each element owns
+ * the held reference to its ordinary, unlinked key-quota ticket.
+ */
+struct fscrypt_local_v2_claim {
+	struct list_head link;
+	kuid_t uid;
+	struct key *quota_key;
+};
+
+/* Prepare an unlinked, quota-backed claim for the actual current fsuid. */
+static struct fscrypt_local_v2_claim *
+local_alloc_v2_claim(const u8 *identifier)
+{
+	struct fscrypt_local_v2_claim *claim;
+	struct key *quota_key;
+	kuid_t uid = current_fsuid();
+
+	quota_key = fscrypt_alloc_v2_claim(identifier);
+	if (IS_ERR(quota_key))
+		return ERR_CAST(quota_key);
+	claim = kzalloc(sizeof(*claim), GFP_NOFS);
+	if (!claim) {
+		key_put(quota_key);
+		return ERR_PTR(-ENOMEM);
+	}
+	claim->uid = uid;
+	claim->quota_key = quota_key;
+	return claim;
+}
+
+/*
  * New V2 objects share the RCU table and lifetime rules, but their type
  * and full identifier are immutable. They cannot alias V1 descriptors.
- * No per-user claim or inode attachment is established by this lower.
+ * The caller may transfer a private, already allocated first claim.
+ * Neither the secret nor claim transfers until bucket insertion succeeds.
  */
-int fscrypt_local_insert_v2_secret(struct fscrypt_local_keyring *keyring,
-				   struct fscrypt_v2_secret *secret)
+static int local_insert_v2_secret(struct fscrypt_local_keyring *keyring,
+				  struct fscrypt_v2_secret *secret,
+				  struct fscrypt_local_v2_claim *first_claim)
 {
 	struct fscrypt_local_master_key *mk, *existing;
 	struct hlist_head *bucket;
@@ -224,8 +258,10 @@ int fscrypt_local_insert_v2_secret(struct fscrypt_local_keyring *keyring,
 			return -EEXIST;
 		}
 	}
-	/* Transfer the initialized HKDF object before RCU publication. */
+	/* Transfer both initialized owners before RCU publication. */
 	mk->v2_secret = *secret;
+	if (first_claim)
+		list_add(&first_claim->link, &mk->v2_claims);
 	secret->hkdf.hmac_tfm = NULL;
 	secret->size = 0;
 	memzero_explicit(secret->identifier, sizeof(secret->identifier));
@@ -234,6 +270,47 @@ int fscrypt_local_insert_v2_secret(struct fscrypt_local_keyring *keyring,
 	spin_unlock(&keyring->lock);
 	mutex_unlock(&keyring->management_mutex);
 	return 0;
+}
+
+/* Original lower, still not selected as a user key manager. */
+int fscrypt_local_insert_v2_secret(struct fscrypt_local_keyring *keyring,
+				   struct fscrypt_v2_secret *secret)
+{
+	return local_insert_v2_secret(keyring, secret, NULL);
+}
+
+/*
+ * Dormant new V2 owner and actual first current-fsuid claim. A future
+ * authorized caller pins the mounted SB and owns the initialized private
+ * raw-derived secret. No exposed user/provider operation selects this.
+ */
+int fscrypt_local_insert_v2_secret_with_claim(struct super_block *sb,
+				      struct fscrypt_v2_secret *secret)
+{
+	struct fscrypt_local_keyring *keyring;
+	struct fscrypt_local_v2_claim *claim;
+	int err;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	if (!sb->s_cop || !secret->hkdf.hmac_tfm ||
+	    secret->size < FSCRYPT_V2_MIN_RAW_KEY_SIZE ||
+	    secret->size > FS_MAX_KEY_SIZE)
+		return -EINVAL;
+	keyring = fscrypt_local_sb_get(sb);
+	if (!keyring)
+		return -ENOMEM;
+	claim = local_alloc_v2_claim(secret->identifier);
+	if (IS_ERR(claim))
+		return PTR_ERR(claim);
+
+	err = local_insert_v2_secret(keyring, secret, claim);
+	if (err) {
+		/* Unlinked claim and private secret have not been transferred. */
+		key_put(claim->quota_key);
+		kfree(claim);
+	}
+	return err;
 }
 
 struct fscrypt_local_master_key *
@@ -253,17 +330,6 @@ out:
 	rcu_read_unlock();
 	return mk;
 }
-/*
- * The current Android common private owner keeps a separate list of
- * quota-backed user claims instead of a named keyring. Each element owns
- * the held reference to its ordinary, unlinked key-quota ticket.
- */
-struct fscrypt_local_v2_claim {
-	struct list_head link;
-	kuid_t uid;
-	struct key *quota_key;
-};
-
 static struct fscrypt_local_v2_claim *
 local_find_claim_locked(struct fscrypt_local_master_key *mk)
 {
@@ -298,27 +364,6 @@ unsigned int fscrypt_local_v2_claim_count_locked(struct fscrypt_local_master_key
 	return count;
 }
 
-/* Prepare an unlinked, quota-backed claim for the actual current fsuid. */
-static struct fscrypt_local_v2_claim *
-local_alloc_v2_claim(struct fscrypt_local_master_key *mk)
-{
-	struct fscrypt_local_v2_claim *claim;
-	struct key *quota_key;
-	kuid_t uid = current_fsuid();
-
-	quota_key = fscrypt_alloc_v2_claim(mk->identifier);
-	if (IS_ERR(quota_key))
-		return ERR_CAST(quota_key);
-	claim = kzalloc(sizeof(*claim), GFP_NOFS);
-	if (!claim) {
-		key_put(quota_key);
-		return ERR_PTR(-ENOMEM);
-	}
-	claim->uid = uid;
-	claim->quota_key = quota_key;
-	return claim;
-}
-
 int fscrypt_local_v2_add_claim_locked(struct fscrypt_local_master_key *mk)
 {
 	struct fscrypt_local_v2_claim *claim;
@@ -329,7 +374,7 @@ int fscrypt_local_v2_add_claim_locked(struct fscrypt_local_master_key *mk)
 		return -EINVAL;
 	if (local_find_claim_locked(mk))
 		return -EEXIST;
-	claim = local_alloc_v2_claim(mk);
+	claim = local_alloc_v2_claim(mk->identifier);
 	if (IS_ERR(claim))
 		return PTR_ERR(claim);
 	list_add(&claim->link, &mk->v2_claims);
@@ -811,7 +856,7 @@ int fscrypt_local_readd_v2_secret(struct super_block *sb,
 	if (WARN_ON_ONCE(mk->v2_secret.hkdf.hmac_tfm ||
 			 !list_empty(&mk->v2_claims)))
 		goto out;
-	claim = local_alloc_v2_claim(mk);
+	claim = local_alloc_v2_claim(mk->identifier);
 	if (IS_ERR(claim)) {
 		err = PTR_ERR(claim);
 		goto out;

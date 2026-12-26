@@ -83,6 +83,10 @@ void fscrypt_local_master_key_put(struct fscrypt_local_master_key *mk);
  */
 int fscrypt_local_insert_v2_secret(struct fscrypt_local_keyring *keyring,
 				   struct fscrypt_v2_secret *secret);
+/* Dormant new owner and first real current-fsuid claim transfer together,
+ * after CAP_SYS_ADMIN; caller pins mounted SB and retains secret on error. */
+int fscrypt_local_insert_v2_secret_with_claim(struct super_block *sb,
+				      struct fscrypt_v2_secret *secret);
 struct fscrypt_local_master_key *
 fscrypt_local_find_v2(struct fscrypt_local_keyring *keyring, const u8 *identifier);
 
