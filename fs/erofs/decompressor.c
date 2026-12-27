@@ -508,6 +508,104 @@ void z_erofs_mixed_ztail_lz4_release(
 		owner->scratch = NULL;
 	}
 }
+
+/*
+ * Dormant private locked metadata composition. Decode into caller-owned
+ * contiguous scratch, then copy only the successful requested span.
+ * No general destination preparation, per-CPU buffer, VM map or queue.
+ */
+int z_erofs_mixed_ztail_lz4_decode(
+		const struct z_erofs_mixed_ztail_lz4_owner *owner,
+		const struct z_erofs_mixed_ztail_payload_lease *lease,
+		const struct z_erofs_decompress_req *rq, unsigned int nr_out)
+{
+	const struct z_erofs_mixed_ztail_map_tag *tag = &lease->tag;
+	struct super_block *sb = lease->sb;
+	struct page *page = lease->page;
+	unsigned int nr, i, j, pad = 0;
+	u8 *head;
+	const u8 *src;
+	int ret;
+
+	if (PAGE_SIZE != EROFS_BLKSIZ || !owner->scratch ||
+	    !IS_ALIGNED((unsigned long)owner->scratch, PAGE_SIZE) ||
+	    !lease->inode || !sb || !page || !lease->mapping ||
+	    lease->inode->i_sb != sb || rq->sb != sb ||
+	    !(sb->s_flags & MS_RDONLY) ||
+	    EROFS_SB(sb)->cache_strategy != EROFS_ZIP_CACHE_DISABLED ||
+	    !erofs_sb_has_lz4_0padding(EROFS_SB(sb)) ||
+	    !sb->s_bdev || !sb->s_bdev->bd_inode ||
+	    sb->s_bdev->bd_inode->i_mapping != lease->mapping ||
+	    lease->mapping->host != sb->s_bdev->bd_inode ||
+	    !PageLocked(page) || page->mapping != lease->mapping ||
+	    page->index != tag->metadata_block || !PageUptodate(page) ||
+	    PageError(page) || PageDirty(page) || PageWriteback(page) ||
+	    tag->nid != EROFS_I(lease->inode)->nid ||
+	    tag->headtype != Z_EROFS_VLE_CLUSTER_TYPE_HEAD ||
+	    tag->runtime != Z_EROFS_COMPRESSION_LZ4 ||
+	    !tag->metadata_size || tag->metadata_size >= PAGE_SIZE ||
+	    tag->metadata_offset >= PAGE_SIZE ||
+	    tag->metadata_size > PAGE_SIZE - tag->metadata_offset ||
+	    !tag->logical_size ||
+	    tag->logical_start >= i_size_read(lease->inode) ||
+	    tag->logical_size != i_size_read(lease->inode) - tag->logical_start ||
+	    tag->logical_size > 3 * PAGE_SIZE -
+			(tag->logical_start & (PAGE_SIZE - 1)) ||
+	    !rq->metadata_input || rq->inplace_io ||
+	    rq->alg != tag->runtime || !rq->in || *rq->in != page ||
+	    rq->pageofs_in != tag->metadata_offset ||
+	    rq->inputsize != tag->metadata_size ||
+	    rq->pageofs_out != (tag->logical_start & (PAGE_SIZE - 1)) ||
+	    !rq->outputsize || rq->outputsize > tag->logical_size ||
+	    (!rq->partial_decoding && rq->outputsize != tag->logical_size) ||
+	    !rq->out)
+		return -EOPNOTSUPP;
+
+	nr = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+	if (nr_out != nr)
+		return -EOPNOTSUPP;
+	for (i = 0; i < nr; ++i) {
+		if (!rq->out[i] || rq->out[i] == page)
+			return -EOPNOTSUPP;
+		for (j = 0; j < i; ++j)
+			if (rq->out[i] == rq->out[j])
+				return -EOPNOTSUPP;
+	}
+	for (i = 0; i < (1U << Z_EROFS_MIXED_ZTAIL_LZ4_SCRATCH_ORDER); ++i) {
+		struct page *scratch_page =
+			virt_to_page(owner->scratch + i * PAGE_SIZE);
+
+		if (page == scratch_page)
+			return -EOPNOTSUPP;
+		for (j = 0; j < nr; ++j)
+			if (rq->out[j] == scratch_page)
+				return -EOPNOTSUPP;
+	}
+
+	head = kmap_atomic(page);
+	src = head + tag->metadata_offset;
+	while (pad < tag->metadata_size && !src[pad])
+		++pad;
+	if (pad == tag->metadata_size) {
+		kunmap_atomic(head);
+		return -EIO;
+	}
+	if (rq->partial_decoding)
+		ret = erofs_LZ4_decompress_safe_partial((const char *)src + pad,
+			(char *)owner->scratch, tag->metadata_size - pad,
+			rq->outputsize, rq->outputsize);
+	else
+		ret = erofs_LZ4_decompress_safe((const char *)src + pad,
+			(char *)owner->scratch, tag->metadata_size - pad, rq->outputsize);
+	kunmap_atomic(head);
+	if (ret != rq->outputsize)
+		return -EIO;
+	/* This existing helper only copies; it does not acquire a per-CPU buffer. */
+	copy_from_pcpubuf(rq->out, (const char *)owner->scratch,
+			rq->pageofs_out, rq->outputsize);
+	return 0;
+}
+
 #endif
 
 int z_erofs_decompress(struct z_erofs_decompress_req *rq,

@@ -95,6 +95,11 @@ int z_erofs_mixed_ztail_lz4_prepare(
 		struct z_erofs_mixed_ztail_lz4_owner *owner);
 void z_erofs_mixed_ztail_lz4_release(
 		struct z_erofs_mixed_ztail_lz4_owner *owner);
+/* Caller retains prepared scratch, locked payload and complete output vector. */
+int z_erofs_mixed_ztail_lz4_decode(
+		const struct z_erofs_mixed_ztail_lz4_owner *owner,
+		const struct z_erofs_mixed_ztail_payload_lease *lease,
+		const struct z_erofs_decompress_req *rq, unsigned int nr_out);
 #endif
 #endif
 #endif
