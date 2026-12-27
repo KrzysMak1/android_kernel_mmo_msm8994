@@ -13,6 +13,13 @@ int z_erofs_zstd_decompress(const struct z_erofs_decompress_req *rq,
 /* Dormant two-page entry; identical exclusive provider ownership. */
 int z_erofs_zstd_decompress_8k(const struct z_erofs_decompress_req *rq,
 			     struct z_erofs_zstd_ctx *ctx);
+/*
+ * Dormant private metadata entry. Caller owns the existing held metadata
+ * page, disjoint output vector and exclusive sleepable workspace.
+ * Input is the exact declared sub-page byte span; no page reference transfer.
+ */
+int z_erofs_zstd_decompress_metadata(const struct z_erofs_decompress_req *rq,
+			     struct z_erofs_zstd_ctx *ctx);
 #ifdef CONFIG_EROFS_FS_ZIP_ZSTD_WORKSPACE
 void z_erofs_zstd_context_init(void);
 void z_erofs_zstd_context_exit(void);

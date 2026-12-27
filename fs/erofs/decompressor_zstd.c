@@ -54,22 +54,46 @@ void z_erofs_zstd_context_put(struct z_erofs_zstd_ctx *ctx)
 	if (ctx)
 		mutex_unlock(&zstd_workspace_mutex);
 }
+enum z_erofs_zstd_input {
+	Z_EROFS_ZSTD_RAW1,
+	Z_EROFS_ZSTD_RAW2,
+	Z_EROFS_ZSTD_METADATA,
+};
+
 static int __z_erofs_zstd_decompress(const struct z_erofs_decompress_req *rq,
-			     struct z_erofs_zstd_ctx *ctx, bool wide)
+			     struct z_erofs_zstd_ctx *ctx,
+			     enum z_erofs_zstd_input mode)
 {
 	zstd_in_buffer in = {};
 	zstd_out_buffer out = {};
 	u8 *input;
-	unsigned int pad = 0, remain, offset, nr = 0;
+	unsigned int pad = 0, remain, offset, nr = 0, pad_limit;
+	bool wide = mode == Z_EROFS_ZSTD_RAW2;
+	bool metadata = mode == Z_EROFS_ZSTD_METADATA;
 	size_t status = 1;
 	int ret = -EIO;
 
 	if (!ctx || !rq->in || !*rq->in || !rq->out ||
-	    rq->inputsize != (wide ? 2 : 1) * PAGE_SIZE || rq->pageofs_in ||
 	    !rq->outputsize || rq->pageofs_out >= PAGE_SIZE ||
-	    rq->outputsize > (8U << 20) - rq->pageofs_out ||
-	    rq->metadata_input || rq->inplace_io)
+	    rq->outputsize > (8U << 20) - rq->pageofs_out || rq->inplace_io)
 		return -EINVAL;
+	if (metadata) {
+		unsigned int i, nr_out;
+
+		/* The caller owns a held metadata page and exclusive workspace. */
+		if (rq->alg != Z_EROFS_COMPRESSION_ZSTD_RUNTIME ||
+		    !rq->metadata_input || rq->pageofs_in >= PAGE_SIZE ||
+		    !rq->inputsize || rq->inputsize >= PAGE_SIZE ||
+		    rq->inputsize > PAGE_SIZE - rq->pageofs_in)
+			return -EINVAL;
+		nr_out = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+		for (i = 0; i < nr_out; ++i)
+			if (rq->out[i] == *rq->in)
+				return -EINVAL;
+	} else if (rq->inputsize != (wide ? 2 : 1) * PAGE_SIZE ||
+		   rq->pageofs_in || rq->metadata_input) {
+		return -EINVAL;
+	}
 	might_sleep();
 	if (zstd_is_error(zstd_reset_dstream(ctx->stream)))
 		return -EIO;
@@ -83,9 +107,13 @@ static int __z_erofs_zstd_decompress(const struct z_erofs_decompress_req *rq,
 	} else {
 		input = kmap(*rq->in);
 	}
-	while (pad < PAGE_SIZE && !input[pad])
+	/* For metadata, scan only the declared byte span, never its neighbors. */
+	if (metadata)
+		input += rq->pageofs_in;
+	pad_limit = metadata ? rq->inputsize : PAGE_SIZE;
+	while (pad < pad_limit && !input[pad])
 		++pad;
-	if (pad == PAGE_SIZE)
+	if (pad == pad_limit)
 		goto out_input;
 	in.src = input + pad;
 	in.size = rq->inputsize - pad;
@@ -145,12 +173,19 @@ out_input:
 int z_erofs_zstd_decompress(const struct z_erofs_decompress_req *rq,
 			     struct z_erofs_zstd_ctx *ctx)
 {
-	return __z_erofs_zstd_decompress(rq, ctx, false);
+	return __z_erofs_zstd_decompress(rq, ctx, Z_EROFS_ZSTD_RAW1);
 }
 
 /* Dormant lower-only entry; no current dispatcher or mount caller. */
 int z_erofs_zstd_decompress_8k(const struct z_erofs_decompress_req *rq,
 			     struct z_erofs_zstd_ctx *ctx)
 {
-	return __z_erofs_zstd_decompress(rq, ctx, true);
+	return __z_erofs_zstd_decompress(rq, ctx, Z_EROFS_ZSTD_RAW2);
+}
+
+/* Dormant lower-only metadata entry; no current dispatcher or mount caller. */
+int z_erofs_zstd_decompress_metadata(const struct z_erofs_decompress_req *rq,
+			     struct z_erofs_zstd_ctx *ctx)
+{
+	return __z_erofs_zstd_decompress(rq, ctx, Z_EROFS_ZSTD_METADATA);
 }
