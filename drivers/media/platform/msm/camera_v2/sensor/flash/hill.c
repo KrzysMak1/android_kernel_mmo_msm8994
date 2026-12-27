@@ -280,6 +280,9 @@ static int32_t hill_led_low(struct msm_led_flash_ctrl_t *f)
 {
 	int32_t rc;
 
+	/* NOT 1:1 with Windows. No parallel legacy subdevice enables. */
+	if (talkman_photo_enabled())
+		return -EPERM;
 	if (talkman_hill_stage < 1) {
 		pr_err("TALKMAN_HILL_DENY subdev low stage=%d\n", talkman_hill_stage);
 		return -EPERM;
@@ -295,6 +298,8 @@ static int32_t hill_led_high(struct msm_led_flash_ctrl_t *f)
 {
 	int32_t rc;
 
+	if (talkman_photo_enabled())
+		return -EPERM;
 	if (talkman_hill_stage < 2) {
 		pr_err("TALKMAN_HILL_DENY subdev high stage=%d\n", talkman_hill_stage);
 		return -EPERM;
@@ -378,6 +383,28 @@ static int hill_level_from_brightness(enum led_brightness b)
 	return level;
 }
 
+static void hill_torch_off_locked(void)
+{
+	int rc;
+
+	cancel_delayed_work(&hill_torch_off_work);
+	if (hill_torch_dirty) {
+		rc = msm_flash_led_off(&fctrl);
+		if (rc < 0) {
+			pr_err("TALKMAN_HILL_OFF_FAULT torch rc %d, retry %d\n",
+			       rc, hill_off_retries);
+			if (hill_off_retries++ < 30)
+				mod_delayed_work(system_wq, &hill_torch_off_work, HZ);
+			return;	/* keep dirty + CCI until it worked */
+		}
+		hill_torch_dirty = false;
+	}
+	if (hill_torch_did_init) {
+		fctrl.func_tbl->flash_led_release(&fctrl);
+		hill_torch_did_init = false;
+	}
+}
+
 static void hill_torch_brightness_set(struct led_classdev *cdev,
 				      enum led_brightness value)
 {
@@ -391,6 +418,9 @@ static void hill_torch_brightness_set(struct led_classdev *cdev,
 	}
 
 	mutex_lock(&hill_torch_lock);
+	/* NOT 1:1 with Windows. Never overwrite an assist or unpaid OFF. */
+	if (value != LED_OFF && talkman_photo_busy())
+		goto out;
 	if (value != LED_OFF && talkman_hill_stage < 1) {
 		pr_err("TALKMAN_HILL_DENY torch stage=%d (stage 0 writes nothing)\n",
 		       talkman_hill_stage);
@@ -444,23 +474,7 @@ static void hill_torch_brightness_set(struct led_classdev *cdev,
 			pr_err("hill: torch on failed %d\n", rc);
 		hill_arm_off();		/* armed even on failure: the part may be lit */
 	} else {
-		cancel_delayed_work(&hill_torch_off_work);
-		if (hill_torch_dirty) {
-			rc = msm_flash_led_off(&fctrl);
-			if (rc < 0) {
-				pr_err("TALKMAN_HILL_OFF_FAULT torch rc %d, retry %d\n",
-				       rc, hill_off_retries);
-				if (hill_off_retries++ < 30)
-					mod_delayed_work(system_wq,
-							 &hill_torch_off_work, HZ);
-				goto out;	/* keep dirty + CCI until it worked */
-			}
-			hill_torch_dirty = false;
-		}
-		if (hill_torch_did_init) {
-			fctrl.func_tbl->flash_led_release(&fctrl);
-			hill_torch_did_init = false;
-		}
+		hill_torch_off_locked();
 	}
 out:
 	mutex_unlock(&hill_torch_lock);
@@ -529,6 +543,12 @@ int talkman_torch_idle(void)
 	mutex_lock(&hill_torch_lock);
 	if (!hill_torch_dirty)
 		return 1;
+	/* NOT 1:1 with Windows. Extinguish the tile, but still refuse
+	 * this attempt. A dirty torch never passes the idle gate. */
+	if (talkman_photo_enabled()) {
+		hill_torch_classdev.brightness = LED_OFF;
+		hill_torch_off_locked();
+	}
 	mutex_unlock(&hill_torch_lock);
 	return 0;
 }
@@ -543,7 +563,8 @@ static ssize_t hill_sensor_arm_store(struct device *dev,
 {
 	int on, rc;
 
-	if (kstrtoint(buf, 0, &on) || (on != 0 && on != 1))
+	if (kstrtoint(buf, 0, &on) || on < 0 ||
+	    (on > 1 && !talkman_photo_enabled()))
 		return -EINVAL;
 	rc = talkman_hill_arm(on);
 	if (rc)

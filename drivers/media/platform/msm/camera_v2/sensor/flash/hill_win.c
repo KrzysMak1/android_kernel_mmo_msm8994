@@ -148,6 +148,13 @@ static int hw_fired, hw_denied;
 /* Protected by flash_mutex. Do not retry the normal profile after a Hill
  * fault even if reading 09 cleared the indication on the device. */
 static bool hw_flash_fault;
+/* NOT 1:1 with Windows. Keep ownership through a failed standby. */
+static bool hw_photo_busy;
+
+int talkman_photo_busy(void)
+{
+	return READ_ONCE(hw_photo_busy);
+}
 
 static struct msm_flash_ctrl_t *hw_pre_ctrl;
 static bool hw_pre_active;
@@ -164,11 +171,14 @@ static int hw_wr(struct msm_flash_ctrl_t *f, u8 reg, u8 val)
 {
 	int rc = -EIO, t;
 
+	/* An enable NACK is ambiguous. Never retry a photo enable. */
 	for (t = 0; t < 3; t++) {
 		rc = f->flash_i2c_client.i2c_func_tbl->i2c_write(
 			&f->flash_i2c_client, reg, val, MSM_CAMERA_I2C_BYTE_DATA);
 		if (rc >= 0)
 			return 0;
+		if (reg == 8 && val != 3 && talkman_photo_busy())
+			break;
 		usleep_range(1000, 1500);
 	}
 	return rc < 0 ? rc : -EIO;
@@ -204,8 +214,10 @@ static int hw_off(struct msm_flash_ctrl_t *f)
 
 	if (rc)
 		pr_err("TALKMAN_HILL_OFF_FAULT win pulse end rc %d\n", rc);
-	else
+	else {
 		hw_armed = false;
+		WRITE_ONCE(hw_photo_busy, false);
+	}
 	return rc;
 }
 
@@ -311,6 +323,7 @@ static int hw_flash_pulse(struct msm_flash_ctrl_t *f, bool pre, bool charge_ther
 	uint16_t status = 0;
 	int off_rc;
 	bool prime, triggered = false;
+	bool photo = sensor && talkman_photo_pending();
 
 	mutex_lock(&hw_lock);
 	why = hw_check_table(sensor != NULL);
@@ -333,6 +346,10 @@ static int hw_flash_pulse(struct msm_flash_ctrl_t *f, bool pre, bool charge_ther
 	/* Windows battery budget: one fuel-gauge sample per event */
 	if (READ_ONCE(hill_win_batt)) {
 		ma = hw_batt_sample_ma();
+		if (photo && ma < 0) {
+			why = "photo-no-gauge";
+			goto deny;
+		}
 		if (ma >= 0)
 			hw_batt_add(&hw_bat, ma);
 		/* no gauge: no sample -> history stays empty -> Windows start fallback 250 mA */
@@ -354,6 +371,12 @@ static int hw_flash_pulse(struct msm_flash_ctrl_t *f, bool pre, bool charge_ther
 	}
 
 	ms = pre ? READ_ONCE(hill_pre_ms) : READ_ONCE(hill_win_ms);
+	if (photo && (cap != 50 || ms != 8 || !talkman_photo_enabled() ||
+	    talkman_photo_blocked() || !READ_ONCE(hill_win_batt) ||
+	    !READ_ONCE(hill_win_therm) || !READ_ONCE(hill_win_require_nvm))) {
+		why = "photo-settings";
+		goto deny;
+	}
 	if (ms < 4)
 		ms = 4;
 	if (ms > 80)
@@ -408,11 +431,16 @@ static int hw_flash_pulse(struct msm_flash_ctrl_t *f, bool pre, bool charge_ther
 		rc = hw_seq(f, r, n);
 	}
 	if (!rc) {
-		if (sensor)
+		if (sensor) {
+			if (photo)
+				WRITE_ONCE(hw_photo_busy, true);
 			hw_guard_arm();
+		}
 		n = hw_build_flash(r, c, ms, 0, pre && first);
 		rc = hw_seq(f, r, n);
 	}
+	if (!rc && photo && talkman_photo_blocked())
+		rc = -ECANCELED;
 	if (!rc && sensor) {
 		triggered = true; /* even a NACK can leave the line asserted */
 		rc = sensor->i2c_func_tbl->i2c_write(sensor, 0x0c1b, 1,
@@ -421,9 +449,13 @@ static int hw_flash_pulse(struct msm_flash_ctrl_t *f, bool pre, bool charge_ther
 			rc = 0;
 	}
 	if (!rc) {
-		if (sensor)
+		if (sensor) {
+			talkman_photo_window(-1);
 			talkman_strobe_hold(ms + 2);
-		else
+			talkman_photo_window(0xff);
+			if (photo && talkman_photo_blocked())
+				rc = -ECANCELED;
+		} else
 			msleep(ms + 2);
 	}
 	/* Even a partially completed sequence may have armed the chip. */
@@ -445,6 +477,7 @@ static int hw_flash_pulse(struct msm_flash_ctrl_t *f, bool pre, bool charge_ther
 		if (sensor->i2c_func_tbl->i2c_read(sensor, 0x0c1c, &strobe,
 				MSM_CAMERA_I2C_BYTE_DATA) < 0)
 			strobe = 0xff;
+		talkman_photo_window(strobe);
 		pr_info("TALKMAN_HILL_SMIA strobe_status=%02x\n", strobe);
 		if (sensor->i2c_func_tbl->i2c_write(sensor, 0x0c1b, 0,
 				MSM_CAMERA_I2C_BYTE_DATA) < 0) {
@@ -517,6 +550,10 @@ static int hw_sensor_pulse(struct msm_flash_ctrl_t *f, unsigned int id,
 	struct msm_camera_i2c_client *c;
 	int rc = -ENODEV;
 
+	if (talkman_photo_busy() || (talkman_photo_enabled() &&
+	    (!talkman_photo_pending() || talkman_photo_blocked() ||
+	     READ_ONCE(flash_cap_ma_total) != 50 || READ_ONCE(hill_win_ms) != 8)))
+		return -EPERM;
 	if (!hill_sensor_enabled() || READ_ONCE(talkman_hill_stage) != 2 ||
 	    !(READ_ONCE(hill_win_mode) & (pre ? 4 : 2)) ||
 	    !READ_ONCE(hill_win_require_nvm) || !READ_ONCE(hill_win_batt) ||
@@ -533,10 +570,66 @@ static int hw_sensor_pulse(struct msm_flash_ctrl_t *f, unsigned int id,
 	return rc;
 }
 
+/* NOT 1:1 with Windows. Bounded assist only. No preflash train, no
+ * inferred torch-to-mA conversion. Charge both budgets before I/O. */
+static int hw_photo_low(struct msm_flash_ctrl_t *f)
+{
+	struct hw_reg r[8];
+	uint16_t status = 0;
+	int ma, rc = -EPERM, ms = talkman_photo_timeout();
+	u8 counts[3] = { 1, 0, 0 };
+
+	if (ms <= 0 || !hill_sensor_enabled() || talkman_photo_blocked() ||
+	    !f->dt_id_valid || !talkman_strobe_session() ||
+	    talkman_hill_stage != 2 || !hill_win_main_enabled() ||
+	    READ_ONCE(hill_win_torch_level) < 1 ||
+	    READ_ONCE(flash_cap_ma_total) != 50 || READ_ONCE(hill_win_ms) != 8 ||
+	    !READ_ONCE(hill_win_require_nvm) || !READ_ONCE(hill_win_batt) ||
+	    !READ_ONCE(hill_win_therm) || !talkman_hill_e6_enabled() ||
+	    hw_flash_fault || hw_armed || !talkman_torch_idle())
+		return -EPERM;
+	mutex_lock(&hw_lock);
+	if (!hw_check_table(true)) {
+		ma = hw_batt_sample_ma();
+		if (ma >= 0)
+			hw_batt_add(&hw_bat, ma);
+		if (ma > 0 && hw_batt_apply(&hw_bat, counts, 1) == 1 &&
+		    counts[0] && hw_leaky_charge(&hw_therm, hw_now_ms(), 420, 14000) &&
+		    talkman_hill_e6_charge(ms + 4))
+			rc = 0;
+	}
+	mutex_unlock(&hw_lock);
+	if (rc)
+		goto out;
+	rc = f->flash_i2c_client.i2c_func_tbl->i2c_read(
+		&f->flash_i2c_client, 9, &status, MSM_CAMERA_I2C_BYTE_DATA);
+	if (rc < 0 || (status & 2)) {
+		hw_flash_fault = rc >= 0;
+		rc = -EIO;
+		goto out;
+	}
+	WRITE_ONCE(hw_photo_busy, true);
+	hw_guard_arm();
+	mod_delayed_work(system_wq, &hw_guard_work, msecs_to_jiffies(ms));
+	rc = hw_seq(f, r, hw_build_torch(r, min(1, HW_TORCH_NOACK_LEVEL)));
+	if (rc && hw_off(f))
+		hw_flash_fault = true;
+	pr_info("TALKMAN_HILL_PHOTO assist=1 timeout=%d rc=%d\n", ms, rc);
+out:
+	talkman_torch_unlock();
+	return rc;
+}
+
 int hill_win_cfg(struct msm_flash_ctrl_t *f, uint32_t cfg_type, int *rc)
 {
 	int mode = READ_ONCE(hill_win_mode);
 
+	if (talkman_photo_enabled() && (cfg_type == CFG_FLASH_LOW ||
+	    cfg_type == CFG_FLASH_HIGH)) {
+		hill_win_cancel();
+		*rc = cfg_type == CFG_FLASH_LOW ? hw_photo_low(f) : -EPERM;
+		return 1;
+	}
 	if (hill_sensor_enabled() && cfg_type == CFG_FLASH_LOW && !(mode & 4)) {
 		/* Do not light the DT torch while awaiting a sensor main. */
 		*rc = -EPERM;
@@ -742,7 +835,7 @@ static int hw_fire_sensor_set(const char *val, const struct kernel_param *kp)
 
 	if (kstrtoint(val, 0, &v) || v != 1)
 		return -EINVAL;
-	if (!hill_sensor_enabled() || !f || !id)
+	if (talkman_photo_enabled() || !hill_sensor_enabled() || !f || !id)
 		return -ENODEV;
 	mutex_lock(f->flash_mutex);
 	rc = talkman_strobe_wait();
@@ -765,7 +858,8 @@ static int hw_fire_set(const char *val, const struct kernel_param *kp)
 		return -EINVAL;
 	if (!f || !f->dt_id_valid)
 		return -ENODEV;
-	if (hill_sensor_enabled() || talkman_hill_stage < 2 || !(READ_ONCE(hill_win_mode) & 2)) {
+	if (talkman_photo_enabled() || hill_sensor_enabled() ||
+	    talkman_hill_stage < 2 || !(READ_ONCE(hill_win_mode) & 2)) {
 		pr_info("TALKMAN_HILL_WIN_DENY reason=fire needs stage>=2 and hill_win_mode&2 (stage=%d mode=%d)\n",
 			talkman_hill_stage, hill_win_mode);
 		return -EPERM;

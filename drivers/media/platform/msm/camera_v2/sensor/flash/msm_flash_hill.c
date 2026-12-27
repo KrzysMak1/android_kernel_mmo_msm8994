@@ -371,14 +371,94 @@ static unsigned int hill_token;
 static unsigned long hill_expires, hill_edge;
 static ktime_t hill_pix_time;
 
+/* NOT 1:1 with Windows. A synchronous tagged write owns the only
+ * trigger. Record actual PIX sequences, never interpolate dropped SOFs.
+ * flash_mutex -> torch -> sensor -> photo_lock. IRQ takes only the last. */
+static int hill_flashphoto;
+module_param(hill_flashphoto, int, 0644);
+static bool photo_quiescing;
+/* OFF/close can race the synchronous SOF wait while flash_mutex is held. */
+static atomic_t photo_cancel = ATOMIC_INIT(0);
+static int photo_epoch;
+static DEFINE_SPINLOCK(photo_lock);
+static struct {
+	int tag, rc, status, count;
+	bool collecting;
+	u32 frame[3];
+	s64 ns[3];
+} photo;
+
+int talkman_photo_enabled(void)
+{
+	/* Loss of L2 must not fall through to a legacy HIGH or LOW. */
+	return READ_ONCE(hill_flashphoto) == 1;
+}
+
+int talkman_photo_timeout(void)
+{
+	return min(READ_ONCE(hill_torch_timeout_ms), 100);
+}
+
+int talkman_photo_blocked(void)
+{
+	return READ_ONCE(photo_quiescing) || READ_ONCE(flash_sof_sync) ||
+		(talkman_photo_pending() && photo_epoch != atomic_read(&photo_cancel)) ||
+		atomic_read(&hill_phase) != HILL_IDLE || atomic_read(&flash_sync_armed);
+}
+
+static void hill_photo_abort(void)
+{
+	if (talkman_photo_enabled()) {
+		atomic_inc(&photo_cancel);
+		wake_up(&hill_sof_queue);
+	}
+}
+
+/* Process context, flash_mutex held. */
+int talkman_photo_pending(void)
+{
+	return photo.tag && photo.rc == -EINPROGRESS;
+}
+
+void talkman_photo_window(int status)
+{
+	unsigned long flags;
+
+	if (!talkman_photo_pending())
+		return;
+	spin_lock_irqsave(&photo_lock, flags);
+	photo.collecting = status < 0;
+	photo.status = status;
+	spin_unlock_irqrestore(&photo_lock, flags);
+}
+
+static int photo_result_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned long flags;
+	int n;
+
+	spin_lock_irqsave(&photo_lock, flags);
+	n = scnprintf(buf, PAGE_SIZE, "%d %d %d %d %u %lld %u %lld %u %lld\n",
+		photo.tag, photo.rc, photo.status, photo.count,
+		photo.frame[0], (long long)photo.ns[0], photo.frame[1],
+		(long long)photo.ns[1], photo.frame[2], (long long)photo.ns[2]);
+	spin_unlock_irqrestore(&photo_lock, flags);
+	return n;
+}
+static const struct kernel_param_ops photo_ops = { .get = photo_result_get };
+module_param_cb(hill_photo_result, &photo_ops, NULL, 0444);
+
 int talkman_strobe_wait(void)
 {
 	int before = atomic_read(&hill_pix);
 
 	if (atomic_read(&hill_phase) != HILL_IDLE)
 		return -EBUSY;
-	return wait_event_timeout(hill_sof_queue, atomic_read(&hill_pix) != before,
-		msecs_to_jiffies(150)) ? 0 : -ETIMEDOUT;
+	if (!wait_event_timeout(hill_sof_queue, atomic_read(&hill_pix) != before ||
+	    (talkman_photo_pending() && talkman_photo_blocked()),
+	    msecs_to_jiffies(150)))
+		return -ETIMEDOUT;
+	return talkman_photo_pending() && talkman_photo_blocked() ? -ECANCELED : 0;
 }
 
 /* The SMIA strobe is frame synchronous (0c1a bit 3, CCS "async", is clear),
@@ -393,7 +473,8 @@ void talkman_strobe_hold(int min_ms)
 	int ms;
 
 	wait_event_timeout(hill_sof_queue,
-		atomic_read(&hill_pix) - first >= HILL_HOLD_FRAMES,
+		atomic_read(&hill_pix) - first >= HILL_HOLD_FRAMES ||
+		(talkman_photo_pending() && talkman_photo_blocked()),
 		msecs_to_jiffies(TALKMAN_HILL_HOLD_MS));
 	ms = ktime_to_ms(ktime_sub(ktime_get(), start));
 	if (ms < min_ms)
@@ -444,7 +525,7 @@ static int hill_arm_locked(struct msm_flash_ctrl_t *f)
 		return -EPERM;
 	if (atomic_read(&hill_phase) != HILL_IDLE || atomic_read(&flash_sync_armed))
 		return -EBUSY;
-	if (!READ_ONCE(flash_sof_sync)) {
+	if (talkman_photo_pending() || !READ_ONCE(flash_sof_sync)) {
 		rc = talkman_strobe_wait();
 		return rc ? rc : hill_win_sensor_fire(f, id);
 	}
@@ -461,16 +542,55 @@ static int hill_arm_locked(struct msm_flash_ctrl_t *f)
 int talkman_hill_arm(int on)
 {
 	struct msm_flash_ctrl_t *f = talkman_hill_ctrl;
+	unsigned long flags;
+	int epoch = atomic_read(&photo_cancel);
 	int rc = 0;
 
 	if (!f)
 		return -ENODEV;
-	talkman_hill_off_kick();
+	if (!on)
+		hill_photo_abort();
+	if (on <= 1)
+		talkman_hill_off_kick();
 	mutex_lock(f->flash_mutex);
-	if (on)
+	if (on > 1) {
+		if (!hill_win_standby()) {
+			talkman_hill_off_kick();
+			rc = -EIO;
+			goto out;
+		}
+		if (!talkman_photo_enabled() || talkman_photo_blocked() ||
+		    on == photo.tag) {
+			rc = -EPERM;
+			goto out;
+		}
+		if (!talkman_torch_idle()) {
+			rc = -EBUSY;
+			goto out;
+		}
+		talkman_torch_unlock();
+		photo_epoch = epoch;
+		spin_lock_irqsave(&photo_lock, flags);
+		memset(&photo, 0, sizeof(photo));
+		photo.tag = on;
+		photo.status = -1;
+		photo.rc = -EINPROGRESS;
+		spin_unlock_irqrestore(&photo_lock, flags);
 		rc = hill_arm_locked(f);
-	else
+		spin_lock_irqsave(&photo_lock, flags);
+		photo.collecting = false;
+		photo.rc = rc;
+		spin_unlock_irqrestore(&photo_lock, flags);
+		pr_info("TALKMAN_HILL_PHOTO tag=%d rc=%d frames=%d status=%d\n",
+			on, rc, photo.count, photo.status);
+	} else if (on)
+		rc = talkman_photo_enabled() ? -EPERM : hill_arm_locked(f);
+	else {
 		hill_cancel_arm();
+		if (talkman_photo_busy() && !hill_win_standby())
+			rc = -EIO;
+	}
+out:
 	mutex_unlock(f->flash_mutex);
 	return rc;
 }
@@ -483,6 +603,8 @@ static void hill_quiesce(void)
 	struct msm_flash_ctrl_t *f = talkman_hill_ctrl;
 	int t;
 
+	WRITE_ONCE(photo_quiescing, true);
+	hill_photo_abort();
 	if (!f)
 		return;
 	mutex_lock(f->flash_mutex);
@@ -497,10 +619,14 @@ static void hill_quiesce(void)
 static int hill_pm_event(struct notifier_block *nb, unsigned long event,
 			 void *unused)
 {
-	if (event == PM_SUSPEND_PREPARE || event == PM_HIBERNATION_PREPARE)
+	if (event == PM_SUSPEND_PREPARE || event == PM_HIBERNATION_PREPARE) {
 		hill_quiesce();
-	else if (event == PM_POST_SUSPEND || event == PM_POST_HIBERNATION)
+		if (talkman_photo_busy())
+			return NOTIFY_BAD;
+	} else if (event == PM_POST_SUSPEND || event == PM_POST_HIBERNATION) {
+		WRITE_ONCE(photo_quiescing, false);
 		talkman_hill_off_kick();
+	}
 	return NOTIFY_DONE;
 }
 
@@ -614,13 +740,23 @@ EXPORT_SYMBOL(msm_flash_capture_request);
 void msm_flash_sof_notify(uint32_t frame_id)
 {
 	ktime_t now = ktime_get();
+	unsigned long flags;
+	bool track = READ_ONCE(hill_flashphoto) == 1;
 
 	flash_sof_count++;
+	if (track)
+		spin_lock_irqsave(&photo_lock, flags);
 	/* In dual-ISP modes both VFEs report the same frame start. */
 	if (ktime_us_delta(now, hill_pix_time) >= 2000) {
 		hill_pix_time = now;
+		if (track && photo.collecting && photo.count < 3) {
+			photo.frame[photo.count] = frame_id;
+			photo.ns[photo.count++] = ktime_to_ns(now);
+		}
 		atomic_inc(&hill_pix);
 	}
+	if (track)
+		spin_unlock_irqrestore(&photo_lock, flags);
 	if (atomic_read(&hill_phase) == HILL_SOF) {
 		hill_edge = jiffies;
 		atomic_cmpxchg(&hill_phase, HILL_SOF, HILL_READY);
@@ -786,6 +922,8 @@ static void msm_flash_high_repeat(struct work_struct *work)
 static inline void msm_flash_wd_cancel(void)
 {
 	hill_cancel_arm();
+	if (talkman_photo_busy())
+		hill_win_standby();
 	talkman_hill_off_kick();	/* INIT/OFF/RELEASE: standby still owed? */
 	hill_wd_retries = 0;	/* TALKMAN E6 */
 	hill_win_cancel();	/* TALKMAN E7: preflash train */
@@ -1851,6 +1989,10 @@ static int32_t msm_flash_config(struct msm_flash_ctrl_t *flash_ctrl,
 	struct msm_flash_cfg_data_t *flash_data =
 		(struct msm_flash_cfg_data_t *) argp;
 
+	if (flash_data->cfg_type == CFG_FLASH_OFF ||
+	    flash_data->cfg_type == CFG_FLASH_RELEASE ||
+	    flash_data->cfg_type == CFG_FLASH_INIT)
+		hill_photo_abort();
 	mutex_lock(flash_ctrl->flash_mutex);
 
 	CDBG("Enter %s type %d\n", __func__, flash_data->cfg_type);
@@ -1885,6 +2027,11 @@ static int32_t msm_flash_config(struct msm_flash_ctrl_t *flash_ctrl,
 		}
 		break;
 	case CFG_FLASH_LOW:
+		if (talkman_photo_busy()) {
+			/* Never extend a live assist on a repeated LOW. */
+			rc = hill_win_standby() ? -EBUSY : -EIO;
+			break;
+		}
 		msm_flash_wd_cancel();
 		if (flash_ctrl->flash_state == MSM_CAMERA_FLASH_INIT) {
 			rc = flash_ctrl->func_tbl->camera_flash_low(
@@ -1904,6 +2051,11 @@ static int32_t msm_flash_config(struct msm_flash_ctrl_t *flash_ctrl,
 		break;
 	case CFG_FLASH_HIGH:
 		if (flash_ctrl->flash_state == MSM_CAMERA_FLASH_INIT) {
+			/* NOT 1:1 with Windows. The HAL owns the single main. */
+			if (talkman_photo_enabled()) {
+				rc = hill_win_standby() ? 0 : -EIO;
+				break;
+			}
 			/*
 			 * Frame-synchronised: arm now, write the sequence from
 			 * the SOF of the frame the capture lands on.  One
@@ -1992,6 +2144,8 @@ static int32_t msm_flash_config(struct msm_flash_ctrl_t *flash_ctrl,
 		break;
 	}
 
+	if (rc < 0 && talkman_photo_busy() && !hill_win_standby())
+		talkman_hill_off_kick();
 	mutex_unlock(flash_ctrl->flash_mutex);
 
 	if (flash_dbg)
