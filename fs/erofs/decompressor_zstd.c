@@ -6,53 +6,72 @@
 #include <linux/vmalloc.h>
 #include "zstd_workspace.h"
 #include "stream_input.h"
+#include "codec_pool.h"
 
 struct z_erofs_zstd_ctx {
 	void *workspace;
 	zstd_dstream *stream;
 	u8 discard[PAGE_SIZE];
 };
-static DEFINE_MUTEX(zstd_workspace_mutex);
-static struct z_erofs_zstd_ctx zstd_workspace;
+static struct z_erofs_codec_pool zstd_pool;
+static struct z_erofs_zstd_ctx zstd_workspace[Z_EROFS_CODEC_POOL_SIZE];
 
 void z_erofs_zstd_context_init(void)
 {
 	size_t size = zstd_dstream_workspace_bound(Z_EROFS_ZSTD_WINDOW);
+	unsigned int i = 0;
 
 	if (!size || zstd_is_error(size))
-		return;
-	zstd_workspace.workspace = vmalloc(size);
-	if (!zstd_workspace.workspace)
-		return;
-	zstd_workspace.stream = zstd_init_dstream(Z_EROFS_ZSTD_WINDOW,
-					 zstd_workspace.workspace, size);
-	if (!zstd_workspace.stream) {
-		vfree(zstd_workspace.workspace);
-		zstd_workspace.workspace = NULL;
+		goto out;
+	for (; i < Z_EROFS_CODEC_POOL_SIZE; ++i) {
+		struct z_erofs_zstd_ctx *ctx = &zstd_workspace[i];
+
+		ctx->workspace = vmalloc(size);
+		if (!ctx->workspace)
+			break;
+		ctx->stream = zstd_init_dstream(Z_EROFS_ZSTD_WINDOW,
+						ctx->workspace, size);
+		if (!ctx->stream) {
+			vfree(ctx->workspace);
+			ctx->workspace = NULL;
+			break;
+		}
 	}
+out:
+	z_erofs_codec_pool_init(&zstd_pool, i);
+	if (i < Z_EROFS_CODEC_POOL_SIZE)
+		pr_warn("EROFS: Zstd workspace slots allocated: %u/%u\n",
+			i, Z_EROFS_CODEC_POOL_SIZE);
 }
+
 void z_erofs_zstd_context_exit(void)
 {
-	vfree(zstd_workspace.workspace);
-	zstd_workspace.workspace = NULL;
-	zstd_workspace.stream = NULL;
+	unsigned int i;
+
+	for (i = 0; i < zstd_pool.count; ++i) {
+		vfree(zstd_workspace[i].workspace);
+		zstd_workspace[i].workspace = NULL;
+		zstd_workspace[i].stream = NULL;
+	}
+	zstd_pool.count = 0;
 }
+
 bool z_erofs_zstd_context_ready(void)
 {
-	return zstd_workspace.stream != NULL;
+	return z_erofs_codec_pool_ready(&zstd_pool);
 }
+
 struct z_erofs_zstd_ctx *z_erofs_zstd_context_get(void)
 {
 	if (!z_erofs_zstd_context_ready())
 		return NULL;
-	might_sleep();
-	mutex_lock(&zstd_workspace_mutex);
-	return &zstd_workspace;
+	return &zstd_workspace[z_erofs_codec_pool_get(&zstd_pool)];
 }
+
 void z_erofs_zstd_context_put(struct z_erofs_zstd_ctx *ctx)
 {
 	if (ctx)
-		mutex_unlock(&zstd_workspace_mutex);
+		z_erofs_codec_pool_put(&zstd_pool, ctx - zstd_workspace);
 }
 static int __z_erofs_zstd_decompress(const struct z_erofs_decompress_req *rq,
 			     struct z_erofs_zstd_ctx *ctx, bool wide)

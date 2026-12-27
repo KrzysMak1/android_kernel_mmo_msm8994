@@ -89,25 +89,39 @@ static int __erofs_prepare_mixed_config(struct super_block *sb,
 		return -EOPNOTSUPP;
 	cfg.stream_8k_mask = stream_8k_mask;
 	if ((mask & Z_EROFS_DEFLATE_DISK_MASK) &&
-	    (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_DEFLATE_SINGLE) ||
-	     !z_erofs_deflate_context_ready()))
+	    !IS_ENABLED(CONFIG_EROFS_FS_ZIP_DEFLATE_SINGLE))
 		return -EOPNOTSUPP;
 	if ((mask & Z_EROFS_MICROLZMA_DISK_MASK) &&
-	    (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_MICROLZMA_SINGLE) ||
-	     !z_erofs_microlzma_context_ready()))
+	    !IS_ENABLED(CONFIG_EROFS_FS_ZIP_MICROLZMA_SINGLE))
 		return -EOPNOTSUPP;
 	if ((mask & Z_EROFS_ZSTD_DISK_MASK) &&
-	    (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_ZSTD_SINGLE) ||
-	     !z_erofs_zstd_context_ready()))
+	    !IS_ENABLED(CONFIG_EROFS_FS_ZIP_ZSTD_SINGLE))
 		return -EOPNOTSUPP;
+	if ((mask & (1U << Z_EROFS_COMPRESSION_LZ4)) &&
+	    !IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER))
+		return -EOPNOTSUPP;
+	if ((mask & Z_EROFS_DEFLATE_DISK_MASK) &&
+	    !z_erofs_deflate_context_ready()) {
+		erofs_err(sb, "DEFLATE workspace unavailable");
+		return -ENOMEM;
+	}
+	if ((mask & Z_EROFS_MICROLZMA_DISK_MASK) &&
+	    !z_erofs_microlzma_context_ready()) {
+		erofs_err(sb, "MicroLZMA workspace unavailable");
+		return -ENOMEM;
+	}
+	if ((mask & Z_EROFS_ZSTD_DISK_MASK) &&
+	    !z_erofs_zstd_context_ready()) {
+		erofs_err(sb, "Zstd workspace unavailable");
+		return -ENOMEM;
+	}
+
 	if (mask & (1U << Z_EROFS_COMPRESSION_LZ4)) {
 		struct z_erofs_lz4_cfgs lz4 = {
 			.max_distance = cpu_to_le16(cfg.lz4_distance),
 			.max_pclusterblks = cpu_to_le16(cfg.lz4_pcluster_blocks),
 		};
 
-		if (!IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER))
-			return -EOPNOTSUPP;
 		ret = z_erofs_load_lz4_config(sb, dsb, &lz4, sizeof(lz4));
 		if (ret)
 			return ret;
