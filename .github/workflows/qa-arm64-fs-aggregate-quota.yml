@@ -1,0 +1,206 @@
+name: Talkman19 ARM64 aggregate external F2FS U/G quota build QA (branch only)
+
+on:
+  push:
+    branches:
+      - qa/talkman19-fs-aggregate-20261227
+
+permissions:
+  contents: read
+
+concurrency:
+  group: talkman19-arm64-fs-aggregate-quota-qa
+  cancel-in-progress: false
+
+jobs:
+  kernel:
+    if: github.repository == 'KrzysMak1/android_kernel_mmo_msm8994' && github.ref == 'refs/heads/qa/talkman19-fs-aggregate-20261227'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      LC_ALL: C
+      PROFILE: ordinary-f2fs-external-quota-build-only
+      OWNER_BASE: "59f4bb24d7f1da5ea7d4c564b63daf9c077eab1f"
+      OWNER_BASE_TREE: "152aad54ee4cf4af9599b9a2afbdf851fa8ad6fe"
+      QA_FS_TREE: "c5def04375f5ad26998e03cd010fd3e7412afaa8"
+      KBUILD_BUILD_TIMESTAMP: "Sun Dec 27 00:00:00 UTC 2026"
+      KBUILD_BUILD_USER: qa
+      KBUILD_BUILD_HOST: github-standard-runner
+      KBUILD_BUILD_VERSION: "1"
+    steps:
+      - name: Checkout exact branch event source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: kernel
+          fetch-depth: 5
+          persist-credentials: false
+
+      - name: Bind exact reviewed source
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse "$OWNER_BASE^{tree}")" = "$OWNER_BASE_TREE"
+          test "$(git rev-parse HEAD^)" = "$OWNER_BASE"
+          test "$(git rev-parse HEAD:fs)" = "$QA_FS_TREE"
+          test "$(git rev-parse HEAD:fs/erofs/Kconfig)" = 470c7d365dddf3e5e8e9196d939b8a9517e5aac2
+          test "$(git rev-parse HEAD:fs/erofs/codec_pool.h)" = 5af7bf3e242f33780d34e97d9204df6b065b4d00
+          test "$(git rev-parse HEAD:fs/erofs/data.c)" = 0958670d32c592656aec6b51f8b7d31a42a74988
+          test "$(git rev-parse HEAD:fs/erofs/decompressor_deflate.c)" = 1cc4a19e4a17ddb1c5305d47cd1b44f22722d7ca
+          test "$(git rev-parse HEAD:fs/erofs/decompressor_microlzma.c)" = 9ae8ee394ce1a2877917670c8796854cf69da0c4
+          test "$(git rev-parse HEAD:fs/erofs/decompressor_zstd.c)" = 0f31a53b43a7d2af8b574051df6b248d4f866902
+          test "$(git rev-parse HEAD:fs/erofs/inode.c)" = a8ee881630cc423521779cdde625abf2ff3f266b
+          test "$(git rev-parse HEAD:fs/erofs/internal.h)" = 28d07a640beb4672ac726d8e0c4b746192b9a5d3
+          test "$(git rev-parse HEAD:fs/erofs/mixed_worker.c)" = a3b2e54ed6f5575645d88d2284f03a180eabf8f8
+          test "$(git rev-parse HEAD:fs/erofs/super.c)" = 11b4571e98cb3b5c42a5190fc05f4b624159a1a2
+          test "$(git rev-parse HEAD:fs/f2fs/data.c)" = 9a76c0b2ab5a8d992b18e9289e53bd836381ec1f
+          test "$(git rev-parse HEAD:fs/f2fs/super.c)" = af9e28861b172537e8f9ce1d57e4ed2c38f83045
+          test "$(git rev-parse HEAD:fs/f2fs/sysfs.c)" = 70ab7816235a28c5cb8f44f6f9eb40912a0a356a
+          test "$(git rev-parse HEAD:fs/f2fs/xattr.c)" = bb40b32cec3ca94fe9aa3cf5d70cc47ef81fc98c
+          test "$(git rev-parse HEAD:arch/arm64/configs/mmo_defconfig)" = 5b87a441642794d90b89734613a88b12742e949c
+          expected_paths=(
+            .github/workflows/qa-arm64-fs-aggregate-quota.yml
+            .github/workflows/qa-arm64-fs-aggregate-v1.yml
+            .github/workflows/qa-arm64-fs-aggregate.yml
+            fs/erofs/Kconfig
+            fs/erofs/codec_pool.h
+            fs/erofs/data.c
+            fs/erofs/decompressor_deflate.c
+            fs/erofs/decompressor_microlzma.c
+            fs/erofs/decompressor_zstd.c
+            fs/erofs/inode.c
+            fs/erofs/internal.h
+            fs/erofs/mixed_worker.c
+            fs/erofs/super.c
+            fs/f2fs/data.c
+            fs/f2fs/super.c
+            fs/f2fs/sysfs.c
+            fs/f2fs/xattr.c
+          )
+          diff -u <(printf '%s\n' "${expected_paths[@]}" | LC_ALL=C sort) <(git diff --name-only "$OWNER_BASE" HEAD | LC_ALL=C sort)
+          test -z "$(git status --porcelain --untracked-files=all)"
+          git show -s --format='%H %T' HEAD
+
+      - name: Checkout pinned LineageOS ARM64 GCC
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9
+          ref: 5e030eafe024784a73cdf47e6936ac0dbfc763dc
+          path: tc-aarch64
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned LineageOS ARM32 GCC
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9
+          ref: 111258a10e017f067b27e6cfcea7619d753f3309
+          path: tc-arm
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install ordinary host build prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential bc bison flex libssl-dev libelf-dev libncurses-dev zlib1g-dev python3 perl gzip cpio ca-certificates
+          gcc --version
+          make --version
+          python3 --version
+          bc --version
+
+      - name: Check compiler identity and adapt only Python shebangs
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_toolchain() {
+            local dir="$1" prefix="$2" commit="$3" tree="$4" real_hash="$5" wrapper
+            test "$(git -C "$dir" rev-parse HEAD)" = "$commit"
+            test "$(git -C "$dir" rev-parse HEAD^{tree})" = "$tree"
+            test -z "$(git -C "$dir" status --porcelain --untracked-files=all)"
+            printf '%s  %s\n' "$real_hash" "$dir/bin/real-$prefix-gcc" | sha256sum -c
+            for wrapper in "$dir/bin/$prefix-gcc" "$dir/bin/$prefix-g++"; do
+              printf '%s  %s\n' d6feb5d499457af0e4ed41d45e008e61dc69a6b644940686703f2e8386461049 "$wrapper" | sha256sum -c
+              sed -i '1s|^#!/usr/bin/python$|#!/usr/bin/python3|' "$wrapper"
+              printf '%s  %s\n' 78a50fd89b4927046a0aa8e90f695f3cf7fc24367d5dc5de74c8e4a49823f008 "$wrapper" | sha256sum -c
+            done
+            diff -u <(printf '%s\n' "bin/$prefix-g++" "bin/$prefix-gcc" | LC_ALL=C sort) <(git -C "$dir" diff --name-only | LC_ALL=C sort)
+            "$dir/bin/$prefix-gcc" --version
+          }
+          check_toolchain tc-aarch64 aarch64-linux-android 5e030eafe024784a73cdf47e6936ac0dbfc763dc e7490667e01ac0301c96915927902e3e654437d0 d0778e4c07ba17c6d56859d74317c810a32497c31a72de630766f2bff727c867
+          check_toolchain tc-arm arm-linux-androideabi 111258a10e017f067b27e6cfcea7619d753f3309 e21ca99fc9d742dd0e44b1713360c60bee35d434 f723c62a4ea233c25914b0216ca9ae917fe99d3a7b67a780910a65e66143ff9b
+          df -h "$RUNNER_TEMP"
+          available=$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1)
+          test "$available" -ge 2147483648
+
+      - name: Real Kbuild configuration and ARM64 linked kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          kernel="$GITHUB_WORKSPACE/kernel"
+          out="$RUNNER_TEMP/talkman19-$PROFILE"
+          test ! -e "$out"
+          mkdir "$out"
+          export ARCH=arm64
+          export CROSS_COMPILE="$GITHUB_WORKSPACE/tc-aarch64/bin/aarch64-linux-android-"
+          export CROSS_COMPILE_ARM32="$GITHUB_WORKSPACE/tc-arm/bin/arm-linux-androideabi-"
+          export PATH="$GITHUB_WORKSPACE/tc-aarch64/bin:$GITHUB_WORKSPACE/tc-arm/bin:$PATH"
+          make -C "$kernel" O="$out" mmo_defconfig
+          positive=(
+            EXT4_FS EXT4_FS_SECURITY DM_VERITY SECURITY_SELINUX
+            F2FS_FS F2FS_STAT_FS F2FS_FS_XATTR F2FS_FS_POSIX_ACL F2FS_FS_SECURITY
+            QUOTA QFMT_V2
+          )
+          disabled=(EXT4_FS_POSIX_ACL QFMT_V1 EROFS_FS DM_VERITY_FEC F2FS_FAULT_INJECTION F2FS_FS_ENCRYPTION FS_ENCRYPTION)
+          for flag in "${positive[@]}"; do
+            "$kernel/scripts/config" --file "$out/.config" --enable "$flag"
+          done
+          for flag in "${disabled[@]}"; do
+            "$kernel/scripts/config" --file "$out/.config" --disable "$flag"
+          done
+          positive+=(QUOTACTL QUOTA_TREE)
+          make -C "$kernel" O="$out" olddefconfig
+          for flag in "${positive[@]}"; do
+            grep -Fx "CONFIG_$flag=y" "$out/.config"
+          done
+          for flag in "${disabled[@]}"; do
+            grep -Fx "# CONFIG_$flag is not set" "$out/.config"
+          done
+          cp "$out/.config" "$out/qa-config"
+          make -C "$kernel" O="$out" -j4 TALKMAN_COMPAT_DTBS=0 TALKMAN_HILL_FLASH=0 TALKMAN_FM=0 TALKMAN_USBC=0 TALKMAN_GLANCE=0 Image.gz-dtb
+          cmp "$out/qa-config" "$out/.config"
+          test -z "$(git -C "$kernel" status --porcelain --untracked-files=all)"
+
+      - name: Verify actual linked objects and board image composition
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/talkman19-$PROFILE"
+          boot="$out/arch/arm64/boot"
+          a="$boot/dts/msm8992-mmo-talkman.dtb"
+          b="$boot/dts/msm8994-mmo-cityman.dtb"
+          for file in "$out/vmlinux" "$out/System.map" "$boot/Image" "$boot/Image.gz" "$boot/Image.gz-dtb" "$a" "$b"; do
+            test -s "$file"
+          done
+          tc="$GITHUB_WORKSPACE/tc-aarch64/bin/aarch64-linux-android-"
+          "${tc}readelf" -h "$out/vmlinux" > "$out/qa-elf-header"
+          grep -E 'Machine:.*AArch64' "$out/qa-elf-header"
+          "${tc}nm" --defined-only "$out/vmlinux" > "$out/qa-symbols"
+          for symbol in ext4_fs_type verity_ctr selinux_init f2fs_fs_type f2fs_setxattr f2fs_fiemap dirty_segments_show f2fs_exit_sysfs f2fs_sb_release f2fs_quota_on f2fs_quota_off f2fs_quota_sync f2fs_quota_read f2fs_quota_write dquot_quota_on dquot_quota_off dquot_writeback_dquots dquot_quota_sync register_quota_format v2r0_quota_format v2r1_quota_format; do
+            grep -E "[[:space:]][a-zA-Z] $symbol$" "$out/qa-symbols"
+          done
+          for obj in fs/f2fs/f2fs.o fs/f2fs/data.o fs/f2fs/sysfs.o fs/f2fs/xattr.o fs/f2fs/super.o fs/quota/dquot.o fs/quota/quota.o fs/quota/kqid.o fs/quota/quota_v2.o fs/quota/quota_tree.o; do
+            test -s "$out/$obj"
+            "${tc}readelf" -h "$out/$obj" | grep -E 'Machine:.*AArch64'
+          done
+          if grep -Eq '[[:space:]][a-zA-Z] (erofs_fs_type|erofs_chunk_ro_fops|erofs_chunk_llseek|erofs_chunk_iops|erofs_chunk_fiemap|fscrypt_ioctl_set_policy)$' "$out/qa-symbols"; then
+            echo 'Unexpected EROFS or fscrypt linked object in external quota build-only profile'
+            exit 1
+          fi
+          gzip -dc "$boot/Image.gz" | cmp - "$boot/Image"
+          cat "$boot/Image.gz" "$a" "$b" | cmp - "$boot/Image.gz-dtb"
+          sha256sum "$out/.config" "$out/vmlinux" "$out/System.map" "$boot/Image" "$boot/Image.gz" "$boot/Image.gz-dtb" "$a" "$b"
+          echo "QA ordinary external U/G quota linked kernel and ordered Talkman/Cityman package verified for $PROFILE; build only, no mounted quota, project quota, ROM, or device claim."

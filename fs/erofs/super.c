@@ -248,7 +248,6 @@ static int erofs_load_deflate_profile(struct super_block *sb,
 	BUILD_BUG_ON(EROFS_SUPER_OFFSET + sizeof(*dsb) + sizeof(len) +
 		     sizeof(cfg) > EROFS_BLKSIZ);
 	if (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_DEFLATE_SINGLE) ||
-	    !z_erofs_deflate_context_ready() ||
 	    !erofs_single_codec_compat(sbi) ||
 	    le16_to_cpu(dsb->u1.available_compr_algs) != Z_EROFS_DEFLATE_DISK_MASK ||
 	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
@@ -262,6 +261,10 @@ static int erofs_load_deflate_profile(struct super_block *sb,
 	memcpy(&cfg, record + sizeof(len), sizeof(cfg));
 	if (cfg.windowbits != 15 || memchr_inv(cfg.reserved, 0, sizeof(cfg.reserved)))
 		return -EOPNOTSUPP;
+	if (!z_erofs_deflate_context_ready()) {
+		erofs_err(sb, "DEFLATE workspace unavailable");
+		return -ENOMEM;
+	}
 	sbi->available_compr_algs = Z_EROFS_DEFLATE_DISK_MASK;
 	return 0;
 }
@@ -278,7 +281,6 @@ static int erofs_load_microlzma_profile(struct super_block *sb,
 	BUILD_BUG_ON(EROFS_SUPER_OFFSET + sizeof(*dsb) + sizeof(len) +
 		     sizeof(cfg) > EROFS_BLKSIZ);
 	if (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_MICROLZMA_SINGLE) ||
-	    !z_erofs_microlzma_context_ready() ||
 	    !erofs_single_codec_compat(sbi) ||
 	    le16_to_cpu(dsb->u1.available_compr_algs) != Z_EROFS_MICROLZMA_DISK_MASK ||
 	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
@@ -294,6 +296,10 @@ static int erofs_load_microlzma_profile(struct super_block *sb,
 	    le16_to_cpu(cfg.format) ||
 	    memchr_inv(cfg.reserved, 0, sizeof(cfg.reserved)))
 		return -EOPNOTSUPP;
+	if (!z_erofs_microlzma_context_ready()) {
+		erofs_err(sb, "MicroLZMA workspace unavailable");
+		return -ENOMEM;
+	}
 	sbi->available_compr_algs = Z_EROFS_MICROLZMA_DISK_MASK;
 	return 0;
 }
@@ -310,7 +316,6 @@ static int erofs_load_zstd_profile(struct super_block *sb,
 	BUILD_BUG_ON(EROFS_SUPER_OFFSET + sizeof(*dsb) + sizeof(len) +
 		     sizeof(cfg) > EROFS_BLKSIZ);
 	if (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_ZSTD_SINGLE) ||
-	    !z_erofs_zstd_context_ready() ||
 	    !erofs_single_codec_compat(sbi) ||
 	    le16_to_cpu(dsb->u1.available_compr_algs) != Z_EROFS_ZSTD_DISK_MASK ||
 	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
@@ -325,6 +330,10 @@ static int erofs_load_zstd_profile(struct super_block *sb,
 	if (cfg.windowlog != 5 || cfg.format ||
 	    memchr_inv(cfg.reserved, 0, sizeof(cfg.reserved)))
 		return -EOPNOTSUPP;
+	if (!z_erofs_zstd_context_ready()) {
+		erofs_err(sb, "Zstd workspace unavailable");
+		return -ENOMEM;
+	}
 	sbi->available_compr_algs = Z_EROFS_ZSTD_DISK_MASK;
 	return 0;
 }

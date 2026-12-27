@@ -378,6 +378,16 @@ static int erofs_fill_symlink(struct inode *inode, void *data,
 	return 0;
 }
 
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+static const struct inode_operations erofs_chunk_iops = {
+	.getattr = erofs_getattr,
+	.getxattr = erofs_vfs_getxattr,
+	.listxattr = erofs_listxattr,
+	.get_acl = erofs_get_acl,
+	.fiemap = erofs_chunk_fiemap,
+};
+#endif
+
 static int erofs_fill_inode(struct inode *inode, int isdir)
 {
 	struct erofs_inode *vi = EROFS_I(inode);
@@ -396,7 +406,15 @@ static int erofs_fill_inode(struct inode *inode, int isdir)
 	switch (inode->i_mode & S_IFMT) {
 	case S_IFREG:
 		inode->i_op = &erofs_generic_iops;
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+		if (vi->datalayout == EROFS_INODE_CHUNK_BASED)
+			inode->i_op = &erofs_chunk_iops;
+#endif
 		inode->i_fop = &generic_ro_fops;
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+		if (vi->datalayout == EROFS_INODE_CHUNK_BASED)
+			inode->i_fop = &erofs_chunk_ro_fops;
+#endif
 		break;
 	case S_IFDIR:
 		inode->i_op = &erofs_dir_iops;

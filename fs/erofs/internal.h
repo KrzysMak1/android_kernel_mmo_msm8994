@@ -449,6 +449,9 @@ static inline unsigned int erofs_inode_datalayout(unsigned int value)
 extern const struct super_operations erofs_sops;
 
 extern const struct address_space_operations erofs_raw_access_aops;
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+extern const struct file_operations erofs_chunk_ro_fops;
+#endif
 #ifdef CONFIG_EROFS_FS_DIO
 bool erofs_dio_supported(struct inode *inode);
 extern const struct address_space_operations erofs_direct_access_aops;
@@ -538,6 +541,10 @@ static inline unsigned long erofs_inode_hash(erofs_nid_t nid)
 }
 
 extern const struct inode_operations erofs_generic_iops;
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+int erofs_chunk_fiemap(struct inode *inode, struct fiemap_extent_info *info,
+		      u64 start, u64 len);
+#endif
 extern const struct inode_operations erofs_symlink_iops;
 extern const struct inode_operations erofs_fast_symlink_iops;
 
