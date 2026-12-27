@@ -46,6 +46,8 @@
 #include <linux/sw_sync.h>
 #include <linux/file.h>
 #include <linux/kthread.h>
+#include <linux/power_supply.h>
+#include <linux/ktime.h>
 
 #include <linux/qcom_iommu.h>
 #include <linux/msm_iommu_domains.h>
@@ -54,6 +56,8 @@
 #include "mdss_mdp_splash_logo.h"
 #define CREATE_TRACE_POINTS
 #include "mdss_debug.h"
+#define MDSS_HBM_FB_IMPL
+#include "mdss_hbm.h"
 
 #ifdef CONFIG_FB_MSM_TRIPLE_BUFFER
 #define MDSS_FB_NUM 3
@@ -779,6 +783,8 @@ static DEVICE_ATTR(msm_fb_panel_status, S_IRUGO | S_IWUSR,
 	mdss_fb_get_panel_status, mdss_fb_force_panel_dead);
 static DEVICE_ATTR(msm_fb_dfps_mode, S_IRUGO | S_IWUSR,
 	mdss_fb_get_dfps_mode, mdss_fb_change_dfps_mode);
+static DEVICE_ATTR(hbm, S_IRUGO | S_IWUSR,
+	mdss_fb_get_hbm, mdss_fb_set_hbm);
 static struct attribute *mdss_fb_attrs[] = {
 	&dev_attr_msm_fb_type.attr,
 	&dev_attr_msm_fb_split.attr,
@@ -791,6 +797,7 @@ static struct attribute *mdss_fb_attrs[] = {
 	&dev_attr_msm_fb_thermal_level.attr,
 	&dev_attr_msm_fb_panel_status.attr,
 	&dev_attr_msm_fb_dfps_mode.attr,
+	&dev_attr_hbm.attr,
 	NULL,
 };
 
@@ -818,6 +825,10 @@ static void mdss_fb_shutdown(struct platform_device *pdev)
 	struct msm_fb_data_type *mfd = platform_get_drvdata(pdev);
 
 	mfd->shutdown_pending = true;
+	mdss_fb_hbm_force_off(mfd,
+		mdss_fb_is_power_on_interactive(mfd) &&
+		mfd->panel_info && !mfd->panel_info->panel_dead,
+		0);
 
 	/* wake up threads waiting on idle or kickoff queues */
 	wake_up_all(&mfd->idle_wait_q);
@@ -1047,6 +1058,7 @@ static int mdss_fb_probe(struct platform_device *pdev)
 		mfd->mdp.splash_init_fnc(mfd);
 
 	INIT_DELAYED_WORK(&mfd->idle_notify_work, __mdss_fb_idle_notify_work);
+	INIT_DELAYED_WORK(&mfd->hbm_work, mdss_fb_hbm_watchdog_work);
 
 	return rc;
 }
@@ -1090,6 +1102,8 @@ static int mdss_fb_remove(struct platform_device *pdev)
 		return -EINVAL;
 
 	mdss_panel_debugfs_cleanup(mfd->panel_info);
+
+	mdss_fb_hbm_force_off(mfd, false, 0);
 
 	if (mdss_fb_suspend_sub(mfd))
 		pr_err("msm_fb_remove: can't stop the device %d\n",
@@ -1378,7 +1392,13 @@ void mdss_fb_set_backlight(struct msm_fb_data_type *mfd, u32 bkl_lvl)
 		 * as well as setting bl_level to bkl_lvl even though the
 		 * backlight has been set to the scaled value.
 		 */
-		if (mfd->bl_level_scaled == temp) {
+		if (unlikely(mfd->hbm_level) &&
+		    mdss_fb_hbm_on_backlight_locked(mfd, temp)) {
+			if (mfd->bl_level != bkl_lvl)
+				bl_notify_needed = true;
+			mfd->bl_level = bkl_lvl;
+			mfd->bl_level_scaled = temp;
+		} else if (mfd->bl_level_scaled == temp) {
 			mfd->bl_level = bkl_lvl;
 		} else {
 			if (mfd->bl_level != bkl_lvl)
@@ -1524,6 +1544,11 @@ static int mdss_fb_blank_blank(struct msm_fb_data_type *mfd,
 			mfd->index);
 
 	mfd->op_enable = false;
+	mdss_fb_hbm_force_off(mfd,
+		mdss_fb_is_power_on_interactive(mfd) &&
+		!mfd->panel_info->panel_dead,
+		mdss_panel_is_power_off(req_power_state) ?
+		0 : mfd->bl_level_scaled);
 	if (mdss_panel_is_power_off(req_power_state)) {
 		/* Stop Display thread */
 		if (mfd->disp_thread)
@@ -1596,6 +1621,7 @@ static int mdss_fb_blank_unblank(struct msm_fb_data_type *mfd)
 	/* Reset the backlight only if the panel was off */
 	if (mdss_panel_is_power_off(cur_power_state)) {
 		mutex_lock(&mfd->bl_lock);
+		mfd->hbm_level = MDSS_HBM_OFF;
 		if (!mfd->bl_updated) {
 			/*
 			 * If in AD calibration mode then frameworks would not
@@ -4280,6 +4306,7 @@ void mdss_fb_report_panel_dead(struct msm_fb_data_type *mfd)
 	}
 
 	pdata->panel_info.panel_dead = true;
+	mdss_fb_hbm_force_off(mfd, false, 0);
 	kobject_uevent_env(&mfd->fbi->dev->kobj,
 		KOBJ_CHANGE, envp);
 	pr_err("Panel has gone bad, sending uevent - %s\n", envp[0]);

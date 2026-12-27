@@ -520,9 +520,15 @@ struct mdss_panel_timing {
 	struct mdss_mdp_pp_tear_check te;
 };
 
+#define MDSS_HBM_OFF	0
+#define MDSS_HBM_LOW	1	/* Duke 400-nit mode (0x53 |= 0x40) */
+#define MDSS_HBM_HIGH	2	/* Duke 550-nit mode (0x53 |= 0xc0) */
+
 struct mdss_panel_data {
 	struct mdss_panel_info panel_info;
 	void (*set_backlight) (struct mdss_panel_data *pdata, u32 bl_level);
+	int (*set_hbm) (struct mdss_panel_data *pdata, u32 hbm_level,
+			u32 bl_level);
 	bool (*lp_mode_ready) (struct mdss_panel_data *pdata);
 	unsigned char *mmss_cc_base;
 

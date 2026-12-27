@@ -291,6 +291,14 @@ struct msm_fb_data_type {
 	u32 bl_level_scaled;
 	struct mutex bl_lock;
 
+	u32 hbm_level;
+	s64 hbm_start_ms;
+	s64 hbm_last_exit_ms;
+	s64 hbm_session_ms;
+	s64 hbm_cooldown_until_ms;
+	bool hbm_restore;	/* leaving HBM failed, retry pending */
+	struct delayed_work hbm_work;
+
 	struct platform_device *pdev;
 
 	u32 mdp_fb_page_protection;

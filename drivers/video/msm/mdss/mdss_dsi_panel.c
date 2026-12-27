@@ -24,6 +24,8 @@
 #include <linux/string.h>
 
 #include "mdss_dsi.h"
+#define MDSS_HBM_PANEL_IMPL
+#include "mdss_hbm.h"
 
 #define DT_CMD_HDR 6
 #define MIN_REFRESH_RATE 30
@@ -2140,6 +2142,9 @@ int mdss_dsi_panel_init(struct device_node *node,
 	ctrl_pdata->low_power_config = mdss_dsi_panel_low_power_config;
 	ctrl_pdata->panel_data.lp_mode_ready = mdss_dsi_panel_lp_mode_ready;
 	ctrl_pdata->panel_data.set_backlight = mdss_dsi_panel_bl_ctrl;
+	if (ctrl_pdata->bklt_ctrl == BL_DCS_CMD &&
+	    mdss_dsi_panel_is_duke(pinfo))
+		ctrl_pdata->panel_data.set_hbm = mdss_dsi_panel_hbm_ctrl;
 	ctrl_pdata->switch_mode = mdss_dsi_panel_switch_mode;
 
 	return 0;
