@@ -427,6 +427,63 @@ static int z_erofs_shifted_transform(const struct z_erofs_decompress_req *rq,
 	return 0;
 }
 
+
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+/*
+ * Private literal-only composition. Caller retains the locked metadata
+ * lease and owns preprepared, exclusively writable output pages and their
+ * array. No codec lock, allocation, BIO, queue or page ownership transfer.
+ */
+int z_erofs_mixed_ztail_copy_literal(
+		const struct z_erofs_mixed_ztail_payload_lease *lease,
+		const struct z_erofs_decompress_req *rq, unsigned int nr_out)
+{
+	const struct z_erofs_mixed_ztail_map_tag *tag = &lease->tag;
+	struct super_block *sb = lease->sb;
+	struct page *page = lease->page;
+	unsigned int nr, i;
+
+	if (!lease->inode || !sb || !page || !lease->mapping ||
+	    lease->inode->i_sb != sb || rq->sb != sb ||
+	    !(sb->s_flags & MS_RDONLY) ||
+	    EROFS_SB(sb)->cache_strategy != EROFS_ZIP_CACHE_DISABLED ||
+	    !sb->s_bdev || !sb->s_bdev->bd_inode ||
+	    sb->s_bdev->bd_inode->i_mapping != lease->mapping ||
+	    lease->mapping->host != sb->s_bdev->bd_inode ||
+	    !PageLocked(page) || page->mapping != lease->mapping ||
+	    page->index != tag->metadata_block || !PageUptodate(page) ||
+	    PageError(page) || PageDirty(page) || PageWriteback(page) ||
+	    tag->nid != EROFS_I(lease->inode)->nid ||
+	    tag->headtype != Z_EROFS_VLE_CLUSTER_TYPE_PLAIN ||
+	    tag->runtime != Z_EROFS_COMPRESSION_SHIFTED ||
+	    !tag->metadata_size || tag->metadata_offset >= PAGE_SIZE ||
+	    tag->metadata_size > PAGE_SIZE - tag->metadata_offset ||
+	    tag->logical_size != tag->metadata_size ||
+	    tag->logical_start >= i_size_read(lease->inode) ||
+	    tag->logical_size != i_size_read(lease->inode) - tag->logical_start ||
+	    !rq->metadata_input || rq->inplace_io ||
+	    rq->alg != tag->runtime || !rq->in || *rq->in != page ||
+	    rq->pageofs_in != tag->metadata_offset ||
+	    rq->inputsize != tag->metadata_size ||
+	    rq->pageofs_out != (tag->logical_start & (PAGE_SIZE - 1)) ||
+	    !rq->outputsize || rq->outputsize > tag->logical_size ||
+	    (!rq->partial_decoding && rq->outputsize != tag->logical_size) ||
+	    !rq->out)
+		return -EOPNOTSUPP;
+
+	nr = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+	if (nr_out != nr)
+		return -EOPNOTSUPP;
+	for (i = 0; i < nr; ++i)
+		if (!rq->out[i] || rq->out[i] == page ||
+		    (i && rq->out[i] == rq->out[0]))
+			return -EOPNOTSUPP;
+
+	/* Only the static allocation-free copy; terminal put stays with caller. */
+	return z_erofs_shifted_transform(rq, NULL);
+}
+#endif
+
 int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 		       struct list_head *pagepool,
 		       struct z_erofs_deflate_ctx *ctx,

@@ -69,5 +69,10 @@ int z_erofs_mixed_ztail_payload_get(struct inode *inode,
 		const struct z_erofs_mixed_ztail_map_tag *expected,
 		struct z_erofs_mixed_ztail_payload_lease *lease);
 void z_erofs_mixed_ztail_payload_put(struct z_erofs_mixed_ztail_payload_lease *lease);
+/* Caller owns the lease until put, and exclusively writable output pages. */
+struct z_erofs_decompress_req;
+int z_erofs_mixed_ztail_copy_literal(
+		const struct z_erofs_mixed_ztail_payload_lease *lease,
+		const struct z_erofs_decompress_req *rq, unsigned int nr_out);
 #endif
 #endif
