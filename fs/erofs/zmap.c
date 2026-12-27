@@ -4,6 +4,10 @@
  *             https://www.huawei.com/
  */
 #include "compress.h"
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+#include "mixed_identity.h"
+#include "mixed_worker.h"
+#endif
 #include <asm/unaligned.h>
 #include <trace/events/erofs.h>
 
@@ -76,23 +80,53 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 	vi->z_algorithmtype[0] = h->h_algorithmtype & 15;
 	vi->z_algorithmtype[1] = h->h_algorithmtype >> 4;
 
-	if (vi->z_algorithmtype[0] >= Z_EROFS_COMPRESSION_MAX) {
-		erofs_err(sb, "unknown compression format %u for nid %llu, please upgrade kernel",
-			  vi->z_algorithmtype[0], vi->nid);
-		err = -EOPNOTSUPP;
-		goto unmap_done;
-	}
+	#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	if (erofs_mixed_config(sb)) {
+		struct z_erofs_mixed_inode_identity identity;
 
-	vi->z_logical_clusterbits = LOG_BLOCK_SIZE + (h->h_clusterbits & 7);
-	if ((erofs_sb_has_big_pcluster(EROFS_SB(sb)) ||
-	     erofs_sb_has_ztailpacking(EROFS_SB(sb))) &&
-	    (h->h_reserved1 || h->h_algorithmtype || h->h_clusterbits ||
-	     (vi->z_advise & ~(Z_EROFS_ADVISE_COMPACTED_2B |
-		Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2 |
-		(erofs_sb_has_ztailpacking(EROFS_SB(sb)) ?
-		 Z_EROFS_ADVISE_INLINE_PCLUSTER : 0))))) {
-		err = -EOPNOTSUPP;
-		goto unmap_done;
+		err = z_erofs_mixed_decode_inode_identity(erofs_mixed_config(sb),
+					h, vi->datalayout, &identity);
+		if (err)
+			goto unmap_done;
+		vi->z_logical_clusterbits = LOG_BLOCK_SIZE;
+	} else
+#endif
+	if (erofs_sb_uses_single_codec(EROFS_SB(sb))) {
+		if (h->h_algorithmtype !=
+		    (erofs_sb_is_deflate(EROFS_SB(sb)) ?
+		     Z_EROFS_COMPRESSION_DEFLATE_DISK :
+		     erofs_sb_is_microlzma(EROFS_SB(sb)) ?
+		     Z_EROFS_COMPRESSION_MICROLZMA_DISK :
+		     Z_EROFS_COMPRESSION_ZSTD_DISK) ||
+		    h->h_reserved1 || h->h_idata_size || h->h_clusterbits ||
+		    (vi->datalayout == EROFS_INODE_FLAT_COMPRESSION_LEGACY ?
+		     vi->z_advise != Z_EROFS_ADVISE_BIG_PCLUSTER_1 :
+		     vi->z_advise != (Z_EROFS_ADVISE_COMPACTED_2B |
+				      Z_EROFS_ADVISE_BIG_PCLUSTER_1 |
+				      Z_EROFS_ADVISE_BIG_PCLUSTER_2))) {
+			err = -EOPNOTSUPP;
+			goto unmap_done;
+		}
+		vi->z_logical_clusterbits = LOG_BLOCK_SIZE;
+	} else {
+		if (vi->z_algorithmtype[0] >= Z_EROFS_COMPRESSION_MAX) {
+			erofs_err(sb, "unknown compression format %u for nid %llu, please upgrade kernel",
+				  vi->z_algorithmtype[0], vi->nid);
+			err = -EOPNOTSUPP;
+			goto unmap_done;
+		}
+
+		vi->z_logical_clusterbits = LOG_BLOCK_SIZE + (h->h_clusterbits & 7);
+		if ((erofs_sb_has_big_pcluster(EROFS_SB(sb)) ||
+		     erofs_sb_has_ztailpacking(EROFS_SB(sb))) &&
+		    (h->h_reserved1 || h->h_algorithmtype || h->h_clusterbits ||
+		     (vi->z_advise & ~(Z_EROFS_ADVISE_COMPACTED_2B |
+			Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2 |
+			(erofs_sb_has_ztailpacking(EROFS_SB(sb)) ?
+			 Z_EROFS_ADVISE_INLINE_PCLUSTER : 0))))) {
+			err = -EOPNOTSUPP;
+			goto unmap_done;
+		}
 	}
 	if (!erofs_sb_has_big_pcluster(EROFS_SB(sb)) &&
 	    vi->z_advise & (Z_EROFS_ADVISE_BIG_PCLUSTER_1 |
@@ -538,8 +572,21 @@ static int z_erofs_get_extent_compressedlen(struct z_erofs_maprecorder *m,
 		return -EFSCORRUPTED;
 	}
 out:
-	if (!m->compressedlcs || m->compressedlcs >
-	    EROFS_I_SB(m->inode)->lz4.max_pclusterblks)
+	#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	if (erofs_mixed_config(m->inode->i_sb)) {
+		if (!z_erofs_mixed_physical_blocks_allowed(
+			erofs_mixed_config(m->inode->i_sb),
+			map->m_algorithmformat, m->compressedlcs))
+			return -EOPNOTSUPP;
+	} else
+#endif
+	if (z_erofs_pure_stream_8k(EROFS_I_SB(m->inode))) {
+		if (!z_erofs_pure_stream_8k_blocks(EROFS_I_SB(m->inode),
+				map->m_algorithmformat, m->compressedlcs))
+			return -EOPNOTSUPP;
+	} else if (!m->compressedlcs || m->compressedlcs >
+	    (erofs_sb_uses_single_codec(EROFS_I_SB(m->inode)) ? 1U :
+	     EROFS_I_SB(m->inode)->lz4.max_pclusterblks))
 		return -EOPNOTSUPP;
 	map->m_plen = (u64)m->compressedlcs << lclusterbits;
 	return 0;
@@ -635,8 +682,21 @@ static int z_erofs_do_map_blocks(struct inode *inode,
 	}
 
 	/* The resolved extent head, including lookback, owns the codec. */
-	map->m_algorithmformat = (map->m_flags & EROFS_MAP_ZIPPED) ?
-		vi->z_algorithmtype[0] : Z_EROFS_COMPRESSION_SHIFTED;
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	if (erofs_mixed_config(inode->i_sb)) {
+		struct z_erofs_mixed_inode_identity identity;
+
+		err = z_erofs_mixed_identity_from_disk(erofs_mixed_config(inode->i_sb),
+					vi->z_algorithmtype[0], &identity);
+		if (!err)
+			err = z_erofs_mixed_map_format(&identity, m.type, map);
+		if (err)
+			goto unmap_out;
+	} else
+#endif
+		map->m_algorithmformat = z_erofs_pure_runtime_format(EROFS_I_SB(inode),
+				!!(map->m_flags & EROFS_MAP_ZIPPED),
+				vi->z_algorithmtype[0]);
 
 	if (findtail) {
 		u64 devicebytes = blknr_to_addr(EROFS_I_SB(inode)->blocks);
@@ -690,3 +750,25 @@ int z_erofs_map_blocks_iter(struct inode *inode,
 {
 	return z_erofs_do_map_blocks(inode, map, flags, false);
 }
+
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+/*
+ * Dormant mixed map identity. The caller must already own the resolved
+ * HEAD1 or PLAIN head, before subsequent lookahead changes its type.
+ * Only the immutable mixed-config mapper calls this helper.
+ */
+int z_erofs_mixed_map_format(const struct z_erofs_mixed_inode_identity *identity,
+			    unsigned int headtype, struct erofs_map_blocks *map)
+{
+	u8 runtime;
+	int ret = z_erofs_mixed_resolved_runtime(identity, headtype, &runtime);
+
+	if (ret)
+		return ret;
+	if (!!(map->m_flags & EROFS_MAP_ZIPPED) !=
+	    (headtype == Z_EROFS_VLE_CLUSTER_TYPE_HEAD))
+		return -EOPNOTSUPP;
+	map->m_algorithmformat = runtime;
+	return 0;
+}
+#endif

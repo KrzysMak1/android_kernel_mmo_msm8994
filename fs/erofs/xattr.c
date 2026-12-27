@@ -5,6 +5,7 @@
  */
 #include <linux/security.h>
 #include "xattr.h"
+#include "bounded_geometry.h"
 
 struct xattr_iter {
 	struct super_block *sb;
@@ -223,6 +224,18 @@ static int inline_xattr_iter_begin(struct xattr_iter *it,
 	return vi->xattr_isize - xattr_header_sz;
 }
 
+#ifdef EROFS_BOUNDED_GEOMETRY
+/* Only a shared entry in a selected bounded superblock needs this bound. */
+static bool bounded_shared_xattr_span(const struct xattr_iter *it,
+				     unsigned int bytes)
+{
+	u64 end = blknr_to_addr((u64)EROFS_SB(it->sb)->blocks);
+	u64 pos = blknr_to_addr((u64)it->blkaddr) + it->ofs;
+
+	return pos < end && bytes <= end - pos;
+}
+#endif
+
 /*
  * Regardless of success or failure, `xattr_foreach' will end up with
  * `ofs' pointing to the next xattr item rather than an arbitrary position.
@@ -245,7 +258,17 @@ static int xattr_foreach(struct xattr_iter *it,
 	 *    since we do EROFS_XATTR_ALIGN
 	 *    therefore entry should be in the page
 	 */
+#ifdef EROFS_BOUNDED_GEOMETRY
+	if (!tlimit && erofs_bounded_geometry_enabled(it->sb) &&
+	    !bounded_shared_xattr_span(it, sizeof(entry)))
+		return -EFSCORRUPTED;
+#endif
 	entry = *(struct erofs_xattr_entry *)(it->kaddr + it->ofs);
+#ifdef EROFS_BOUNDED_GEOMETRY
+	if (!tlimit && erofs_bounded_geometry_enabled(it->sb) &&
+	    !bounded_shared_xattr_span(it, erofs_xattr_entry_size(&entry)))
+		return -EFSCORRUPTED;
+#endif
 	if (tlimit) {
 		unsigned int entry_sz = erofs_xattr_entry_size(&entry);
 
@@ -399,19 +422,58 @@ static int inline_getxattr(struct inode *inode, struct getxattr_iter *it)
 	return ret ? ret : it->buffer_size;
 }
 
+#ifdef EROFS_BOUNDED_GEOMETRY
+/* Same shared entry positioning for both existing get/list readers. */
+static int shared_xattr_position(struct inode *inode, unsigned int id,
+				 erofs_blk_t *blkaddr, unsigned int *ofs)
+{
+	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
+
+	if (erofs_bounded_geometry_enabled(inode->i_sb)) {
+		u64 pos = blknr_to_addr((u64)sbi->xattr_blkaddr) +
+			  (u64)id * sizeof(__le32);
+		u64 end = blknr_to_addr((u64)sbi->blocks);
+
+		if (pos >= end || sizeof(struct erofs_xattr_entry) > end - pos)
+			return -EFSCORRUPTED;
+		*blkaddr = erofs_blknr(pos);
+		*ofs = erofs_blkoff(pos);
+		return 0;
+	}
+	*blkaddr = xattrblock_addr(sbi, id);
+	*ofs = xattrblock_offset(sbi, id);
+	return 0;
+}
+
+#endif
+
 static int shared_getxattr(struct inode *inode, struct getxattr_iter *it)
 {
 	struct erofs_inode *const vi = EROFS_I(inode);
 	struct super_block *const sb = inode->i_sb;
+#ifndef EROFS_BOUNDED_GEOMETRY
 	struct erofs_sb_info *const sbi = EROFS_SB(sb);
+#endif
 	unsigned int i;
 	int ret = -ENOATTR;
 
 	for (i = 0; i < vi->xattr_shared_count; ++i) {
+#ifdef EROFS_BOUNDED_GEOMETRY
+		erofs_blk_t blkaddr;
+
+		ret = shared_xattr_position(inode, vi->xattr_shared_xattrs[i],
+					    &blkaddr, &it->it.ofs);
+		if (ret) {
+			if (i)
+				xattr_iter_end_final(&it->it);
+			return ret;
+		}
+#else
 		erofs_blk_t blkaddr =
 			xattrblock_addr(sbi, vi->xattr_shared_xattrs[i]);
 
 		it->it.ofs = xattrblock_offset(sbi, vi->xattr_shared_xattrs[i]);
+#endif
 
 		if (!i || blkaddr != it->it.blkaddr) {
 			if (i)
@@ -684,15 +746,29 @@ static int shared_listxattr(struct listxattr_iter *it)
 	struct inode *const inode = it->dentry->d_inode;
 	struct erofs_inode *const vi = EROFS_I(inode);
 	struct super_block *const sb = inode->i_sb;
+#ifndef EROFS_BOUNDED_GEOMETRY
 	struct erofs_sb_info *const sbi = EROFS_SB(sb);
+#endif
 	unsigned int i;
 	int ret = 0;
 
 	for (i = 0; i < vi->xattr_shared_count; ++i) {
+#ifdef EROFS_BOUNDED_GEOMETRY
+		erofs_blk_t blkaddr;
+
+		ret = shared_xattr_position(inode, vi->xattr_shared_xattrs[i],
+					    &blkaddr, &it->it.ofs);
+		if (ret) {
+			if (i)
+				xattr_iter_end_final(&it->it);
+			return ret;
+		}
+#else
 		erofs_blk_t blkaddr =
 			xattrblock_addr(sbi, vi->xattr_shared_xattrs[i]);
 
 		it->it.ofs = xattrblock_offset(sbi, vi->xattr_shared_xattrs[i]);
+#endif
 		if (!i || blkaddr != it->it.blkaddr) {
 			if (i)
 				xattr_iter_end(&it->it, true);

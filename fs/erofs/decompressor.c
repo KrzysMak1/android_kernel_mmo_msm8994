@@ -3,9 +3,15 @@
  * Copyright (C) 2019 HUAWEI, Inc.
  *             https://www.huawei.com/
  */
-#include "compress.h"
+#include "deflate.h"
+#include "microlzma.h"
+#include "zstd_workspace.h"
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+#include "mixed_identity.h"
+#include "zdata.h"
+#endif
 #include <linux/module.h>
-#include "lz4-private/lz4.h"
+#include <linux/lz4-bounded.h>
 
 #ifndef LZ4_DISTANCE_MAX	/* history window size */
 #define LZ4_DISTANCE_MAX 65535	/* set to maximum value by default */
@@ -422,7 +428,10 @@ static int z_erofs_shifted_transform(const struct z_erofs_decompress_req *rq,
 }
 
 int z_erofs_decompress(struct z_erofs_decompress_req *rq,
-		       struct list_head *pagepool)
+		       struct list_head *pagepool,
+		       struct z_erofs_deflate_ctx *ctx,
+		       struct xz_dec_microlzma *microlzma,
+		       struct z_erofs_zstd_ctx *zstd)
 {
 	if (rq->metadata_input) {
 		unsigned int i, nr;
@@ -445,6 +454,42 @@ int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 	} else if (rq->pageofs_in) {
 		return -EOPNOTSUPP;
 	}
+	/* Private pure stream owner; current mounts never supply this policy. */
+	if (z_erofs_pure_stream_8k(EROFS_SB(rq->sb))) {
+		unsigned int i, j, nr;
+
+		if (rq->metadata_input || rq->inplace_io || !PAGE_ALIGNED(rq->inputsize) ||
+		    !z_erofs_pure_stream_8k_blocks(EROFS_SB(rq->sb), rq->alg,
+						rq->inputsize >> PAGE_SHIFT) ||
+		    !rq->in || !rq->out || !rq->outputsize || rq->pageofs_out >= PAGE_SIZE ||
+		    rq->outputsize > (8U << 20) - rq->pageofs_out ||
+		    (rq->alg == Z_EROFS_COMPRESSION_SHIFTED && rq->outputsize > PAGE_SIZE))
+			return -EOPNOTSUPP;
+		nr = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+		for (i = 0; i < rq->inputsize >> PAGE_SHIFT; ++i) {
+			if (!rq->in[i])
+				return -EOPNOTSUPP;
+			for (j = 0; j < nr; ++j)
+				if (rq->out[j] == rq->in[i])
+					return -EOPNOTSUPP;
+		}
+		if (rq->inputsize == 2 * PAGE_SIZE) {
+#ifdef CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE
+			if (rq->alg == Z_EROFS_COMPRESSION_DEFLATE_RUNTIME)
+				return ctx ? z_erofs_deflate_decompress_8k(rq, ctx->workspace,
+								ctx->scratch) : -EOPNOTSUPP;
+#endif
+#ifdef CONFIG_EROFS_FS_ZIP_MICROLZMA_WORKSPACE
+			if (rq->alg == Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME)
+				return microlzma ? z_erofs_microlzma_decompress_8k(rq, microlzma) : -EOPNOTSUPP;
+#endif
+#ifdef CONFIG_EROFS_FS_ZIP_ZSTD_WORKSPACE
+			if (rq->alg == Z_EROFS_COMPRESSION_ZSTD_RUNTIME)
+				return zstd ? z_erofs_zstd_decompress_8k(rq, zstd) : -EOPNOTSUPP;
+#endif
+			return -EOPNOTSUPP;
+		}
+	}
 	/* Multi-block compressed input has separate reserved pages. */
 	if (rq->inputsize > PAGE_SIZE &&
 	    (rq->alg != Z_EROFS_COMPRESSION_LZ4 || rq->inplace_io ||
@@ -452,5 +497,55 @@ int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 		return -EOPNOTSUPP;
 	if (rq->alg == Z_EROFS_COMPRESSION_SHIFTED)
 		return z_erofs_shifted_transform(rq, pagepool);
+#ifdef CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE
+	if (rq->alg == Z_EROFS_COMPRESSION_DEFLATE_RUNTIME)
+		return ctx ? z_erofs_deflate_decompress(rq, ctx->workspace,
+						       ctx->scratch) : -EOPNOTSUPP;
+#endif
+#ifdef CONFIG_EROFS_FS_ZIP_MICROLZMA_WORKSPACE
+	if (rq->alg == Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME)
+		return microlzma ? z_erofs_microlzma_decompress(rq, microlzma) :
+				   -EOPNOTSUPP;
+#endif
+#ifdef CONFIG_EROFS_FS_ZIP_ZSTD_WORKSPACE
+	if (rq->alg == Z_EROFS_COMPRESSION_ZSTD_RUNTIME)
+		return zstd ? z_erofs_zstd_decompress(rq, zstd) :
+				   -EOPNOTSUPP;
+#endif
+	if (rq->alg != Z_EROFS_COMPRESSION_LZ4)
+		return -EOPNOTSUPP;
 	return z_erofs_decompress_generic(rq, pagepool);
 }
+
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+/*
+ * Dormant mixed worker contract. The caller must own the complete valid
+ * request and output array. No workspace/dispatch caller uses this gate.
+ */
+int z_erofs_mixed_request_check(const struct z_erofs_mixed_cfgs *cfg,
+				const struct z_erofs_decompress_req *rq)
+{
+	unsigned int i, j, nr, input_pages;
+
+	if (rq->metadata_input || rq->inplace_io || rq->pageofs_in ||
+	    !PAGE_ALIGNED(rq->inputsize) || rq->pageofs_out >= PAGE_SIZE ||
+	    !z_erofs_mixed_physical_blocks_allowed(cfg, rq->alg,
+						rq->inputsize >> PAGE_SHIFT) ||
+	    !rq->outputsize || !rq->in || !*rq->in || !rq->out ||
+	    rq->outputsize > (u64)Z_EROFS_VMAP_GLOBAL_PAGES * PAGE_SIZE -
+			     rq->pageofs_out ||
+	    (rq->alg == Z_EROFS_COMPRESSION_SHIFTED &&
+	     rq->outputsize > PAGE_SIZE))
+		return -EOPNOTSUPP;
+	input_pages = rq->inputsize >> PAGE_SHIFT;
+	nr = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+	for (i = 0; i < input_pages; ++i) {
+		if (!rq->in[i])
+			return -EOPNOTSUPP;
+		for (j = 0; j < nr; ++j)
+			if (rq->out[j] == rq->in[i])
+				return -EOPNOTSUPP;
+	}
+	return 0;
+}
+#endif

@@ -1,0 +1,41 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef __EROFS_FS_DEFLATE_H
+#define __EROFS_FS_DEFLATE_H
+
+#include "compress.h"
+
+/*
+ * One physical input page, raw DEFLATE, optional leading zero padding.
+ * Caller owns an exclusive zlib workspace (zlib_inflate_workspacesize())
+ * and PAGE_SIZE scratch buffer. Inputs, output pages and scratch must be
+ * distinct; omitted output slots use scratch. Call in sleepable context.
+ * No page reference, request field, mapping ownership or page state transfer.
+ */
+int z_erofs_deflate_decompress(const struct z_erofs_decompress_req *rq,
+			      void *workspace, u8 *scratch);
+/* Dormant two-page entry; identical exclusive provider ownership. */
+int z_erofs_deflate_decompress_8k(const struct z_erofs_decompress_req *rq,
+			      void *workspace, u8 *scratch);
+
+#ifdef CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE
+struct z_erofs_deflate_ctx {
+	void *workspace;
+	u8 *scratch;
+};
+void z_erofs_deflate_context_init(void);
+void z_erofs_deflate_context_exit(void);
+bool z_erofs_deflate_context_ready(void);
+struct z_erofs_deflate_ctx *z_erofs_deflate_context_get(void);
+void z_erofs_deflate_context_put(struct z_erofs_deflate_ctx *ctx);
+#else
+static inline void z_erofs_deflate_context_init(void) {}
+static inline void z_erofs_deflate_context_exit(void) {}
+static inline bool z_erofs_deflate_context_ready(void) { return false; }
+static inline struct z_erofs_deflate_ctx *z_erofs_deflate_context_get(void)
+{
+	return NULL;
+}
+static inline void z_erofs_deflate_context_put(struct z_erofs_deflate_ctx *ctx) {}
+#endif
+
+#endif

@@ -69,6 +69,23 @@ struct erofs_sb_lz4_info {
 	u16 max_pclusterblks;
 };
 
+/*
+ * An isolated CPU-order description of the validated disk records.
+ * The mask is the on-disk algorithm bitmap, never a runtime codec ID.
+ * Absent algorithm fields stay zero. This value owns no workspace.
+ */
+struct z_erofs_mixed_cfgs {
+	u16 disk_mask;
+	u16 record_bytes;
+	u16 lz4_distance;
+	u16 lz4_pcluster_blocks;
+	u32 microlzma_dict;
+	u8 deflate_windowbits;
+	u8 zstd_windowlog;
+	/* Private owner policy, not a serialized disk width. */
+	u16 stream_8k_mask;
+};
+
 struct erofs_sb_info {
 #ifdef CONFIG_EROFS_FS_ZIP
 	/* list for all registered superblocks, mainly for shrinker */
@@ -90,6 +107,8 @@ struct erofs_sb_info {
 
 	/* current strategy of how to use managed cache */
 	unsigned char cache_strategy;
+	/* Private pure stream runtime authority; zero for every current mount. */
+	u8 pure_stream_8k_runtime;
 
 	/* pseudo inode to manage cached pages */
 	struct inode *managed_cache;
@@ -120,6 +139,11 @@ struct erofs_sb_info {
 	u32 feature_incompat;
 
 	unsigned int mount_opt;
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	/* Immutable after the future pre-publication config owner succeeds. */
+	struct z_erofs_mixed_cfgs mixed_cfg;
+	unsigned long mixed_cfg_ready;
+#endif
 };
 
 #define EROFS_SB(sb) ((struct erofs_sb_info *)(sb)->s_fs_info)
@@ -275,10 +299,32 @@ EROFS_FEATURE_FUNCS(sb_chksum, compat, COMPAT_SB_CHKSUM)
 
 #ifdef CONFIG_EROFS_FS_ZIP
 /* One immutable physical-size policy for collection and codec entry. */
+static inline bool erofs_sb_is_deflate(struct erofs_sb_info *sbi)
+{
+	return sbi->available_compr_algs == Z_EROFS_DEFLATE_DISK_MASK;
+}
+
+static inline bool erofs_sb_is_microlzma(struct erofs_sb_info *sbi)
+{
+	return sbi->available_compr_algs == Z_EROFS_MICROLZMA_DISK_MASK;
+}
+
+static inline bool erofs_sb_is_zstd(struct erofs_sb_info *sbi)
+{
+	return sbi->available_compr_algs == Z_EROFS_ZSTD_DISK_MASK;
+}
+
+static inline bool erofs_sb_uses_single_codec(struct erofs_sb_info *sbi)
+{
+	return erofs_sb_is_deflate(sbi) || erofs_sb_is_microlzma(sbi) ||
+	       erofs_sb_is_zstd(sbi);
+}
+
 static inline bool erofs_lz4_multiblock_supported(struct erofs_sb_info *sbi,
 						u64 inputsize)
 {
-	return inputsize > PAGE_SIZE && PAGE_ALIGNED(inputsize) &&
+	return !erofs_sb_uses_single_codec(sbi) &&
+	       inputsize > PAGE_SIZE && PAGE_ALIGNED(inputsize) &&
 	       (inputsize >> PAGE_SHIFT) <= EROFS_LZ4_MAX_PCLUSTER_BLOCKS &&
 	       (inputsize >> PAGE_SHIFT) <= sbi->lz4.max_pclusterblks &&
 	       erofs_sb_has_big_pcluster(sbi) && erofs_sb_has_lz4_0padding(sbi);

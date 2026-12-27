@@ -12,6 +12,8 @@
 #define EROFS_SUPER_OFFSET      1024
 
 #define EROFS_FEATURE_COMPAT_SB_CHKSUM          0x00000001
+#define EROFS_FEATURE_COMPAT_MTIME              0x00000002
+#define EROFS_FEATURE_COMPAT_XATTR_FILTER       0x00000004
 
 /*
  * Any bits that aren't in EROFS_ALL_FEATURE_INCOMPAT should
@@ -191,11 +193,16 @@ struct erofs_inode_extended {
  * for read-only fs, no need to introduce h_refcount
  */
 struct erofs_xattr_ibody_header {
-	__le32 h_reserved;
+	__le32 h_name_filter;          /* bit 1 indicates not-present */
 	__u8   h_shared_count;
 	__u8   h_reserved2[7];
 	__le32 h_shared_xattrs[0];      /* shared xattr id array */
 };
+
+#define EROFS_XATTR_FILTER_BITS         32
+#define EROFS_XATTR_FILTER_SEED         0x25BBE08F
+/* Byte offset within the legacy superblock reserved2 array. */
+#define EROFS_XATTR_FILTER_RESERVED    18
 
 /* Name indexes */
 #define EROFS_XATTR_INDEX_USER              1
@@ -240,6 +247,35 @@ enum {
 	Z_EROFS_COMPRESSION_MAX
 };
 #define Z_EROFS_ALL_COMPR_ALGS		(1 << (Z_EROFS_COMPRESSION_MAX - 1))
+
+/* Selected disk IDs are distinct from internal literal/codec IDs. */
+#define Z_EROFS_COMPRESSION_MICROLZMA_DISK 1
+#define Z_EROFS_MICROLZMA_DISK_MASK (1U << Z_EROFS_COMPRESSION_MICROLZMA_DISK)
+
+struct z_erofs_microlzma_cfgs {
+	__le32 dict_size;
+	__le16 format;
+	u8 reserved[8];
+} __packed;
+
+
+#define Z_EROFS_COMPRESSION_ZSTD_DISK 3
+#define Z_EROFS_ZSTD_DISK_MASK (1U << Z_EROFS_COMPRESSION_ZSTD_DISK)
+
+struct z_erofs_zstd_cfgs {
+	u8 format;
+	u8 windowlog;
+	u8 reserved[4];
+} __packed;
+
+
+#define Z_EROFS_COMPRESSION_DEFLATE_DISK 2
+#define Z_EROFS_DEFLATE_DISK_MASK (1U << Z_EROFS_COMPRESSION_DEFLATE_DISK)
+
+struct z_erofs_deflate_cfgs {
+	u8 windowbits;
+	u8 reserved[5];
+} __packed;
 
 /* 14 bytes (+ length field = 16 bytes) */
 struct z_erofs_lz4_cfgs {

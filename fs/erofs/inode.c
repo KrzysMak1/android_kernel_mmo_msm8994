@@ -4,9 +4,66 @@
  *             https://www.huawei.com/
  */
 #include "xattr.h"
+#include "bounded_geometry.h"
 #include <linux/namei.h>
 
 #include <trace/events/erofs.h>
+
+#ifdef EROFS_BOUNDED_GEOMETRY
+bool erofs_bounded_inode_span_valid(struct erofs_sb_info *sbi,
+				  erofs_nid_t nid, u64 bytes)
+{
+	u64 base = blknr_to_addr((u64)sbi->meta_blkaddr);
+	u64 end = blknr_to_addr((u64)sbi->blocks);
+	u64 pos;
+
+	if (!bytes || sbi->islotbits != 5 || base >= end ||
+	    nid > ((end - base - 1) >> sbi->islotbits))
+		return false;
+	pos = iloc(sbi, nid);
+	return bytes <= end - pos;
+}
+
+/* Validate the full raw block run and optional inline data tail. */
+int erofs_bounded_flat_geometry(struct inode *inode)
+{
+	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
+	struct erofs_inode *vi = EROFS_I(inode);
+	u64 size = i_size_read(inode), rawbytes, pos;
+	u64 meta = (u64)vi->inode_isize + vi->xattr_isize;
+	u64 end = blknr_to_addr((u64)sbi->blocks);
+
+	if ((!S_ISREG(inode->i_mode) && !S_ISDIR(inode->i_mode) &&
+	     !S_ISLNK(inode->i_mode)) ||
+	    (vi->datalayout != EROFS_INODE_FLAT_PLAIN &&
+	     vi->datalayout != EROFS_INODE_FLAT_INLINE) ||
+	    !erofs_bounded_inode_span_valid(sbi, vi->nid, meta))
+		return -EOPNOTSUPP;
+	if (!size)
+		return S_ISREG(inode->i_mode) &&
+		       vi->datalayout == EROFS_INODE_FLAT_PLAIN ? 0 : -EOPNOTSUPP;
+	rawbytes = round_up(size, (u64)EROFS_BLKSIZ);
+	if (vi->datalayout == EROFS_INODE_FLAT_INLINE) {
+		rawbytes -= EROFS_BLKSIZ;
+		pos = iloc(sbi, vi->nid) + meta;
+		if (!erofs_bounded_inode_span_valid(sbi, vi->nid, meta + size - rawbytes) ||
+		    size - rawbytes > EROFS_BLKSIZ - erofs_blkoff(pos))
+			return -EOPNOTSUPP;
+	}
+	pos = blknr_to_addr((u64)vi->raw_blkaddr);
+	if (rawbytes && (pos >= end || rawbytes > end - pos))
+		return -EOPNOTSUPP;
+	return 0;
+}
+/* The qualified producer keeps root as an ordinary raw directory. */
+int erofs_bounded_root_geometry(struct inode *inode)
+{
+	if (!S_ISDIR(inode->i_mode))
+		return -EOPNOTSUPP;
+	return erofs_bounded_flat_geometry(inode);
+}
+
+#endif
 
 /*
  * if inode is successfully read, return its inode page (or sometimes
@@ -28,6 +85,12 @@ static struct page *erofs_read_inode(struct inode *inode,
 	unsigned int ifmt;
 	int err;
 
+#ifdef EROFS_BOUNDED_GEOMETRY
+	if (erofs_bounded_geometry_enabled(sb) &&
+	    !erofs_bounded_inode_span_valid(sbi, vi->nid,
+					 sizeof(struct erofs_inode_compact)))
+		return ERR_PTR(-EFSCORRUPTED);
+#endif
 #ifdef CONFIG_EROFS_FS_CHUNKED_FILE
 	if (erofs_sb_has_chunked_file(sbi) &&
 	    !erofs_chunk_inode_slot_valid(sbi, vi->nid))
@@ -71,6 +134,13 @@ static struct page *erofs_read_inode(struct inode *inode,
 	switch (erofs_inode_version(ifmt)) {
 	case EROFS_INODE_LAYOUT_EXTENDED:
 		vi->inode_isize = sizeof(struct erofs_inode_extended);
+#ifdef EROFS_BOUNDED_GEOMETRY
+		if (erofs_bounded_geometry_enabled(sb) &&
+		    !erofs_bounded_inode_span_valid(sbi, vi->nid, vi->inode_isize)) {
+			err = -EFSCORRUPTED;
+			goto err_out;
+		}
+#endif
 		/* check if the inode acrosses page boundary */
 		if (*ofs + vi->inode_isize <= PAGE_SIZE) {
 			*ofs += vi->inode_isize;
@@ -191,6 +261,32 @@ static struct page *erofs_read_inode(struct inode *inode,
 		goto err_out;
 	}
 
+#ifdef EROFS_BOUNDED_GEOMETRY
+	if (erofs_bounded_geometry_enabled(sb)) {
+		u64 meta = (u64)vi->inode_isize + vi->xattr_isize;
+
+		if (erofs_inode_is_data_compressed(vi->datalayout)) {
+			if (!S_ISREG(inode->i_mode)) {
+				err = -EOPNOTSUPP;
+				goto err_out;
+			}
+			meta = ALIGN(meta, 8) + sizeof(struct z_erofs_map_header);
+		}
+		if (!erofs_bounded_inode_span_valid(sbi, vi->nid, meta)) {
+			err = -EFSCORRUPTED;
+			goto err_out;
+		}
+		err = 0;
+		if (vi->nid == sbi->root_nid)
+			err = erofs_bounded_root_geometry(inode);
+		else if (!erofs_inode_is_data_compressed(vi->datalayout) &&
+			 (S_ISREG(inode->i_mode) || S_ISDIR(inode->i_mode) ||
+			  S_ISLNK(inode->i_mode)))
+			err = erofs_bounded_flat_geometry(inode);
+		if (err)
+			goto err_out;
+	}
+#endif
 #ifdef CONFIG_EROFS_FS_CHUNKED_FILE
 	if (vi->datalayout == EROFS_INODE_CHUNK_BASED) {
 		u32 summary;

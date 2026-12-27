@@ -10,6 +10,14 @@
 #include <linux/seq_file.h>
 #include <linux/crc32c.h>
 #include "xattr.h"
+#include "compress.h"
+#include "bounded_geometry.h"
+#include "deflate.h"
+#include "microlzma.h"
+#include "zstd_workspace.h"
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+#include "mixed_worker.h"
+#endif
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/erofs.h>
@@ -46,7 +54,10 @@ void _erofs_info(struct super_block *sb, const char *function,
 	va_end(args);
 }
 
-static int erofs_superblock_csum_verify(struct super_block *sb, void *sbdata)
+#ifndef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+static
+#endif
+int erofs_superblock_csum_verify(struct super_block *sb, void *sbdata)
 {
 	struct erofs_super_block *dsb;
 	u32 expected_crc, crc;
@@ -142,10 +153,21 @@ static bool check_layout_compatibility(struct super_block *sb,
 	/*
 	 * The Android 12L profile stays single-block by default. The shared
 	 * COMPR_CFGS/BIG_PCLUSTER bit is supported only by the separately
-	 * selected bounded LZ4 profile, with its config checked below.
+	 * selected bounded profiles, with their configs checked below.
 	 */
 	if (feature & EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER) {
-		if (!IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER) ||
+		if ((!IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER) &&
+		     !(feature == (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+				   EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) &&
+		       ((IS_ENABLED(CONFIG_EROFS_FS_ZIP_DEFLATE_SINGLE) &&
+			 le16_to_cpu(dsb->u1.available_compr_algs) ==
+				   Z_EROFS_DEFLATE_DISK_MASK) ||
+			(IS_ENABLED(CONFIG_EROFS_FS_ZIP_MICROLZMA_SINGLE) &&
+			 le16_to_cpu(dsb->u1.available_compr_algs) ==
+				   Z_EROFS_MICROLZMA_DISK_MASK) ||
+			(IS_ENABLED(CONFIG_EROFS_FS_ZIP_ZSTD_SINGLE) &&
+			 le16_to_cpu(dsb->u1.available_compr_algs) ==
+				   Z_EROFS_ZSTD_DISK_MASK)))) ||
 		    !(feature & EROFS_FEATURE_INCOMPAT_LZ4_0PADDING)) {
 			erofs_err(sb, "compression configuration outside selected profile");
 			return false;
@@ -155,6 +177,158 @@ static bool check_layout_compatibility(struct super_block *sb,
 }
 
 #ifdef CONFIG_EROFS_FS_ZIP
+/*
+ * The standard name filter occupies the existing xattr ibody header
+ * and is only an optional lookup acceleration. Our xattr reader still
+ * visits the real inline and shared entries; no negative filter lookup
+ * is performed. Keep the existing stricter pure codec admission policy
+ * unless explicitly selected, and retain every reserved-byte check in
+ * the respective profile loader.
+ */
+static bool erofs_single_codec_compat(struct erofs_sb_info *sbi)
+{
+	const unsigned int compat = EROFS_FEATURE_COMPAT_SB_CHKSUM |
+				    EROFS_FEATURE_COMPAT_MTIME;
+
+	return sbi->feature_compat == compat ||
+	       (IS_ENABLED(CONFIG_EROFS_FS_SINGLE_CODEC_XATTR_FILTER) &&
+		sbi->feature_compat == (compat | EROFS_FEATURE_COMPAT_XATTR_FILTER));
+}
+
+/*
+ * Dormant private owner: caller must hold the unpublished superblock after
+ * verified block 0/pure record loading and default/cache option selection.
+ * No current mount caller supplies this policy; no disk width is inferred.
+ */
+#ifdef CONFIG_EROFS_FS_ZIP
+int erofs_prepare_pure_stream_8k(struct super_block *sb, u8 runtime)
+{
+#ifndef EROFS_BOUNDED_GEOMETRY
+	return -EOPNOTSUPP;
+#else
+	struct erofs_sb_info *sbi = EROFS_SB(sb);
+
+	if (!IS_BUILTIN(CONFIG_EROFS_FS) ||
+	    !IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER) ||
+	    !IS_ENABLED(CONFIG_EROFS_FS_LEGACY_DONTALLOC) ||
+	    IS_ENABLED(CONFIG_EROFS_FS_DIO) || sb->s_root ||
+	    !(sb->s_flags & MS_RDONLY) || sbi->pure_stream_8k_runtime ||
+	    sbi->cache_strategy != EROFS_ZIP_CACHE_DISABLED ||
+	    !erofs_sb_uses_single_codec(sbi) ||
+	    runtime != z_erofs_pure_runtime_format(sbi, true, 0) ||
+	    !erofs_single_codec_compat(sbi) ||
+	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+				     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING))
+		return -EOPNOTSUPP;
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	if (READ_ONCE(sbi->mixed_cfg_ready))
+		return -EOPNOTSUPP;
+#endif
+	if (!sb->s_bdev || !sb->s_bdev->bd_inode || !sbi->blocks ||
+	    sbi->xattr_blkaddr >= sbi->blocks ||
+	    blknr_to_addr((u64)sbi->blocks) > i_size_read(sb->s_bdev->bd_inode) ||
+	    !erofs_bounded_inode_span_valid(sbi, sbi->root_nid,
+					   sizeof(struct erofs_inode_compact)))
+		return -EOPNOTSUPP;
+	sbi->pure_stream_8k_runtime = runtime;
+	return 0;
+#endif
+}
+#endif
+
+static int erofs_load_deflate_profile(struct super_block *sb,
+				     struct erofs_super_block *dsb)
+{
+	struct erofs_sb_info *sbi = EROFS_SB(sb);
+	const u8 *record = (const u8 *)dsb + sizeof(*dsb);
+	struct z_erofs_deflate_cfgs cfg;
+	__le16 len;
+
+	BUILD_BUG_ON(sizeof(cfg) != 6);
+	BUILD_BUG_ON(EROFS_SUPER_OFFSET + sizeof(*dsb) + sizeof(len) +
+		     sizeof(cfg) > EROFS_BLKSIZ);
+	if (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_DEFLATE_SINGLE) ||
+	    !z_erofs_deflate_context_ready() ||
+	    !erofs_single_codec_compat(sbi) ||
+	    le16_to_cpu(dsb->u1.available_compr_algs) != Z_EROFS_DEFLATE_DISK_MASK ||
+	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+				     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) ||
+	    sbi->sb_size != sizeof(*dsb) ||
+	    memchr_inv(dsb->reserved2, 0, sizeof(dsb->reserved2)))
+		return -EOPNOTSUPP;
+	memcpy(&len, record, sizeof(len));
+	if (le16_to_cpu(len) != sizeof(cfg))
+		return -EOPNOTSUPP;
+	memcpy(&cfg, record + sizeof(len), sizeof(cfg));
+	if (cfg.windowbits != 15 || memchr_inv(cfg.reserved, 0, sizeof(cfg.reserved)))
+		return -EOPNOTSUPP;
+	sbi->available_compr_algs = Z_EROFS_DEFLATE_DISK_MASK;
+	return 0;
+}
+
+static int erofs_load_microlzma_profile(struct super_block *sb,
+				       struct erofs_super_block *dsb)
+{
+	struct erofs_sb_info *sbi = EROFS_SB(sb);
+	const u8 *record = (const u8 *)dsb + sizeof(*dsb);
+	struct z_erofs_microlzma_cfgs cfg;
+	__le16 len;
+
+	BUILD_BUG_ON(sizeof(cfg) != 14);
+	BUILD_BUG_ON(EROFS_SUPER_OFFSET + sizeof(*dsb) + sizeof(len) +
+		     sizeof(cfg) > EROFS_BLKSIZ);
+	if (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_MICROLZMA_SINGLE) ||
+	    !z_erofs_microlzma_context_ready() ||
+	    !erofs_single_codec_compat(sbi) ||
+	    le16_to_cpu(dsb->u1.available_compr_algs) != Z_EROFS_MICROLZMA_DISK_MASK ||
+	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+				     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) ||
+	    sbi->sb_size != sizeof(*dsb) ||
+	    memchr_inv(dsb->reserved2, 0, sizeof(dsb->reserved2)))
+		return -EOPNOTSUPP;
+	memcpy(&len, record, sizeof(len));
+	if (le16_to_cpu(len) != sizeof(cfg))
+		return -EOPNOTSUPP;
+	memcpy(&cfg, record + sizeof(len), sizeof(cfg));
+	if (le32_to_cpu(cfg.dict_size) != Z_EROFS_MICROLZMA_DICT_SIZE ||
+	    le16_to_cpu(cfg.format) ||
+	    memchr_inv(cfg.reserved, 0, sizeof(cfg.reserved)))
+		return -EOPNOTSUPP;
+	sbi->available_compr_algs = Z_EROFS_MICROLZMA_DISK_MASK;
+	return 0;
+}
+
+static int erofs_load_zstd_profile(struct super_block *sb,
+				       struct erofs_super_block *dsb)
+{
+	struct erofs_sb_info *sbi = EROFS_SB(sb);
+	const u8 *record = (const u8 *)dsb + sizeof(*dsb);
+	struct z_erofs_zstd_cfgs cfg;
+	__le16 len;
+
+	BUILD_BUG_ON(sizeof(cfg) != 6);
+	BUILD_BUG_ON(EROFS_SUPER_OFFSET + sizeof(*dsb) + sizeof(len) +
+		     sizeof(cfg) > EROFS_BLKSIZ);
+	if (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_ZSTD_SINGLE) ||
+	    !z_erofs_zstd_context_ready() ||
+	    !erofs_single_codec_compat(sbi) ||
+	    le16_to_cpu(dsb->u1.available_compr_algs) != Z_EROFS_ZSTD_DISK_MASK ||
+	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+				     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) ||
+	    sbi->sb_size != sizeof(*dsb) ||
+	    memchr_inv(dsb->reserved2, 0, sizeof(dsb->reserved2)))
+		return -EOPNOTSUPP;
+	memcpy(&len, record, sizeof(len));
+	if (le16_to_cpu(len) != sizeof(cfg))
+		return -EOPNOTSUPP;
+	memcpy(&cfg, record + sizeof(len), sizeof(cfg));
+	if (cfg.windowlog != 5 || cfg.format ||
+	    memchr_inv(cfg.reserved, 0, sizeof(cfg.reserved)))
+		return -EOPNOTSUPP;
+	sbi->available_compr_algs = Z_EROFS_ZSTD_DISK_MASK;
+	return 0;
+}
+
 /*
  * The selected bounded profile has exactly the original LZ4 config record,
  * adjacent to the unextended superblock in the already-held block 0.
@@ -169,6 +343,12 @@ static int erofs_load_compr_cfgs(struct super_block *sb,
 
 	BUILD_BUG_ON(EROFS_SUPER_OFFSET + sizeof(*dsb) + sizeof(len) +
 		     sizeof(cfg) > EROFS_BLKSIZ);
+	if (le16_to_cpu(dsb->u1.available_compr_algs) == Z_EROFS_DEFLATE_DISK_MASK)
+		return erofs_load_deflate_profile(sb, dsb);
+	if (le16_to_cpu(dsb->u1.available_compr_algs) == Z_EROFS_MICROLZMA_DISK_MASK)
+		return erofs_load_microlzma_profile(sb, dsb);
+	if (le16_to_cpu(dsb->u1.available_compr_algs) == Z_EROFS_ZSTD_DISK_MASK)
+		return erofs_load_zstd_profile(sb, dsb);
 	if (!IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER) ||
 	    sbi->sb_size != sizeof(*dsb) ||
 	    le16_to_cpu(dsb->u1.available_compr_algs) !=
@@ -193,6 +373,27 @@ static int erofs_load_compr_cfgs(struct super_block *sb,
 		return -EINVAL;
 	}
 	return 0;
+}
+#endif
+
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_SUBSETS
+static bool erofs_mixed_subset_mask(unsigned int mask)
+{
+	switch (mask) {
+	case 0x03:
+	case 0x05:
+	case 0x06:
+	case 0x07:
+	case 0x09:
+	case 0x0a:
+	case 0x0b:
+	case 0x0c:
+	case 0x0d:
+	case 0x0e:
+		return true;
+	default:
+		return false;
+	}
 }
 #endif
 
@@ -271,6 +472,23 @@ static int erofs_read_superblock(struct super_block *sb)
 	memcpy(sbi->volume_name, dsb->volume_name, ret + 1);
 
 	/* parse on-disk compression configurations */
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_ADMISSION
+	/* Only explicitly selected, qualified bounded mixed profiles. */
+	if (sbi->feature_incompat == (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+				     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) &&
+	    (le16_to_cpu(dsb->u1.available_compr_algs) ==
+		((1U << Z_EROFS_COMPRESSION_LZ4) | Z_EROFS_MICROLZMA_DISK_MASK |
+		 Z_EROFS_DEFLATE_DISK_MASK | Z_EROFS_ZSTD_DISK_MASK)
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_SUBSETS
+	     || erofs_mixed_subset_mask(le16_to_cpu(dsb->u1.available_compr_algs))
+#endif
+	    )) {
+		ret = -EROFS;
+		if (sb->s_flags & MS_RDONLY)
+			ret = erofs_install_checked_mixed_config(sb, data);
+		goto out;
+	}
+#endif
 	if (erofs_sb_has_compr_cfgs(sbi))
 		ret = erofs_load_compr_cfgs(sb, dsb);
 	else
@@ -311,6 +529,14 @@ static int erofs_build_cache_strategy(struct super_block *sb,
 		erofs_err(sb, "Unrecognized cache strategy \"%s\"", cs);
 		err = -EINVAL;
 	}
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_ADMISSION
+	if (!err && erofs_mixed_config(sb) && strategy != EROFS_ZIP_CACHE_DISABLED)
+		err = -EOPNOTSUPP;
+#endif
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	if (!err && z_erofs_pure_stream_8k(sbi) && strategy != EROFS_ZIP_CACHE_DISABLED)
+		err = -EOPNOTSUPP;
+#endif
 	if (!err) {
 #ifdef CONFIG_EROFS_FS_LEGACY_DELAYED_CACHE
 		/* Do not change the cache policy of active collections. */
@@ -358,6 +584,9 @@ enum {
 	Opt_acl,
 	Opt_noacl,
 	Opt_cache_strategy,
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	Opt_pure_stream_8k,
+#endif
 	Opt_err
 };
 
@@ -367,8 +596,39 @@ static match_table_t erofs_tokens = {
 	{Opt_acl, "acl"},
 	{Opt_noacl, "noacl"},
 	{Opt_cache_strategy, "cache_strategy=%s"},
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	{Opt_pure_stream_8k, "pure_stream_8k"},
+#endif
 	{Opt_err, NULL}
 };
+
+/* mount_bdev skips fill_super and the destructive option parser on reuse.
+ * Observe only the exact private token and its required cache policy before
+ * that call, even when the feature is not built. Ordinary mounts retain
+ * the existing option handling.
+ */
+static int erofs_scan_pure_stream_8k_options(const char *options, bool *requested)
+{
+	const char *p = options;
+	bool cache_disabled = true;
+
+	*requested = false;
+	while (p && *p) {
+		const char *end = strchr(p, ',');
+		size_t len = end ? end - p : strlen(p);
+
+		if (len == sizeof("pure_stream_8k") - 1 &&
+		    !memcmp(p, "pure_stream_8k", len))
+			*requested = true;
+		else if (len >= sizeof("cache_strategy=") - 1 &&
+			 !memcmp(p, "cache_strategy=", sizeof("cache_strategy=") - 1) &&
+			 (len != sizeof("cache_strategy=disabled") - 1 ||
+			  memcmp(p, "cache_strategy=disabled", len)))
+			cache_disabled = false;
+		p = end ? end + 1 : NULL;
+	}
+	return *requested && !cache_disabled ? -EOPNOTSUPP : 0;
+}
 
 static int erofs_parse_options(struct super_block *sb, char *options,
 			       bool remount)
@@ -425,6 +685,11 @@ static int erofs_parse_options(struct super_block *sb, char *options,
 			if (err)
 				return err;
 			break;
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+		case Opt_pure_stream_8k:
+			/* Selection occurs only in fill_super, not this parser. */
+			break;
+#endif
 		default:
 			erofs_err(sb, "Unrecognized mount option \"%s\" or missing value", p);
 			return -EINVAL;
@@ -493,8 +758,19 @@ static int erofs_fill_super(struct super_block *sb, void *data, int silent)
 	struct inode *inode;
 	struct erofs_sb_info *sbi;
 	int err;
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	bool pure_stream_8k;
+#endif
 
 	sb->s_magic = EROFS_SUPER_MAGIC;
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	err = erofs_scan_pure_stream_8k_options(data, &pure_stream_8k);
+	if (err)
+		return err;
+	/* Test the original VFS request before the legacy forced RO flag. */
+	if (pure_stream_8k && !(sb->s_flags & MS_RDONLY))
+		return -EROFS;
+#endif
 
 	if (!sb_set_blocksize(sb, EROFS_BLKSIZ)) {
 		erofs_err(sb, "failed to set erofs blksize");
@@ -525,6 +801,14 @@ static int erofs_fill_super(struct super_block *sb, void *data, int silent)
 	err = erofs_parse_options(sb, data, false);
 	if (err)
 		return err;
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	if (pure_stream_8k) {
+		err = erofs_prepare_pure_stream_8k(sb,
+				z_erofs_pure_runtime_format(sbi, true, 0));
+		if (err)
+			return err;
+	}
+#endif
 
 	if (test_opt(sbi, POSIX_ACL))
 		sb->s_flags |= MS_POSIXACL;
@@ -566,7 +850,42 @@ static int erofs_fill_super(struct super_block *sb, void *data, int silent)
 static struct dentry *erofs_mount(struct file_system_type *fs_type, int flags,
 				  const char *dev_name, void *data)
 {
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	struct dentry *root;
+	struct super_block *sb;
+	struct erofs_sb_info *sbi;
+#endif
+	bool requested;
+	int err;
+
+	err = erofs_scan_pure_stream_8k_options(data, &requested);
+	if (err)
+		return ERR_PTR(err);
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	if (requested && !(flags & MS_RDONLY))
+		return ERR_PTR(-EROFS);
+	root = mount_bdev(fs_type, flags, dev_name, data, erofs_fill_super);
+	if (IS_ERR(root))
+		return root;
+	/* mount_bdev returns a root reference and active SB with s_umount
+	 * write-held, including reuse. Match the immutable selected policy
+	 * before handing ownership to mount_fs. Use its standard unwind.
+	 */
+	sb = root->d_sb;
+	sbi = EROFS_SB(sb);
+	if (requested != z_erofs_pure_stream_8k(sbi) ||
+	    (requested && (!(sb->s_flags & MS_RDONLY) ||
+			  sbi->cache_strategy != EROFS_ZIP_CACHE_DISABLED))) {
+		dput(root);
+		deactivate_locked_super(sb);
+		return ERR_PTR(-EBUSY);
+	}
+	return root;
+#else
+	if (requested)
+		return ERR_PTR(-EOPNOTSUPP);
 	return mount_bdev(fs_type, flags, dev_name, data, erofs_fill_super);
+#endif
 }
 
 /*
@@ -702,6 +1021,10 @@ static int erofs_show_options(struct seq_file *seq, struct dentry *root)
 		seq_puts(seq, ",noacl");
 #endif
 #ifdef CONFIG_EROFS_FS_ZIP
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	if (z_erofs_pure_stream_8k(sbi))
+		seq_puts(seq, ",pure_stream_8k");
+#endif
 	if (sbi->cache_strategy == EROFS_ZIP_CACHE_DISABLED) {
 		seq_puts(seq, ",cache_strategy=disabled");
 	} else if (sbi->cache_strategy == EROFS_ZIP_CACHE_READAHEAD) {
@@ -718,8 +1041,24 @@ static int erofs_remount(struct super_block *sb, int *flags, char *data)
 	struct erofs_sb_info *sbi = EROFS_SB(sb);
 	unsigned int org_mnt_opt = sbi->mount_opt;
 	int err;
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	bool requested;
+#endif
 
 	DBG_BUGON(!(sb->s_flags & MS_RDONLY));
+#ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
+	err = erofs_scan_pure_stream_8k_options(data, &requested);
+	if (err)
+		return err;
+	if (requested && !z_erofs_pure_stream_8k(sbi))
+		return -EOPNOTSUPP;
+	if (z_erofs_pure_stream_8k(sbi) && !(*flags & MS_RDONLY))
+		return -EROFS;
+#endif
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_ADMISSION
+	if (erofs_mixed_config(sb) && !(*flags & MS_RDONLY))
+		return -EROFS;
+#endif
 	err = erofs_parse_options(sb, data, true);
 	if (err)
 		goto out;
