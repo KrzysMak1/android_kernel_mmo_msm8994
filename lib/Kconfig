@@ -198,6 +198,10 @@ config LZ4HC_COMPRESS
 config LZ4_DECOMPRESS
 	tristate
 
+# Built-in bounded filesystem provider, independent of the legacy LZ4 API.
+config LZ4_FS_BOUNDED
+	bool
+
 source "lib/xz/Kconfig"
 
 #
@@ -431,5 +435,23 @@ config QMI_ENCDEC_DEBUG
 	  Kernel config option to enable debugging QMI Encode/Decode
 	  library. This will log the information regarding the element
 	  and message being encoded & decoded.
+
+config XXHASH
+	tristate
+	default n
+
+config ZSTD_COMMON
+	tristate
+	default n
+
+config ZSTD_DECOMPRESS
+	tristate "Optional Zstandard decompression support"
+	select XXHASH
+	select ZSTD_COMMON
+	default n
+	help
+	  Build the Zstandard 1.5.7 decompression provider and common
+	  support library from Linux v6.18. This does not select any
+	  filesystem codec or change existing decompression support.
 
 endmenu
