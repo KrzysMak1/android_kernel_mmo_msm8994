@@ -6,6 +6,9 @@
 #include <linux/vmalloc.h>
 #include "zstd_workspace.h"
 #include "stream_input.h"
+#ifdef Z_EROFS_MIXED_ZTAIL_ZSTD_DIRECT
+#include "mixed_identity.h"
+#endif
 
 struct z_erofs_zstd_ctx {
 	void *workspace;
@@ -237,3 +240,65 @@ int z_erofs_zstd_decompress_metadata(const struct z_erofs_decompress_req *rq,
 {
 	return __z_erofs_zstd_decompress(rq, ctx, Z_EROFS_ZSTD_METADATA);
 }
+
+#ifdef Z_EROFS_MIXED_ZTAIL_ZSTD_DIRECT
+/*
+ * Dormant private locked-page composition on the direct-map architecture.
+ * The caller owns prepared output pages and state; no queue, allocation,
+ * global codec lock or page ownership transfer occurs here.
+ */
+int z_erofs_mixed_ztail_zstd_decode(
+		const struct z_erofs_mixed_ztail_zstd_owner *owner,
+		const struct z_erofs_mixed_ztail_payload_lease *lease,
+		const struct z_erofs_decompress_req *rq, unsigned int nr_out)
+{
+	const struct z_erofs_mixed_ztail_map_tag *tag = &lease->tag;
+	struct super_block *sb = lease->sb;
+	struct page *page = lease->page;
+	unsigned int nr, i;
+
+	if (PAGE_SIZE != EROFS_BLKSIZ || !owner->ctx ||
+	    owner->ctx == &zstd_workspace ||
+	    !owner->ctx->workspace || !owner->ctx->stream ||
+	    !lease->inode || !sb || !page || !lease->mapping ||
+	    lease->inode->i_sb != sb || rq->sb != sb ||
+	    !(sb->s_flags & MS_RDONLY) ||
+	    EROFS_SB(sb)->cache_strategy != EROFS_ZIP_CACHE_DISABLED ||
+	    !sb->s_bdev || !sb->s_bdev->bd_inode ||
+	    sb->s_bdev->bd_inode->i_mapping != lease->mapping ||
+	    lease->mapping->host != sb->s_bdev->bd_inode ||
+	    !PageLocked(page) || page->mapping != lease->mapping ||
+	    page->index != tag->metadata_block || !PageUptodate(page) ||
+	    PageError(page) || PageDirty(page) || PageWriteback(page) ||
+	    tag->nid != EROFS_I(lease->inode)->nid ||
+	    tag->headtype != Z_EROFS_VLE_CLUSTER_TYPE_HEAD ||
+	    tag->runtime != Z_EROFS_COMPRESSION_ZSTD_RUNTIME ||
+	    !tag->metadata_size || tag->metadata_size >= PAGE_SIZE ||
+	    tag->metadata_offset >= PAGE_SIZE ||
+	    tag->metadata_size > PAGE_SIZE - tag->metadata_offset ||
+	    !tag->logical_size ||
+	    tag->logical_start >= i_size_read(lease->inode) ||
+	    tag->logical_size != i_size_read(lease->inode) - tag->logical_start ||
+	    tag->logical_size > 2 * PAGE_SIZE -
+			(tag->logical_start & (PAGE_SIZE - 1)) ||
+	    !rq->metadata_input || rq->inplace_io ||
+	    rq->alg != tag->runtime || !rq->in || *rq->in != page ||
+	    rq->pageofs_in != tag->metadata_offset ||
+	    rq->inputsize != tag->metadata_size ||
+	    rq->pageofs_out != (tag->logical_start & (PAGE_SIZE - 1)) ||
+	    !rq->outputsize || rq->outputsize > tag->logical_size ||
+	    (!rq->partial_decoding && rq->outputsize != tag->logical_size) ||
+	    !rq->out)
+		return -EOPNOTSUPP;
+
+	nr = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+	if (nr_out != nr)
+		return -EOPNOTSUPP;
+	for (i = 0; i < nr; ++i)
+		if (!rq->out[i] || rq->out[i] == page ||
+		    (i && rq->out[i] == rq->out[0]))
+			return -EOPNOTSUPP;
+
+	return z_erofs_zstd_decompress_metadata(rq, owner->ctx);
+}
+#endif
