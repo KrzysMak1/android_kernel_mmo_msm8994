@@ -36,6 +36,23 @@ bool z_erofs_mixed_physical_blocks_allowed(const struct z_erofs_mixed_cfgs *cfg,
 					  unsigned int runtime,
 					  u64 blocks);
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+struct z_erofs_mixed_ztail_inode_stage {
+	erofs_nid_t nid;
+	u64 logical_size;
+	erofs_off_t header_offset, index_end;
+	unsigned int inode_size, xattr_size, datalayout;
+	struct z_erofs_map_header header;
+	struct z_erofs_mixed_ztail_inode_identity identity;
+};
+/*
+ * Caller pins stable basic inode geometry and the same verified private
+ * profile/read-only backing. Capture a CPU description, not z_* fields,
+ * a resolved extent, an inode publication or a new mapping owner.
+ */
+int z_erofs_mixed_ztail_stage_header(struct inode *inode,
+		const struct z_erofs_mixed_ztail_profile *profile,
+		struct z_erofs_mixed_ztail_inode_stage *out);
+
 /* CPU geometry only; no payload page or inode/SB/codec lease is owned. */
 struct z_erofs_mixed_ztail_map_tag {
 	erofs_nid_t nid;
