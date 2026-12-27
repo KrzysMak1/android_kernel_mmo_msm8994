@@ -1,0 +1,71 @@
+name: Talkman19 generic ARM64 boot QA (branch only)
+
+on:
+  push:
+    branches:
+      - qa/talkman19-generic-arm64-boot-20261227
+
+permissions:
+  contents: read
+
+concurrency:
+  group: talkman19-generic-arm64-boot-qa
+  cancel-in-progress: false
+
+jobs:
+  boot:
+    if: github.repository == 'KrzysMak1/android_kernel_mmo_msm8994' && github.ref == 'refs/heads/qa/talkman19-generic-arm64-boot-20261227'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      LC_ALL: C
+      KBUILD_BUILD_TIMESTAMP: "Sun Dec 27 00:00:00 UTC 2026"
+      KBUILD_BUILD_USER: qa
+      KBUILD_BUILD_HOST: github-standard-runner
+      KBUILD_BUILD_VERSION: "1"
+    steps:
+      - name: Checkout exact branch event source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: kernel
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Bind exact combined owner source and QA-only additions
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = ebb7a2d8958e457ab6feb166aadd53dbfd838061
+          test "$(git rev-parse HEAD~2)" = 59f4bb24d7f1da5ea7d4c564b63daf9c077eab1f
+          test "$(git rev-parse HEAD~2^{tree})" = 152aad54ee4cf4af9599b9a2afbdf851fa8ad6fe
+          test "$(git rev-parse HEAD~1^{tree})" = 7dd8b6c9f5db748e15b8868b47742c71b0c8d759
+          test "$(git rev-parse HEAD:fs)" = 4526d95ad91b25c86050340a0620a3e76cc5e8e9
+          test "$(git rev-parse HEAD:arch/arm64/configs/defconfig)" = 3421f316f5dc69f14bb6718de7790db2244f6f6f
+          diff -u <(printf '%s\n' .github/qa/arm64-generic-boot.sh .github/qa/arm64-generic-init.c .github/workflows/qa-arm64-generic-boot.yml | sort) <(git diff --name-only HEAD^ HEAD | sort)
+          test -z "$(git status --porcelain --untracked-files=all)"
+          git show -s --format='%H %T' HEAD
+
+      - name: Checkout pinned LineageOS ARM64 GCC
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9
+          ref: 5e030eafe024784a73cdf47e6936ac0dbfc763dc
+          path: tc-aarch64
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned LineageOS ARM32 GCC
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9
+          ref: 111258a10e017f067b27e6cfcea7619d753f3309
+          path: tc-arm
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Build and boot the exact generic ARM64 kernel
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/kernel/.github/qa/arm64-generic-boot.sh"
