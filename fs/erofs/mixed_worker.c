@@ -275,6 +275,95 @@ static unsigned int erofs_mixed_stream_8k_mask_selected(
 #endif
 
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+/*
+ * Caller pins the still-unpublished SB and stable read-only backing and
+ * supplies the original VFS read-only request independently of s_flags.
+ * Return only a caller-owned CPU description; no profile is published.
+ */
+int erofs_check_private_ztail_profile(struct super_block *sb,
+		bool requested_ro, struct z_erofs_mixed_ztail_profile *out)
+{
+	struct erofs_sb_info *sbi = EROFS_SB(sb);
+	struct z_erofs_mixed_ztail_profile parsed;
+	struct inode *bd_inode;
+	struct address_space *mapping;
+	struct erofs_super_block *dsb;
+	struct page *page;
+	void *mapped, *block0;
+	loff_t bdevbytes;
+	int ret = -EOPNOTSUPP;
+
+	if (PAGE_SIZE != EROFS_BLKSIZ || !requested_ro ||
+	    !(sb->s_flags & MS_RDONLY) || sb->s_root || !sbi ||
+	    sb->s_blocksize != EROFS_BLKSIZ ||
+	    sb->s_blocksize_bits != LOG_BLOCK_SIZE ||
+	    sbi->cache_strategy != EROFS_ZIP_CACHE_DISABLED ||
+	    sbi->available_compr_algs || READ_ONCE(sbi->mixed_cfg_ready) ||
+	    sbi->pure_stream_8k_runtime || !out ||
+	    !sb->s_bdev || !sb->s_bdev->bd_inode ||
+	    !sbi->blocks || sbi->meta_blkaddr >= sbi->blocks ||
+	    sbi->xattr_blkaddr >= sbi->blocks)
+		return -EOPNOTSUPP;
+	bd_inode = sb->s_bdev->bd_inode;
+	mapping = bd_inode->i_mapping;
+	bdevbytes = i_size_read(bd_inode);
+	if (!mapping || mapping->host != bd_inode || bdevbytes <= 0 ||
+	    blknr_to_addr((u64)sbi->blocks) > (u64)bdevbytes)
+		return -EOPNOTSUPP;
+
+	/* Allocate the snapshot before taking any metadata page lock. */
+	might_sleep();
+	block0 = kmalloc(EROFS_BLKSIZ, GFP_KERNEL);
+	if (!block0)
+		return -ENOMEM;
+	page = erofs_get_meta_page(sb, 0);
+	if (IS_ERR(page)) {
+		ret = PTR_ERR(page);
+		goto out_free;
+	}
+	if (page->mapping != mapping || page->index ||
+	    !PageUptodate(page) || PageError(page) || PageDirty(page) ||
+	    PageWriteback(page))
+		goto out_page;
+	mapped = kmap_atomic(page);
+	memcpy(block0, mapped, EROFS_BLKSIZ);
+	kunmap_atomic(mapped);
+	unlock_page(page);
+	put_page(page);
+
+	/* Check the snapshot only after dropping its page lock/reference. */
+	dsb = block0 + EROFS_SUPER_OFFSET;
+	if (le32_to_cpu(dsb->magic) != EROFS_SUPER_MAGIC_V1 ||
+	    dsb->blkszbits != LOG_BLOCK_SIZE || dsb->sb_extslots ||
+	    sbi->sb_size != sizeof(*dsb) ||
+	    sbi->islotbits != ilog2(sizeof(struct erofs_inode_compact)) ||
+	    sbi->feature_compat != le32_to_cpu(dsb->feature_compat) ||
+	    sbi->feature_incompat != le32_to_cpu(dsb->feature_incompat) ||
+	    sbi->root_nid != le16_to_cpu(dsb->root_nid) ||
+	    sbi->blocks != le32_to_cpu(dsb->blocks) ||
+	    sbi->meta_blkaddr != le32_to_cpu(dsb->meta_blkaddr) ||
+	    sbi->xattr_blkaddr != le32_to_cpu(dsb->xattr_blkaddr) ||
+	    !(sbi->feature_compat & EROFS_FEATURE_COMPAT_SB_CHKSUM) ||
+	    !erofs_bounded_inode_span_valid(sbi, sbi->root_nid,
+					 sizeof(struct erofs_inode_compact)))
+		goto out_free;
+	ret = erofs_superblock_csum_verify(sb, block0);
+	if (ret)
+		goto out_free;
+	ret = z_erofs_parse_mixed_ztail_profile(dsb,
+				EROFS_BLKSIZ - EROFS_SUPER_OFFSET, &parsed);
+	if (!ret)
+		*out = parsed;
+	goto out_free;
+
+out_page:
+	unlock_page(page);
+	put_page(page);
+out_free:
+	kfree(block0);
+	return ret;
+}
+
 /* The future caller owns the still-unpublished SB and complete block 0. */
 int erofs_install_checked_mixed_config(struct super_block *sb, void *block0)
 {
