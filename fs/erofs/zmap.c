@@ -782,6 +782,116 @@ static u64 z_erofs_mixed_ztail_table_end(u64 haddr, u64 nidx,
 }
 
 /*
+ * Caller pins stable basic inode geometry and the same verified private
+ * profile/read-only backing. Capture a CPU description, not z_* fields,
+ * a resolved extent, an inode publication or a new mapping owner.
+ */
+int z_erofs_mixed_ztail_stage_header(struct inode *inode,
+		const struct z_erofs_mixed_ztail_profile *profile,
+		struct z_erofs_mixed_ztail_inode_stage *out)
+{
+	struct super_block *sb = inode->i_sb;
+	struct erofs_sb_info *sbi = EROFS_SB(sb);
+	struct erofs_inode *vi = EROFS_I(inode);
+	struct z_erofs_mixed_ztail_inode_stage staged = { 0 };
+	struct inode *bd_inode;
+	struct address_space *mapping;
+	struct page *page;
+	const struct z_erofs_mixed_cfgs *cfg = &profile->records;
+	loff_t bdevbytes, size = i_size_read(inode);
+	u64 devicebytes, bytes, nidx, ibase, haddr, end;
+	void *mapped;
+	int ret;
+
+	if (PAGE_SIZE != EROFS_BLKSIZ || !out || !S_ISREG(inode->i_mode) ||
+	    size <= 0 || (u64)size > ULONG_MAX ||
+	    !(sb->s_flags & MS_RDONLY) ||
+	    sbi->cache_strategy != EROFS_ZIP_CACHE_DISABLED ||
+	    sbi->feature_compat != (EROFS_FEATURE_COMPAT_SB_CHKSUM |
+				    EROFS_FEATURE_COMPAT_MTIME) ||
+	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+				      EROFS_FEATURE_INCOMPAT_LZ4_0PADDING |
+				      EROFS_FEATURE_INCOMPAT_ZTAILPACKING) ||
+	    sbi->available_compr_algs || READ_ONCE(sbi->mixed_cfg_ready) ||
+	    sbi->pure_stream_8k_runtime ||
+	    cfg->disk_mask != Z_EROFS_MIXED_DISK_MASK ||
+	    cfg->record_bytes != 48 || cfg->lz4_pcluster_blocks != 1 ||
+	    cfg->lz4_distance != 65535 || cfg->stream_8k_mask ||
+	    cfg->microlzma_dict != 32768 || cfg->deflate_windowbits != 15 ||
+	    cfg->zstd_windowlog != 5 ||
+	    (vi->datalayout != EROFS_INODE_FLAT_COMPRESSION &&
+	     vi->datalayout != EROFS_INODE_FLAT_COMPRESSION_LEGACY) ||
+	    (vi->inode_isize != sizeof(struct erofs_inode_compact) &&
+	     vi->inode_isize != sizeof(struct erofs_inode_extended)) ||
+	    !sb->s_bdev || !sb->s_bdev->bd_inode || !sbi->blocks)
+		return -EOPNOTSUPP;
+	bd_inode = sb->s_bdev->bd_inode;
+	mapping = bd_inode->i_mapping;
+	bdevbytes = i_size_read(bd_inode);
+	devicebytes = blknr_to_addr((u64)sbi->blocks);
+	if (!mapping || mapping->host != bd_inode || bdevbytes <= 0 ||
+	    devicebytes > (u64)bdevbytes)
+		return -EOPNOTSUPP;
+
+	/* Establish the complete canonical packed index region before IO. */
+	bytes = (u64)vi->inode_isize + vi->xattr_isize;
+	nidx = ((u64)size - 1) >> LOG_BLOCK_SIZE;
+	++nidx;
+	if (nidx > UINT_MAX ||
+	    (vi->datalayout == EROFS_INODE_FLAT_COMPRESSION &&
+	     nidx > UINT_MAX / 4) ||
+	    !erofs_bounded_inode_span_valid(sbi, vi->nid, bytes))
+		return -EOPNOTSUPP;
+	ibase = iloc(sbi, vi->nid);
+	haddr = ALIGN(ibase + bytes, 8);
+	end = z_erofs_mixed_ztail_table_end(haddr, nidx, vi->datalayout);
+	if (haddr >= devicebytes ||
+	    sizeof(staged.header) > devicebytes - haddr ||
+	    sizeof(staged.header) > PAGE_SIZE - erofs_blkoff(haddr) ||
+	    end < haddr + sizeof(staged.header) || end > devicebytes ||
+	    !erofs_bounded_inode_span_valid(sbi, vi->nid, end - ibase))
+		return -EOPNOTSUPP;
+
+	might_sleep();
+	page = erofs_get_meta_page(sb, erofs_blknr(haddr));
+	if (IS_ERR(page))
+		return PTR_ERR(page);
+	if (page->mapping != mapping || page->index != erofs_blknr(haddr) ||
+	    !PageUptodate(page) || PageError(page) || PageDirty(page) ||
+	    PageWriteback(page)) {
+		unlock_page(page);
+		put_page(page);
+		return -EOPNOTSUPP;
+	}
+	mapped = kmap_atomic(page);
+	memcpy(&staged.header, mapped + erofs_blkoff(haddr),
+	       sizeof(staged.header));
+	kunmap_atomic(mapped);
+	unlock_page(page);
+	put_page(page);
+
+	ret = z_erofs_mixed_decode_ztail_identity(profile, &staged.header,
+						 vi->datalayout, &staged.identity);
+	if (ret)
+		return ret;
+	if (staged.identity.idata_size > devicebytes - end ||
+	    staged.identity.idata_size > PAGE_SIZE - erofs_blkoff(end) ||
+	    !erofs_bounded_inode_span_valid(sbi, vi->nid,
+				end - ibase + staged.identity.idata_size))
+		return -EOPNOTSUPP;
+
+	staged.nid = vi->nid;
+	staged.logical_size = size;
+	staged.header_offset = haddr;
+	staged.index_end = end;
+	staged.inode_size = vi->inode_isize;
+	staged.xattr_size = vi->xattr_isize;
+	staged.datalayout = vi->datalayout;
+	*out = staged;
+	return 0;
+}
+
+/*
  * Dormant private descriptor. The caller owns an unpublished, stable
  * inode geometry prepared from the verified header and private profile.
  * This function reads indexes, not the payload, and publishes neither
