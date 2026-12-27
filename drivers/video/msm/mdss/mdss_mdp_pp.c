@@ -1978,17 +1978,26 @@ exit:
 /*
  * Talkman: AD_BL as Windows computes it for the Duke panel (oempanel.sys
  * 0x403cec, ctx+0x2050): whole nits of 551 on a 16-bit scale, at least 0x1999.
- * Full normal backlight is 300 nits. The bright modes (400/550 nits) are not
- * known here; the change that adds them has to pass them in.
+ * Full normal backlight is 300 nits, the two bright modes are 400 and 550.
  */
-static void pp_ad_set_bl_data(struct mdss_ad_info *ad, u32 bl, u32 bl_max)
+static void pp_ad_set_bl_data(struct mdss_ad_info *ad,
+			      struct msm_fb_data_type *bl_mfd, u32 bl)
 {
+	u32 bl_max = bl_mfd->panel_info->bl_max;
+	u32 hbm = ACCESS_ONCE(bl_mfd->hbm_level), nits;
+
 	if (!ad->talkman_no_bl_mod) {
 		linear_map(bl, &ad->bl_data, bl_max, MDSS_MDP_AD_BL_SCALE);
 		return;
 	}
-	ad->bl_data = bl_max ? 300 * min(bl, bl_max) / bl_max : 0;
-	ad->bl_data = max_t(u32, ad->bl_data * 0xffff / 551, 0x1999);
+	ad->talkman_hbm = hbm;
+	if (hbm == MDSS_HBM_HIGH)
+		nits = 550;
+	else if (hbm == MDSS_HBM_LOW)
+		nits = 400;
+	else
+		nits = bl_max ? 300 * min(bl, bl_max) / bl_max : 0;
+	ad->bl_data = max_t(u32, nits * 0xffff / 551, 0x1999);
 }
 
 int mdss_mdp_pp_resume(struct mdss_mdp_ctl *ctl, u32 dspp_num)
@@ -2117,8 +2126,7 @@ int mdss_mdp_pp_resume(struct mdss_mdp_ctl *ctl, u32 dspp_num)
 			if ((PP_AD_STATE_DATA & ad->state) &&
 				(ad->sts & PP_STS_ENABLE)) {
 				ad->last_bl = bl;
-				pp_ad_set_bl_data(ad, bl,
-					bl_mfd->panel_info->bl_max);
+				pp_ad_set_bl_data(ad, bl_mfd, bl);
 				pp_ad_input_write(&mdata->ad_off[dspp_num], ad);
 			}
 			pp_ad_bypass_config(ad, ctl, dspp_num, &ad_bypass);
@@ -5208,6 +5216,12 @@ static int mdss_mdp_ad_setup(struct msm_fb_data_type *mfd)
 			ad->reg_sts |= PP_AD_STS_DIRTY_INIT;
 		}
 	}
+	/* A bright mode changes the input while bl_level stays the same. */
+	if (was_running && ad->talkman_no_bl_mod &&
+	    ad->talkman_hbm != ACCESS_ONCE(bl_mfd->hbm_level)) {
+		ad->last_bl = 0;
+		ad->sts |= PP_AD_STS_DIRTY_DATA;
+	}
 	if (ad->sts & PP_AD_STS_DIRTY_DATA) {
 		/*
 		 * Write inputs to regs when the data has been updated or
@@ -5225,8 +5239,7 @@ static int mdss_mdp_ad_setup(struct msm_fb_data_type *mfd)
 			ad->last_bl = bl;
 			ad->calc_itr = ad->cfg.stab_itr;
 			ad->sts |= PP_AD_STS_DIRTY_VSYNC;
-			pp_ad_set_bl_data(ad, bl,
-				bl_mfd->panel_info->bl_max);
+			pp_ad_set_bl_data(ad, bl_mfd, bl);
 		}
 		ad->reg_sts |= PP_AD_STS_DIRTY_DATA;
 	}

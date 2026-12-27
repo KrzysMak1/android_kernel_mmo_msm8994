@@ -444,6 +444,7 @@ struct mdss_ad_info {
 	u32 talkman_underrun_base;
 	bool talkman_fault;
 	bool talkman_no_bl_mod;
+	u32 talkman_hbm;
 };
 
 struct pp_sts_type {
