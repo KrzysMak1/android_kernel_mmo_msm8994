@@ -100,6 +100,27 @@ int z_erofs_mixed_ztail_lz4_decode(
 		const struct z_erofs_mixed_ztail_lz4_owner *owner,
 		const struct z_erofs_mixed_ztail_payload_lease *lease,
 		const struct z_erofs_decompress_req *rq, unsigned int nr_out);
+#if defined(CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP) && \
+	defined(CONFIG_EROFS_FS_ZIP) && defined(CONFIG_LZ4_FS_BOUNDED) && \
+	defined(CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE) && \
+	defined(CONFIG_EROFS_FS_ZIP_MICROLZMA_WORKSPACE) && \
+	defined(CONFIG_EROFS_FS_ZIP_ZSTD_WORKSPACE) && \
+	defined(CONFIG_ARM64) && !defined(CONFIG_HIGHMEM) && \
+	!defined(CONFIG_ARM64_64K_PAGES) && !defined(ARCH_HAS_KMAP) && \
+	!defined(WANT_PAGE_VIRTUAL)
+#define Z_EROFS_MIXED_ZTAIL_TRANSACTION_DIRECT 1
+/*
+ * Caller holds stable borrowed inode/SB/RO backing and immutable private
+ * profile, identity and expected tag; output pages/vector are exclusively
+ * prepared before entry and must not be exposed if the operation fails.
+ * This is a synchronous, one-operation owner, not a collection or admission.
+ */
+int z_erofs_mixed_ztail_decode_once(struct inode *inode,
+		const struct z_erofs_mixed_ztail_profile *profile,
+		const struct z_erofs_mixed_ztail_inode_identity *identity,
+		const struct z_erofs_mixed_ztail_map_tag *expected,
+		struct page **out, unsigned int nr_out, unsigned int length);
+#endif
 #endif
 #endif
 #endif

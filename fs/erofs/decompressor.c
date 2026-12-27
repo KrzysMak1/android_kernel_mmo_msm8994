@@ -608,6 +608,161 @@ int z_erofs_mixed_ztail_lz4_decode(
 
 #endif
 
+#ifdef Z_EROFS_MIXED_ZTAIL_TRANSACTION_DIRECT
+/*
+ * Caller holds stable borrowed inode/SB/RO backing and immutable private
+ * profile, identity and expected tag; output pages/vector are exclusively
+ * prepared before entry and must not be exposed if the operation fails.
+ * This is a synchronous, one-operation owner, not a collection or admission.
+ */
+int z_erofs_mixed_ztail_decode_once(struct inode *inode,
+		const struct z_erofs_mixed_ztail_profile *profile,
+		const struct z_erofs_mixed_ztail_inode_identity *identity,
+		const struct z_erofs_mixed_ztail_map_tag *expected,
+		struct page **out, unsigned int nr_out, unsigned int length)
+{
+	union {
+		struct z_erofs_mixed_ztail_lz4_owner lz4;
+		struct z_erofs_mixed_ztail_deflate_owner deflate;
+		struct z_erofs_mixed_ztail_microlzma_owner microlzma;
+		struct z_erofs_mixed_ztail_zstd_owner zstd;
+	} owner = { 0 };
+	struct z_erofs_mixed_ztail_payload_lease lease = { 0 };
+	struct z_erofs_decompress_req rq = { 0 };
+	struct page *input, *outputs[12];
+	const struct z_erofs_mixed_ztail_map_tag *tag = &lease.tag;
+	loff_t size = i_size_read(inode);
+	unsigned int cap, offset, nr, i, j;
+	int err = 0;
+
+	if (PAGE_SIZE != EROFS_BLKSIZ || size <= 0 ||
+	    !(inode->i_sb->s_flags & MS_RDONLY) ||
+	    EROFS_SB(inode->i_sb)->cache_strategy != EROFS_ZIP_CACHE_DISABLED ||
+	    expected->nid != EROFS_I(inode)->nid ||
+	    expected->logical_start >= (u64)size ||
+	    expected->logical_size != (u64)size - expected->logical_start ||
+	    !expected->metadata_size || expected->metadata_size >= PAGE_SIZE ||
+	    expected->metadata_offset >= PAGE_SIZE ||
+	    expected->metadata_size > PAGE_SIZE - expected->metadata_offset ||
+	    !length || length > expected->logical_size || !out)
+		return -EOPNOTSUPP;
+
+	if (expected->runtime == Z_EROFS_COMPRESSION_SHIFTED) {
+		if (expected->headtype != Z_EROFS_VLE_CLUSTER_TYPE_PLAIN ||
+		    expected->logical_size != expected->metadata_size)
+			return -EOPNOTSUPP;
+		cap = 2;
+	} else {
+		if (expected->headtype != Z_EROFS_VLE_CLUSTER_TYPE_HEAD)
+			return -EOPNOTSUPP;
+		switch (expected->runtime) {
+		case Z_EROFS_COMPRESSION_LZ4:
+			cap = 3;
+			break;
+		case Z_EROFS_COMPRESSION_DEFLATE_RUNTIME:
+			cap = 12;
+			break;
+		case Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME:
+		case Z_EROFS_COMPRESSION_ZSTD_RUNTIME:
+			cap = 2;
+			break;
+		default:
+			return -EOPNOTSUPP;
+		}
+	}
+	offset = expected->logical_start & (PAGE_SIZE - 1);
+	if (expected->logical_size > cap * PAGE_SIZE - offset)
+		return -EOPNOTSUPP;
+	nr = PAGE_ALIGN(offset + length) >> PAGE_SHIFT;
+	if (nr_out != nr)
+		return -EOPNOTSUPP;
+	for (i = 0; i < nr; ++i) {
+		if (!out[i])
+			return -EOPNOTSUPP;
+		for (j = 0; j < i; ++j)
+			if (out[i] == outputs[j])
+				return -EOPNOTSUPP;
+		outputs[i] = out[i];
+	}
+
+	/* Only the selected codec allocates, before taking the payload lease. */
+	might_sleep();
+	switch (expected->runtime) {
+	case Z_EROFS_COMPRESSION_LZ4:
+		err = z_erofs_mixed_ztail_lz4_prepare(&owner.lz4);
+		break;
+	case Z_EROFS_COMPRESSION_DEFLATE_RUNTIME:
+		err = z_erofs_mixed_ztail_deflate_prepare(&owner.deflate);
+		break;
+	case Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME:
+		err = z_erofs_mixed_ztail_microlzma_prepare(&owner.microlzma);
+		break;
+	case Z_EROFS_COMPRESSION_ZSTD_RUNTIME:
+		err = z_erofs_mixed_ztail_zstd_prepare(&owner.zstd);
+		break;
+	}
+	if (err)
+		return err;
+
+	/* Recompute the exact expected tag at the actual bdev/lease boundary. */
+	err = z_erofs_mixed_ztail_payload_get(inode, profile, identity,
+					     expected, &lease);
+	if (err)
+		goto release;
+	input = lease.page;
+	rq.sb = lease.sb;
+	rq.in = &input;
+	rq.out = outputs;
+	rq.pageofs_out = tag->logical_start & (PAGE_SIZE - 1);
+	rq.pageofs_in = tag->metadata_offset;
+	rq.metadata_input = true;
+	rq.inputsize = tag->metadata_size;
+	rq.outputsize = length;
+	rq.alg = tag->runtime;
+	rq.partial_decoding = length < tag->logical_size;
+
+	switch (tag->runtime) {
+	case Z_EROFS_COMPRESSION_SHIFTED:
+		err = z_erofs_mixed_ztail_copy_literal(&lease, &rq, nr);
+		break;
+	case Z_EROFS_COMPRESSION_LZ4:
+		err = z_erofs_mixed_ztail_lz4_decode(&owner.lz4, &lease, &rq, nr);
+		break;
+	case Z_EROFS_COMPRESSION_DEFLATE_RUNTIME:
+		err = z_erofs_mixed_ztail_deflate_decode(&owner.deflate,
+						       &lease, &rq, nr);
+		break;
+	case Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME:
+		err = z_erofs_mixed_ztail_microlzma_decode(&owner.microlzma,
+							 &lease, &rq, nr);
+		break;
+	case Z_EROFS_COMPRESSION_ZSTD_RUNTIME:
+		err = z_erofs_mixed_ztail_zstd_decode(&owner.zstd, &lease, &rq, nr);
+		break;
+	default:
+		err = -EOPNOTSUPP;
+		break;
+	}
+	z_erofs_mixed_ztail_payload_put(&lease);
+release:
+	switch (expected->runtime) {
+	case Z_EROFS_COMPRESSION_LZ4:
+		z_erofs_mixed_ztail_lz4_release(&owner.lz4);
+		break;
+	case Z_EROFS_COMPRESSION_DEFLATE_RUNTIME:
+		z_erofs_mixed_ztail_deflate_release(&owner.deflate);
+		break;
+	case Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME:
+		z_erofs_mixed_ztail_microlzma_release(&owner.microlzma);
+		break;
+	case Z_EROFS_COMPRESSION_ZSTD_RUNTIME:
+		z_erofs_mixed_ztail_zstd_release(&owner.zstd);
+		break;
+	}
+	return err;
+}
+#endif
+
 int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 		       struct list_head *pagepool,
 		       struct z_erofs_deflate_ctx *ctx,
