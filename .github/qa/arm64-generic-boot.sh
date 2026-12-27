@@ -181,9 +181,10 @@ done
 test "$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1)" -ge 2147483648
 
 # Start from exact stock generic ARM64 defconfig, not phone mmo_defconfig.
-# This diskless TCG guest never hosts nested VMs. Disable only optional KVM
-# host-hypervisor support and verify the actual generated semantic config delta
-# against current arch/arm64/kvm/Kconfig. No source, security or FS change.
+# This diskless TCG guest uses PL011/virtio-mmio only, no nested VMs, NFS,
+# ATA/SCSI/USB-storage or 8250 peripherals. Prune these optional guest drivers
+# from stock and check their bounded actual config closure. Preserve all core,
+# locking, security, local filesystem, network/USB core and console facilities.
 build="$out/build"
 mkdir "$build"
 make -C "$kernel" O="$build" defconfig
@@ -199,8 +200,11 @@ if grep -Eq '^CONFIG_(ARCH_MSM|EROFS_FS|F2FS_FS)=(y|m)$' "$build/.config"; then
     exit 1
 fi
 cp "$build/.config" "$out/stock.config"
-grep -Fx 'CONFIG_KVM=y' "$out/stock.config"
-"$kernel/scripts/config" --file "$build/.config" --disable KVM
+prune=(KVM NFS_FS ATA SCSI SERIAL_8250)
+for option in "${prune[@]}"; do
+    grep -Fx "CONFIG_$option=y" "$out/stock.config"
+    "$kernel/scripts/config" --file "$build/.config" --disable "$option"
+done
 make -C "$kernel" O="$build" olddefconfig
 python3 - "$out/stock.config" "$build/.config" <<'PYCONFIG'
 import re
@@ -232,24 +236,45 @@ stock, guest = (config(path) for path in sys.argv[1:])
 host_bools = {"KVM", "KVM_ARM_HOST", "KVM_ARM_VGIC", "KVM_ARM_TIMER",
               "HAVE_KVM_IRQCHIP", "HAVE_KVM_CPU_RELAX_INTERCEPT",
               "KVM_MMIO", "MMU_NOTIFIER", "PREEMPT_NOTIFIERS"}
+# Exact ordinary dependents in fs/{,nfs/}Kconfig, net/sunrpc/Kconfig,
+# drivers/{ata,scsi,usb/storage,tty/serial/8250,tty/serial}/Kconfig.
+# No wildcard feature families and no generic security/ACL/crypto changes.
+peripheral_bools = {
+    "NFS_FS", "NFS_V2", "NFS_V3", "ROOT_NFS", "LOCKD", "LOCKD_V4",
+    "NFS_COMMON", "SUNRPC", "NFS_DEBUG", "SUNRPC_DEBUG",
+    "ATA", "ATA_VERBOSE_ERROR", "ATA_ACPI", "SATA_PMP", "ATA_SFF",
+    "ATA_BMDMA", "PATA_PLATFORM", "PATA_OF_PLATFORM", "SCSI", "SCSI_DMA",
+    "BLK_DEV_SD", "USB_STORAGE", "SERIAL_8250", "SERIAL_8250_CONSOLE",
+    "SERIAL_8250_DEPRECATED_OPTIONS", "SERIAL_8250_PNP", "SERIAL_8250_DMA",
+    "SERIAL_8250_PCI", "SERIAL_OF_PLATFORM",
+}
 changes = {k: (stock.get(k, "n"), guest.get(k, "n"))
            for k in stock.keys() | guest.keys()
            if stock.get(k, "n") != guest.get(k, "n")}
 print("Actual generated generic guest config delta:")
 for k in sorted(changes):
     print(f"CONFIG_{k}: {stock.get(k, '<absent>')} -> {guest.get(k, '<absent>')}")
-if changes.get("KVM") != ("y", "n"):
-    raise SystemExit("HOLD: expected explicit KVM host disable")
+for k in ("KVM", "NFS_FS", "ATA", "SCSI", "SERIAL_8250"):
+    if changes.get(k) != ("y", "n"):
+        raise SystemExit("HOLD: expected explicit optional guest disable " + k)
 for k, delta in changes.items():
-    if k in host_bools and delta == ("y", "n"):
+    if k in host_bools | peripheral_bools and delta == ("y", "n"):
         continue
-    if k == "KVM_ARM_MAX_VCPUS" and stock.get(k) == "4" and guest.get(k, "n") == "n":
+    if (k in {"KVM_ARM_MAX_VCPUS", "SERIAL_8250_NR_UARTS",
+              "SERIAL_8250_RUNTIME_UARTS"} and stock.get(k) == "4" and
+            guest.get(k, "n") == "n"):
         continue
     raise SystemExit("HOLD: unexpected semantic guest config change " + k)
-for k in ("VIRTUALIZATION", "ANON_INODES", "EXT4_FS", "SECURITY"):
+for k in ("VIRTUALIZATION", "ANON_INODES", "EXT4_FS", "SECURITY",
+          "FILE_LOCKING", "BLOCK", "NET", "INET", "USB", "PM", "SCSI_MOD",
+          "SERIAL_CORE", "SERIAL_CORE_CONSOLE"):
     if stock.get(k) != "y" or guest.get(k) != "y":
         raise SystemExit("HOLD: expected ordinary config symbol unchanged " + k)
-print("Guest config differs only by KVM host-dependent values.")
+for k in ("LOCKD", "SUNRPC", "BLK_DEV_SD", "USB_STORAGE",
+          "SERIAL_8250_CONSOLE", "SERIAL_OF_PLATFORM"):
+    if guest.get(k, "n") != "n":
+        raise SystemExit("HOLD: unused guest dependency remains enabled " + k)
+print("Guest config differs only by the explicit optional host/peripheral closure.")
 PYCONFIG
 for option in "${required[@]}"; do
     grep -Fx "CONFIG_$option=y" "$build/.config"
@@ -327,4 +352,4 @@ if grep -E 'Kernel panic|Unable to handle kernel|Oops:|BUG:|WARNING:' "$out/seri
     exit 1
 fi
 test -z "$(git -C "$kernel" status --porcelain --untracked-files=all)"
-echo "PASS_GENERIC_ARM64_BOOT_ONLY: generic guest config without KVM host; ordinary neutral initramfs; no EROFS/F2FS data mounts, ROM, handset, or performance claim."
+echo "PASS_GENERIC_ARM64_BOOT_ONLY: minimal generic guest-only host/peripheral profile; ordinary neutral initramfs; no EROFS/F2FS data mounts, ROM, handset, or performance claim."

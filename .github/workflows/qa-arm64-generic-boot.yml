@@ -29,7 +29,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: kernel
-          fetch-depth: 5
+          fetch-depth: 6
           persist-credentials: false
 
       - name: Bind exact combined owner source and QA-only additions
@@ -38,14 +38,16 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 61dd619bf4aef4938bae17e2256a94bf9c645405
-          test "$(git rev-parse HEAD~1^{tree})" = c704282ba071d2bb43949581658e0199a5819aa7
-          test "$(git rev-parse HEAD~2)" = ddd30a941d6c166968cd7cedd1038543c680d4e2
-          test "$(git rev-parse HEAD~2^{tree})" = 968bf63f1766bb7203b3e1e861ecd60e659fcf39
-          test "$(git rev-parse HEAD~3)" = ebb7a2d8958e457ab6feb166aadd53dbfd838061
-          test "$(git rev-parse HEAD~3^{tree})" = 7dd8b6c9f5db748e15b8868b47742c71b0c8d759
-          test "$(git rev-parse HEAD~4)" = 59f4bb24d7f1da5ea7d4c564b63daf9c077eab1f
-          test "$(git rev-parse HEAD~4^{tree})" = 152aad54ee4cf4af9599b9a2afbdf851fa8ad6fe
+          test "$(git rev-parse HEAD^)" = 290063b25525e9730ea949806e98d3c6627f4053
+          test "$(git rev-parse HEAD~1^{tree})" = 2345feabf796021ac4330b4c40923604b6ceb071
+          test "$(git rev-parse HEAD~2)" = 61dd619bf4aef4938bae17e2256a94bf9c645405
+          test "$(git rev-parse HEAD~2^{tree})" = c704282ba071d2bb43949581658e0199a5819aa7
+          test "$(git rev-parse HEAD~3)" = ddd30a941d6c166968cd7cedd1038543c680d4e2
+          test "$(git rev-parse HEAD~3^{tree})" = 968bf63f1766bb7203b3e1e861ecd60e659fcf39
+          test "$(git rev-parse HEAD~4)" = ebb7a2d8958e457ab6feb166aadd53dbfd838061
+          test "$(git rev-parse HEAD~4^{tree})" = 7dd8b6c9f5db748e15b8868b47742c71b0c8d759
+          test "$(git rev-parse HEAD~5)" = 59f4bb24d7f1da5ea7d4c564b63daf9c077eab1f
+          test "$(git rev-parse HEAD~5^{tree})" = 152aad54ee4cf4af9599b9a2afbdf851fa8ad6fe
           test "$(git rev-parse HEAD:fs)" = 4526d95ad91b25c86050340a0620a3e76cc5e8e9
           test "$(git rev-parse HEAD:arch/arm64/configs/defconfig)" = 3421f316f5dc69f14bb6718de7790db2244f6f6f
           test "$(git rev-parse HEAD:.github/qa/arm64-generic-init.c)" = 17e0e0d4db51299ff7e9428ccc2b5ec796468b65
