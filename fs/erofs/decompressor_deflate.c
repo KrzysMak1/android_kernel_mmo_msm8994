@@ -237,7 +237,7 @@ int z_erofs_mixed_ztail_deflate_decode(
 	const struct z_erofs_mixed_ztail_map_tag *tag = &lease->tag;
 	struct super_block *sb = lease->sb;
 	struct page *page = lease->page;
-	unsigned int nr, i;
+	unsigned int nr, i, j;
 
 	if (PAGE_SIZE != EROFS_BLKSIZ || !owner->workspace || !owner->scratch ||
 	    owner->workspace == deflate_workspace.workspace ||
@@ -263,7 +263,7 @@ int z_erofs_mixed_ztail_deflate_decode(
 	    !tag->logical_size ||
 	    tag->logical_start >= i_size_read(lease->inode) ||
 	    tag->logical_size != i_size_read(lease->inode) - tag->logical_start ||
-	    tag->logical_size > 2 * PAGE_SIZE -
+	    tag->logical_size > 12 * PAGE_SIZE -
 			(tag->logical_start & (PAGE_SIZE - 1)) ||
 	    !rq->metadata_input || rq->inplace_io ||
 	    rq->alg != tag->runtime || !rq->in || *rq->in != page ||
@@ -276,12 +276,15 @@ int z_erofs_mixed_ztail_deflate_decode(
 		return -EOPNOTSUPP;
 
 	nr = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
-	if (nr_out != nr)
+	if (nr > 12 || nr_out != nr)
 		return -EOPNOTSUPP;
-	for (i = 0; i < nr; ++i)
-		if (!rq->out[i] || rq->out[i] == page ||
-		    (i && rq->out[i] == rq->out[0]))
+	for (i = 0; i < nr; ++i) {
+		if (!rq->out[i] || rq->out[i] == page)
 			return -EOPNOTSUPP;
+		for (j = 0; j < i; ++j)
+			if (rq->out[i] == rq->out[j])
+				return -EOPNOTSUPP;
+	}
 
 	return z_erofs_deflate_decompress_metadata(rq, owner->workspace,
 						 owner->scratch);
