@@ -26,4 +26,12 @@ int z_erofs_parse_mixed_cfg_records_32k(const struct erofs_super_block *dsb,
 int z_erofs_parse_mixed_cfg_records_64k(const struct erofs_super_block *dsb,
 				   size_t sb_bytes,
 				   struct z_erofs_mixed_cfgs *out);
+/* Separate CPU-only description; never embedded/published by current SB. */
+struct z_erofs_mixed_ztail_profile {
+	struct z_erofs_mixed_cfgs records;
+};
+
+int z_erofs_parse_mixed_ztail_profile(const struct erofs_super_block *dsb,
+				     size_t sb_bytes,
+				     struct z_erofs_mixed_ztail_profile *out);
 #endif
