@@ -66,7 +66,7 @@ apt-get update
 # Resolve the current signed Ubuntu candidate, not an expired package pin.
 # All three must agree on the same supported 8.2.2 Ubuntu package family and
 # cannot be older than the last reviewed minimum or an installed package.
-qemu_min='1:8.2.2+ds-0ubuntu1.18'
+qemu_min='1:8.2.2+ds-0ubuntu1.20'
 qver=
 qpackages=()
 for package in qemu-system-arm qemu-system-common qemu-system-data; do
@@ -180,9 +180,10 @@ for tool in gcc make bc bison flex python3 perl gzip readelf; do
 done
 test "$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1)" -ge 2147483648
 
-# Exact stock generic ARM64 config, not the phone's mmo_defconfig. Do not edit
-# config or source; if a required ordinary generic boot facility is missing,
-# stop rather than invent a shim or silently change the configuration.
+# Start from exact stock generic ARM64 defconfig, not phone mmo_defconfig.
+# This diskless TCG guest never hosts nested VMs. Disable only optional KVM
+# host-hypervisor support and verify the actual generated semantic config delta
+# against current arch/arm64/kvm/Kconfig. No source, security or FS change.
 build="$out/build"
 mkdir "$build"
 make -C "$kernel" O="$build" defconfig
@@ -197,7 +198,69 @@ if grep -Eq '^CONFIG_(ARCH_MSM|EROFS_FS|F2FS_FS)=(y|m)$' "$build/.config"; then
     echo "HOLD: generic boot config is not the expected stock non-MSM profile"
     exit 1
 fi
+cp "$build/.config" "$out/stock.config"
+grep -Fx 'CONFIG_KVM=y' "$out/stock.config"
+"$kernel/scripts/config" --file "$build/.config" --disable KVM
+make -C "$kernel" O="$build" olddefconfig
+python3 - "$out/stock.config" "$build/.config" <<'PYCONFIG'
+import re
+import sys
+
+def config(path):
+    result = {}
+    for line in open(path, encoding="utf-8"):
+        line = line.rstrip("\n")
+        active = re.fullmatch(r"CONFIG_([A-Za-z0-9_]+)=(.*)", line)
+        disabled = re.fullmatch(r"# CONFIG_([A-Za-z0-9_]+) is not set", line)
+        if active:
+            key, value = active.groups()
+        elif disabled:
+            key, value = disabled[1], "n"
+        else:
+            if line.startswith(("CONFIG_", "# CONFIG_")):
+                raise SystemExit("HOLD: unrecognized generated config line " + line)
+            continue
+        if key in result:
+            raise SystemExit("HOLD: duplicate generated config symbol " + key)
+        result[key] = value
+    return result
+
+stock, guest = (config(path) for path in sys.argv[1:])
+# Current arch/arm64/kvm/Kconfig selects these host-specific helpers;
+# KVM_ARM_VGIC selects HAVE_KVM_IRQCHIP. MMU_NOTIFIER and PREEMPT_NOTIFIERS
+# are direct selects; ANON_INODES must remain unchanged for ordinary EPOLL.
+host_bools = {"KVM", "KVM_ARM_HOST", "KVM_ARM_VGIC", "KVM_ARM_TIMER",
+              "HAVE_KVM_IRQCHIP", "HAVE_KVM_CPU_RELAX_INTERCEPT",
+              "KVM_MMIO", "MMU_NOTIFIER", "PREEMPT_NOTIFIERS"}
+changes = {k: (stock.get(k, "n"), guest.get(k, "n"))
+           for k in stock.keys() | guest.keys()
+           if stock.get(k, "n") != guest.get(k, "n")}
+print("Actual generated generic guest config delta:")
+for k in sorted(changes):
+    print(f"CONFIG_{k}: {stock.get(k, '<absent>')} -> {guest.get(k, '<absent>')}")
+if changes.get("KVM") != ("y", "n"):
+    raise SystemExit("HOLD: expected explicit KVM host disable")
+for k, delta in changes.items():
+    if k in host_bools and delta == ("y", "n"):
+        continue
+    if k == "KVM_ARM_MAX_VCPUS" and stock.get(k) == "4" and guest.get(k, "n") == "n":
+        continue
+    raise SystemExit("HOLD: unexpected semantic guest config change " + k)
+for k in ("VIRTUALIZATION", "ANON_INODES", "EXT4_FS", "SECURITY"):
+    if stock.get(k) != "y" or guest.get(k) != "y":
+        raise SystemExit("HOLD: expected ordinary config symbol unchanged " + k)
+print("Guest config differs only by KVM host-dependent values.")
+PYCONFIG
+for option in "${required[@]}"; do
+    grep -Fx "CONFIG_$option=y" "$build/.config"
+done
+grep -Fx '# CONFIG_KVM is not set' "$build/.config"
+if grep -Eq '^CONFIG_(ARCH_MSM|EROFS_FS|F2FS_FS)=(y|m)$' "$build/.config"; then
+    echo "HOLD: unexpected generic filesystem/platform profile"
+    exit 1
+fi
 cp "$build/.config" "$out/config"
+sha256sum "$out/stock.config" "$out/config"
 make -C "$kernel" O="$build" -j4 Image
 cmp "$out/config" "$build/.config"
 test -z "$(git -C "$kernel" status --porcelain --untracked-files=all)"
@@ -264,4 +327,4 @@ if grep -E 'Kernel panic|Unable to handle kernel|Oops:|BUG:|WARNING:' "$out/seri
     exit 1
 fi
 test -z "$(git -C "$kernel" status --porcelain --untracked-files=all)"
-echo "PASS_GENERIC_ARM64_BOOT_ONLY: ordinary neutral initramfs; no EROFS/F2FS data mounts, ROM, handset, or performance claim."
+echo "PASS_GENERIC_ARM64_BOOT_ONLY: generic guest config without KVM host; ordinary neutral initramfs; no EROFS/F2FS data mounts, ROM, handset, or performance claim."
