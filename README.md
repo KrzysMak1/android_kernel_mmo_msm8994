@@ -4,7 +4,7 @@ Kernel for the Microsoft Lumia 950 (`talkman`, RM-1104, Qualcomm MSM8992) used b
 **LineageOS 19.1 (Android 12L)** port. Branch: **`lineage-19.1`**.
 
 > **Work in progress.** Built and tested on one RM-1104 only. There is no release yet.
-> State of this page: 23 December 2026.
+> State of this page: 27 December 2026.
 
 **Quick links:** [what was added](#what-the-191-branch-adds) · [status](#status) · [device trees](#device-trees) ·
 [build](#build) · [switches](#kernel-switches) · [ROM](https://github.com/KrzysMak1/android_device_msft_talkman)
@@ -85,6 +85,10 @@ command is given as a starting point.
 |---|---|
 | `TALKMAN_COMPAT_DTBS=1` | use the device trees from `compat/`; needed for a phone that boots |
 | `TALKMAN_HILL_FLASH=1` | add the three-LED flash driver; without it the driver is not compiled at all |
+| `TALKMAN_GLANCE=1` | device tree with the low power commands of the panel (Glance) |
+| `TALKMAN_USBC=1`, `TALKMAN_FM=1` | device tree nodes for the UC120 USB-C driver and the FM tuner |
+| `TALKMAN_USB_SS=1` | USB 3.0 in the device tree. **Never run on a phone**: needs a separate test image and a way back without adb |
+| `TALKMAN_DP=1` | node for the ANX7816 bridge (chip identification only, no video). Never run on a phone |
 
 > **Flash driver safety.** The LEDs can overheat or drain the battery quickly. Do not raise the
 > current limits and do not bypass the check of the phone's own flash calibration.
@@ -101,6 +105,21 @@ are off by default.
 | `talkman_sensor_trace`, `talkman_pdaf_trace`, `talkman_winmodes_trace` | `sensor/msm_sensor.c` | extra camera logs |
 
 Paths are relative to `drivers/media/platform/msm/camera_v2/`.
+
+Added on 27 December 2026. The kernel boots and runs on the tested phone with all of them off; **the
+functions behind them were not tried on a phone yet**.
+
+| Parameter | Source | Purpose |
+|---|---|---|
+| `hbm_allow` | `mdss_hbm.h` | allow the 400 and 550 nit panel modes through `/sys/class/graphics/fb0/talkman_hbm` |
+| `lp_mode_enable` | `mdss_dsi_panel.c` | Glance: keep the panel on in low power mode |
+| `safety_timer`, `win_charge_profile` | `qpnp-smbcharger.c` | charge safety timer; float and recharge voltages of Windows. Try them one at a time |
+| `fg_fix` | `qpnp-fg.c` | keep the charge counter in step with the battery percent |
+| `talkman_l22_off`, `talkman_l14_off`, `talkman_l17_off` | `drivers/regulator/core.c` | cut the touch, display and front camera rails when idle |
+| `preserve_failed_suspend` | `cnss_pci.c` | softer recovery after a failed Wi-Fi suspend |
+| `ss_allow` | `dwc3-msm.c` | allow USB 3.0 on the next session (needs `TALKMAN_USB_SS=1`) |
+
+One change is active by default: wireless charging is limited to 700 mA, as in Windows (it was 900 mA).
 
 ## Reporting problems
 
