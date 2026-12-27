@@ -17,6 +17,14 @@ int z_erofs_deflate_decompress(const struct z_erofs_decompress_req *rq,
 int z_erofs_deflate_decompress_8k(const struct z_erofs_decompress_req *rq,
 			      void *workspace, u8 *scratch);
 
+/*
+ * Dormant private metadata entry. Caller owns the existing held metadata
+ * page, disjoint output vector and exclusive sleepable workspace and scratch.
+ * Input is the exact declared sub-page byte span; no page reference transfer.
+ */
+int z_erofs_deflate_decompress_metadata(const struct z_erofs_decompress_req *rq,
+			      void *workspace, u8 *scratch);
+
 #ifdef CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE
 struct z_erofs_deflate_ctx {
 	void *workspace;
