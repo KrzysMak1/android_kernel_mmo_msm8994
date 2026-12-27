@@ -783,7 +783,8 @@ static DEVICE_ATTR(msm_fb_panel_status, S_IRUGO | S_IWUSR,
 	mdss_fb_get_panel_status, mdss_fb_force_panel_dead);
 static DEVICE_ATTR(msm_fb_dfps_mode, S_IRUGO | S_IWUSR,
 	mdss_fb_get_dfps_mode, mdss_fb_change_dfps_mode);
-static DEVICE_ATTR(hbm, S_IRUGO | S_IWUSR,
+/* Not "hbm": the LineageOS LiveDisplay HAL claims a node of that name. */
+static DEVICE_ATTR(talkman_hbm, S_IRUGO | S_IWUSR,
 	mdss_fb_get_hbm, mdss_fb_set_hbm);
 static struct attribute *mdss_fb_attrs[] = {
 	&dev_attr_msm_fb_type.attr,
@@ -797,7 +798,7 @@ static struct attribute *mdss_fb_attrs[] = {
 	&dev_attr_msm_fb_thermal_level.attr,
 	&dev_attr_msm_fb_panel_status.attr,
 	&dev_attr_msm_fb_dfps_mode.attr,
-	&dev_attr_hbm.attr,
+	&dev_attr_talkman_hbm.attr,
 	NULL,
 };
 

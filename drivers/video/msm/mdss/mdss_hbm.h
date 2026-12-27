@@ -341,7 +341,7 @@ static bool mdss_fb_hbm_on_backlight_locked(struct msm_fb_data_type *mfd,
 	if (temp_bl < mfd->panel_info->bl_max) {
 		mdss_fb_hbm_exit_locked(mfd, temp_bl, true, false);
 		if (mfd->fbi && mfd->fbi->dev)
-			sysfs_notify(&mfd->fbi->dev->kobj, NULL, "hbm");
+			sysfs_notify(&mfd->fbi->dev->kobj, NULL, "talkman_hbm");
 		return true;
 	}
 
@@ -374,7 +374,7 @@ static void mdss_fb_hbm_force_off(struct msm_fb_data_type *mfd,
 	cancel_delayed_work_sync(&mfd->hbm_work);
 
 	if (exited && mfd->fbi && mfd->fbi->dev)
-		sysfs_notify(&mfd->fbi->dev->kobj, NULL, "hbm");
+		sysfs_notify(&mfd->fbi->dev->kobj, NULL, "talkman_hbm");
 }
 
 static void mdss_fb_hbm_watchdog_work(struct work_struct *work)
@@ -434,7 +434,7 @@ static void mdss_fb_hbm_watchdog_work(struct work_struct *work)
 					can_send, timed_out);
 		mutex_unlock(&mfd->bl_lock);
 		if (mfd->fbi && mfd->fbi->dev)
-			sysfs_notify(&mfd->fbi->dev->kobj, NULL, "hbm");
+			sysfs_notify(&mfd->fbi->dev->kobj, NULL, "talkman_hbm");
 		return;
 	}
 
@@ -513,7 +513,7 @@ static int mdss_fb_set_hbm_level(struct msm_fb_data_type *mfd, u32 req)
 			mdss_fb_hbm_exit_locked(mfd, mfd->bl_level_scaled,
 						true, true);
 			if (mfd->fbi && mfd->fbi->dev)
-				sysfs_notify(&mfd->fbi->dev->kobj, NULL, "hbm");
+				sysfs_notify(&mfd->fbi->dev->kobj, NULL, "talkman_hbm");
 		}
 		rc = -EBUSY;
 		goto unlock;
