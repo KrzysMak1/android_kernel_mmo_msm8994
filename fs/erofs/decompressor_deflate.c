@@ -49,6 +49,37 @@ void z_erofs_deflate_context_put(struct z_erofs_deflate_ctx *ctx)
 		mutex_unlock(&deflate_workspace_mutex);
 }
 
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+/* Fixed native workspace and separate scratch span, before payload get. */
+int z_erofs_mixed_ztail_deflate_prepare(
+		struct z_erofs_mixed_ztail_deflate_owner *owner)
+{
+	unsigned int size = ALIGN(zlib_inflate_workspacesize(),
+				  sizeof(unsigned long));
+
+	if (owner->workspace || owner->scratch)
+		return -EINVAL;
+	might_sleep();
+	owner->workspace = vmalloc(size + PAGE_SIZE);
+	if (!owner->workspace)
+		return -ENOMEM;
+	owner->scratch = (u8 *)owner->workspace + size;
+	return 0;
+}
+
+/* Caller has completed the private payload put before releasing state. */
+void z_erofs_mixed_ztail_deflate_release(
+		struct z_erofs_mixed_ztail_deflate_owner *owner)
+{
+	if (owner->workspace) {
+		might_sleep();
+		vfree(owner->workspace);
+	}
+	owner->workspace = NULL;
+	owner->scratch = NULL;
+}
+#endif
+
 enum z_erofs_deflate_input {
 	Z_EROFS_DEFLATE_RAW1,
 	Z_EROFS_DEFLATE_RAW2,

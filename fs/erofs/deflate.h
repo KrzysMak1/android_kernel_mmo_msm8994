@@ -25,6 +25,23 @@ int z_erofs_deflate_decompress_8k(const struct z_erofs_decompress_req *rq,
 int z_erofs_deflate_decompress_metadata(const struct z_erofs_decompress_req *rq,
 			      void *workspace, u8 *scratch);
 
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+/*
+ * Exclusive private operation, zero initialize and never copy this owner.
+ * Prepare in sleepable context before the locked payload getter and all
+ * codec/collection locks. Release only after the terminal payload put.
+ * No global context, worker attachment or concurrent admission authority.
+ */
+struct z_erofs_mixed_ztail_deflate_owner {
+	void *workspace;
+	u8 *scratch;
+};
+int z_erofs_mixed_ztail_deflate_prepare(
+		struct z_erofs_mixed_ztail_deflate_owner *owner);
+void z_erofs_mixed_ztail_deflate_release(
+		struct z_erofs_mixed_ztail_deflate_owner *owner);
+#endif
+
 #ifdef CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE
 struct z_erofs_deflate_ctx {
 	void *workspace;
