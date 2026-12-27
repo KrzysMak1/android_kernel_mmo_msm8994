@@ -34,6 +34,7 @@
 #include <linux/string_helpers.h>
 #include <linux/alarmtimer.h>
 #include <linux/qpnp-revid.h>
+#include "qpnp-fg-fix.h"
 
 /* Register offsets */
 
@@ -262,6 +263,15 @@ static int fg_sram_update_period_ms = 30000;
 module_param_named(
 	sram_update_period_ms, fg_sram_update_period_ms, int, S_IRUSR | S_IWUSR
 );
+
+/*
+ * Optional fuel-gauge fixes (default 0 = identical to today):
+ *  - fix inverted resume_soc_raw in charge_full_work()
+ *  - expose monotonic, learned-capacity-consistent charge_counter
+ * NOT 1:1 with Windows.
+ */
+static bool fg_fix;
+module_param(fg_fix, bool, 0644);
 
 struct fg_irq {
 	int			irq;
@@ -2249,6 +2259,20 @@ static int fg_power_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_NOW_RAW:
 		val->intval = get_sram_prop_now(chip, FG_DATA_CC_CHARGE);
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		if (!fg_fix)
+			return -EINVAL;
+		{
+			int msoc = get_monotonic_soc_raw(chip);
+
+			if (msoc < 0)
+				return msoc;
+			val->intval = fg_fix_charge_counter_uah(msoc,
+					chip->charge_full, chip->soc_empty,
+					chip->battery_missing,
+					fg_charge_full_uah(chip));
+		}
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -4023,7 +4047,8 @@ static void charge_full_work(struct work_struct *work)
 	int rc;
 	u8 buffer[3];
 	int bsoc;
-	int resume_soc_raw = FULL_SOC_RAW - settings[FG_MEM_RESUME_SOC].value;
+	int resume_soc_raw = fg_fix_resume_soc_raw(
+			settings[FG_MEM_RESUME_SOC].value, fg_fix);
 	bool disable = false;
 	u8 reg;
 

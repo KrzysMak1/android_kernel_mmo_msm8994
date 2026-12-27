@@ -271,6 +271,14 @@ struct smbchg_chip {
 	int				cfg_vfloat_mv;
 	bool				usb_3a;
 	bool				warm_48;
+	bool				safety_timer;
+	bool				win_charge_profile;
+	bool				hw_hot_fv_comp;
+	bool				policy_skin_throttled;
+	bool				policy_last_ts_valid;
+	ktime_t				policy_last_ts;
+	struct win_sft_state		policy_sft;
+	struct win_rech_state		policy_rech;
 };
 
 enum print_reason {
@@ -322,6 +330,8 @@ module_param_named(
 
 static bool smbchg_usb_3a;
 static bool smbchg_warm_48;
+static bool smbchg_safety_timer;
+static bool smbchg_win_charge_profile;
 static struct smbchg_chip *smbchg_policy_chip;
 static int smbchg_policy_param_set(const char *val,
 				   const struct kernel_param *kp);
@@ -333,6 +343,10 @@ static struct kernel_param_ops smbchg_policy_ops = {
 module_param_cb(usb_3a, &smbchg_policy_ops, &smbchg_usb_3a, S_IRUGO | S_IWUSR);
 module_param_cb(warm_48, &smbchg_policy_ops, &smbchg_warm_48,
 		S_IRUGO | S_IWUSR);
+module_param_cb(safety_timer, &smbchg_policy_ops, &smbchg_safety_timer,
+		S_IRUGO | S_IWUSR);
+module_param_cb(win_charge_profile, &smbchg_policy_ops,
+		&smbchg_win_charge_profile, S_IRUGO | S_IWUSR);
 static struct kernel_param_ops smbchg_policy_state_ops = {
 	.get = smbchg_policy_state_get,
 };
@@ -769,7 +783,11 @@ static int get_prop_batt_status(struct smbchg_chip *chip)
 	chg_type = (reg & CHG_TYPE_MASK) >> CHG_TYPE_SHIFT;
 
 	if (chg_type == BATT_NOT_CHG_VAL)
-		status = POWER_SUPPLY_STATUS_DISCHARGING;
+		/* held on purpose with the source present: not a discharge */
+		status = (chip->policy_sft.tripped ||
+			  chip->policy_rech.mode == WIN_RECH_FULL) ?
+			POWER_SUPPLY_STATUS_NOT_CHARGING :
+			POWER_SUPPLY_STATUS_DISCHARGING;
 	else
 		status = POWER_SUPPLY_STATUS_CHARGING;
 out:
@@ -914,10 +932,15 @@ static int get_prop_batt_charge_counter(struct smbchg_chip *chip)
 {
 	int ua, rc;
 
-	/* State of charge derived from just coulomb counting.
-	   Note: This register is reset during CV charging and not reliable for
-	   customers to measure for coulomb counting */
-	rc = get_property_from_fg(chip, POWER_SUPPLY_PROP_CHARGE_NOW_RAW, &ua);
+	/*
+	 * Prefer FG's consistent charge_counter when qpnp_fg.fg_fix=1; when
+	 * fg_fix=0 (default), bms returns -EINVAL and we fall back to raw
+	 * CC_SOC exactly as before.
+	 */
+	rc = get_property_from_fg(chip, POWER_SUPPLY_PROP_CHARGE_COUNTER, &ua);
+	if (rc)
+		rc = get_property_from_fg(chip,
+				POWER_SUPPLY_PROP_CHARGE_NOW_RAW, &ua);
 	if (rc) {
 		pr_smb(PR_STATUS, "Couldn't get charge counter rc = %d\n", rc);
 		ua = DEFAULT_CHARGE_COUNTER;
@@ -1105,6 +1128,9 @@ static int smbchg_set_dc_current_max(struct smbchg_chip *chip, int current_ma)
 	int i;
 	u8 dc_cur_val;
 
+	/* Windows Talkman limit: Platform\DCInputCurrent = Thermal\IwlcMax = 700 mA. */
+	current_ma = min(current_ma, WIN_DC_ICL_MA);
+
 	for (i = ARRAY_SIZE(dc_current_table) - 1; i >= 0; i--) {
 		if (current_ma >= dc_current_table[i])
 			break;
@@ -1176,6 +1202,10 @@ enum battchg_enable_reason {
 	REASON_BATTCHG_STEP			= BIT(6),
 	/* the float voltage could not be lowered */
 	REASON_BATTCHG_FLOAT			= BIT(7),
+	/* software progress-aware safety timer expired until replug */
+	REASON_BATTCHG_SFT			= BIT(8),
+	/* Windows RechargeMode full-wait inhibit */
+	REASON_BATTCHG_RECH			= BIT(9),
 };
 
 static struct power_supply *get_parallel_psy(struct smbchg_chip *chip)
@@ -2695,6 +2725,7 @@ static int smbchg_set_cfg_vfloat(struct smbchg_chip *chip, int vfloat_mv)
  * only here.
  */
 #define POLICY_SLEEP_S		60
+#define POLICY_SFT_SLEEP_S	1800	/* 30 min sleep check on <= 900 mA USB when safety_timer=1 */
 #define RESTART_OFF_MS		200
 
 static void smbchg_policy_skin(int *skin, bool *ok)
@@ -2717,6 +2748,12 @@ static void smbchg_policy_float(struct smbchg_chip *chip, int ceiling_mv,
 	int mv = min(chip->cfg_vfloat_mv, ceiling_mv);
 	int old = chip->vfloat_mv;
 	bool unused, failed = false;
+
+	if (chip->win_charge_profile && ceiling_mv == WIN_JEITA_MV &&
+	    chip->cfg_vfloat_mv != -EINVAL)
+		mv = win_warm_comp_mv(mv, chip->float_voltage_comp,
+				      chip->cfg_vfloat_mv,
+				      chip->hw_hot_fv_comp, chip->batt_warm);
 
 	if (chip->cfg_vfloat_mv != -EINVAL && mv != old)
 		failed = smbchg_float_voltage_set(chip, mv) && mv < old;
@@ -2788,15 +2825,28 @@ static bool smbchg_policy_read(struct smbchg_chip *chip)
 /* policy_lock held; returns whether to look again */
 static bool smbchg_policy_run(struct smbchg_chip *chip, bool fresh)
 {
-	bool powered, temp_ok, v_ok, i_ok, skin_ok, unused, allow_3a, dcp;
-	int temp = 0, val = 0, vbat_mv = 0, ichg_ma = 0, skin, cc_ma = 0;
+	bool powered, temp_ok, v_ok, i_ok, soc_ok, skin_ok, unused, allow_3a, dcp;
+	bool is_full, charging, was_tripped, sft_tripped;
+	int temp = 0, val = 0, vbat_mv = 0, ichg_ma = 0, soc = 0, skin, cc_ma = 0;
+	int step, warm_temp, batt_status, eff_float_mv;
+	long long dt_s;
+	ktime_t now_kt;
 	union power_supply_propval prop = {0,};
 	struct win_limits l;
-	int step, warm_temp;
+	struct win_rech_decision rech;
 
 	powered = is_usb_present(chip) || is_dc_present(chip);
 	smbchg_policy_warm(chip);
 	warm_temp = chip->policy_warm_temp;
+
+	now_kt = ktime_get_boottime();
+	if (chip->policy_last_ts_valid)
+		dt_s = div64_s64(ktime_to_ns(ktime_sub(now_kt,
+				 chip->policy_last_ts)), NSEC_PER_SEC);
+	else
+		dt_s = 0;
+	chip->policy_last_ts = now_kt;
+	chip->policy_last_ts_valid = true;
 
 	temp_ok = fresh &&
 		  !get_property_from_fg(chip, POWER_SUPPLY_PROP_TEMP, &temp);
@@ -2815,6 +2865,8 @@ static bool smbchg_policy_run(struct smbchg_chip *chip, bool fresh)
 				     &val);
 	if (i_ok)
 		ichg_ma = -val / 1000;
+	soc_ok = fresh &&
+		 !get_property_from_fg(chip, POWER_SUPPLY_PROP_CAPACITY, &soc);
 
 	step = WIN_STEP_UNKNOWN;
 	if (powered && temp_ok && chip->policy_zone == WIN_ZONE_NORMAL)
@@ -2824,6 +2876,25 @@ static bool smbchg_policy_run(struct smbchg_chip *chip, bool fresh)
 	/* without a temperature the zone is stale: obey the hardware */
 	if (chip->batt_cold || chip->batt_hot)
 		l.stop = true;
+
+	smbchg_policy_skin(&skin, &skin_ok);
+	if (chip->win_charge_profile) {
+		chip->policy_skin_throttled = win_skin_ibat_next(
+				chip->policy_skin_throttled, skin_ok, skin);
+		if (chip->policy_skin_throttled && l.fcc_ma > WIN_IBAT_THERM_MA)
+			l.fcc_ma = WIN_IBAT_THERM_MA;
+	} else {
+		chip->policy_skin_throttled = false;
+	}
+
+	batt_status = get_prop_batt_status(chip);
+	is_full = batt_status == POWER_SUPPLY_STATUS_FULL;
+
+	rech = win_rech_update(&chip->policy_rech, chip->win_charge_profile,
+			       powered, is_full, chip->policy_zone,
+			       chip->cfg_vfloat_mv, v_ok, vbat_mv);
+	if (rech.float_mv < l.float_mv)
+		l.float_mv = rech.float_mv;
 
 	/* lower first, raise last */
 	if (l.fcc_ma < chip->policy_fcc_ma) {
@@ -2838,6 +2909,23 @@ static bool smbchg_policy_run(struct smbchg_chip *chip, bool fresh)
 				chip->target_fastchg_current_ma);
 	}
 	smbchg_battchg_en(chip, !l.stop, REASON_BATTCHG_SW_TEMP, &unused);
+	smbchg_battchg_en(chip, !rech.inhibit, REASON_BATTCHG_RECH, &unused);
+
+	eff_float_mv = chip->cfg_vfloat_mv != -EINVAL ?
+		       min(chip->cfg_vfloat_mv, l.float_mv) : l.float_mv;
+	charging = powered && !l.stop && !rech.inhibit &&
+		   batt_status == POWER_SUPPLY_STATUS_CHARGING;
+	was_tripped = chip->policy_sft.tripped;
+	sft_tripped = win_sft_update(&chip->policy_sft, chip->safety_timer,
+				     powered, charging, is_full, fresh,
+				     soc_ok, soc, v_ok, vbat_mv,
+				     i_ok, ichg_ma, eff_float_mv, dt_s);
+	if (sft_tripped && !was_tripped)
+		dev_warn(chip->dev,
+			 "charging safety timer expired (stall=%llds total=%llds); replug to resume\n",
+			 chip->policy_sft.stall_s, chip->policy_sft.total_s);
+	smbchg_battchg_en(chip, !sft_tripped, REASON_BATTCHG_SFT, &unused);
+
 	chip->policy_step = step;
 
 	dcp = !chip->usb_psy->get_property(chip->usb_psy,
@@ -2846,7 +2934,6 @@ static bool smbchg_policy_run(struct smbchg_chip *chip, bool fresh)
 	if (!chip->usb_psy->get_property(chip->usb_psy,
 				POWER_SUPPLY_PROP_INPUT_CURRENT_MAX, &prop))
 		cc_ma = prop.intval;
-	smbchg_policy_skin(&skin, &skin_ok);
 	allow_3a = is_usb_present(chip) && win_3a_allowed(chip->usb_3a,
 			chip->policy_icl_ma == WIN_TYPEC_ICL_MA, dcp, cc_ma,
 			temp_ok, chip->policy_zone, skin_ok, skin,
@@ -2879,6 +2966,8 @@ static void smbchg_policy_cc_check(struct smbchg_chip *chip)
 /* the source is gone */
 static void smbchg_policy_unplugged(struct smbchg_chip *chip)
 {
+	bool unused;
+
 	/* a look under way saw the source: it must not have the last word */
 	mutex_lock(&chip->policy_lock);
 	/* whatever comes next starts from 1.5 A, the register included */
@@ -2886,6 +2975,12 @@ static void smbchg_policy_unplugged(struct smbchg_chip *chip)
 	if (chip->usb_max_current_ma > WIN_USB_ICL_MA)
 		smbchg_set_high_usb_chg_current(chip, WIN_USB_ICL_MA);
 	smbchg_relax(chip, PM_REASON_WIN_3A);
+	if (!is_usb_present(chip) && !is_dc_present(chip)) {
+		win_sft_reset(&chip->policy_sft);
+		win_rech_reset(&chip->policy_rech);
+		smbchg_battchg_en(chip, true, REASON_BATTCHG_SFT, &unused);
+		smbchg_battchg_en(chip, true, REASON_BATTCHG_RECH, &unused);
+	}
 	mutex_unlock(&chip->policy_lock);
 	smbchg_policy_poke(chip);
 }
@@ -2913,6 +3008,9 @@ static void smbchg_policy_work(struct work_struct *work)
 		/* pushed forward by every run: fires only out of sleep */
 		alarm_start_relative(&chip->policy_alarm,
 				     ktime_set(POLICY_SLEEP_S, 0));
+	else if (again && chip->safety_timer && !chip->policy_sft.tripped)
+		alarm_start_relative(&chip->policy_alarm,
+				     ktime_set(POLICY_SFT_SLEEP_S, 0));
 	else
 		alarm_try_to_cancel(&chip->policy_alarm);
 }
@@ -3017,6 +3115,8 @@ static int smbchg_policy_param_set(const char *val,
 		mutex_lock(&chip->policy_lock);
 		chip->usb_3a = smbchg_usb_3a;
 		chip->warm_48 = smbchg_warm_48;
+		chip->safety_timer = smbchg_safety_timer;
+		chip->win_charge_profile = smbchg_win_charge_profile;
 		smbchg_policy_run(chip, fresh);
 		mutex_unlock(&chip->policy_lock);
 		smbchg_policy_poke(chip);
@@ -3030,14 +3130,24 @@ static int smbchg_policy_state_get(char *buffer, const struct kernel_param *kp)
 		"normal", "cool", "warm", "cold", "hot",
 	};
 	static const char * const steps[] = { "-", "cc1", "cc2" };
+	static const char * const rechs[] = { "off", "full", "active" };
 	struct smbchg_chip *chip = smbchg_policy_chip;
+	const char *sft_str;
 
 	if (!chip)
 		return sprintf(buffer, "no charger driver");
-	return sprintf(buffer, "zone=%s step=%s fcc=%d float=%d icl_max=%d",
+	if (!chip->safety_timer)
+		sft_str = "off";
+	else if (chip->policy_sft.tripped)
+		sft_str = "tripped";
+	else
+		sft_str = "ok";
+	return sprintf(buffer,
+		       "zone=%s step=%s fcc=%d float=%d icl_max=%d sft=%s rech=%s",
 		       zones[chip->policy_zone], steps[chip->policy_step],
 		       chip->policy_fcc_ma, chip->vfloat_mv,
-		       chip->policy_icl_ma);
+		       chip->policy_icl_ma, sft_str,
+		       rechs[chip->policy_rech.mode]);
 }
 
 
@@ -5759,6 +5869,8 @@ static int smbchg_hw_init(struct smbchg_chip *chip)
 			return rc;
 		}
 	}
+	if (!smbchg_read(chip, &reg, chip->chgr_base + CHGR_CCMP_CFG, 1))
+		chip->hw_hot_fv_comp = !!(reg & HOT_SL_FV_COMP);
 
 	/* set the float voltage compensation */
 	if (chip->float_voltage_comp != -EINVAL) {
@@ -6693,6 +6805,10 @@ static int smbchg_probe(struct spmi_device *spmi)
 	chip->policy_warm_temp = OUR_TEMP_WARM;
 	chip->usb_3a = smbchg_usb_3a;
 	chip->warm_48 = smbchg_warm_48;
+	chip->safety_timer = smbchg_safety_timer;
+	chip->win_charge_profile = smbchg_win_charge_profile;
+	win_sft_reset(&chip->policy_sft);
+	win_rech_reset(&chip->policy_rech);
 	device_init_wakeup(chip->dev, true);
 	wakeup_source_init(&chip->policy_ws, "smbchg_policy");
 	rc = devm_add_action(chip->dev, smbchg_policy_ws_trash,
