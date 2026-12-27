@@ -425,9 +425,9 @@ const struct address_space_operations erofs_raw_access_aops = {
 };
 
 #ifdef CONFIG_EROFS_FS_DIO
-/* This legacy block-DIO port deliberately exposes only full raw blocks of
- * regular flat-plain files. The mounted bdev (including dm-verity when in
- * use) remains the sole I/O target, never a separate backing partition.
+/* This legacy block-DIO port exposes only full raw blocks of regular
+ * flat-plain or admitted chunk-based files. The mounted bdev (including
+ * dm-verity when in use) remains the sole I/O target.
  */
 bool erofs_dio_supported(struct inode *inode)
 {
@@ -436,10 +436,19 @@ bool erofs_dio_supported(struct inode *inode)
 	const u64 first = vi->raw_blkaddr;
 	const loff_t size = i_size_read(inode);
 
-	return S_ISREG(inode->i_mode) &&
-		vi->datalayout == EROFS_INODE_FLAT_PLAIN &&
-		inode->i_blkbits == LOG_BLOCK_SIZE && size > 0 &&
-		!(size & (EROFS_BLKSIZ - 1)) && first > 0 && first < fsblocks &&
+	if (!S_ISREG(inode->i_mode) || inode->i_blkbits != LOG_BLOCK_SIZE ||
+	    size <= 0 || (size & (EROFS_BLKSIZ - 1)))
+		return false;
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+	if (vi->datalayout == EROFS_INODE_CHUNK_BASED) {
+		erofs_off_t table;
+		unsigned int unit;
+
+		return !erofs_chunk_table(inode, &table, &unit);
+	}
+#endif
+	return vi->datalayout == EROFS_INODE_FLAT_PLAIN &&
+		first > 0 && first < fsblocks &&
 		((u64)size >> LOG_BLOCK_SIZE) <= fsblocks - first;
 }
 
@@ -459,6 +468,29 @@ static int erofs_dio_get_block(struct inode *inode, sector_t block,
 	requested = bh->b_size >> LOG_BLOCK_SIZE;
 	if (!requested)
 		return -EINVAL;
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+	if (EROFS_I(inode)->datalayout == EROFS_INODE_CHUNK_BASED) {
+		struct erofs_map_blocks map = { .m_la = blknr_to_addr(block) };
+		int err = erofs_map_chunk(inode, &map);
+
+		if (err)
+			return err;
+		if (!map.m_llen || map.m_llen != map.m_plen ||
+		    !PAGE_ALIGNED(map.m_llen) ||
+		    (map.m_llen >> LOG_BLOCK_SIZE) > blocks - block)
+			return -EFSCORRUPTED;
+		requested = min_t(u64, requested, map.m_llen >> LOG_BLOCK_SIZE);
+		if (map.m_flags & EROFS_MAP_MAPPED) {
+			if (!PAGE_ALIGNED(map.m_pa))
+				return -EFSCORRUPTED;
+			map_bh(bh, inode->i_sb, erofs_blknr(map.m_pa));
+		} else {
+			clear_buffer_mapped(bh);
+		}
+		bh->b_size = (size_t)requested << LOG_BLOCK_SIZE;
+		return 0;
+	}
+#endif
 	blocks = min_t(u64, blocks - block, requested);
 	physical = (sector_t)EROFS_I(inode)->raw_blkaddr + block;
 	map_bh(bh, inode->i_sb, physical);
