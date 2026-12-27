@@ -538,6 +538,10 @@ static inline unsigned long erofs_inode_hash(erofs_nid_t nid)
 }
 
 extern const struct inode_operations erofs_generic_iops;
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+int erofs_chunk_fiemap(struct inode *inode, struct fiemap_extent_info *info,
+		      u64 start, u64 len);
+#endif
 extern const struct inode_operations erofs_symlink_iops;
 extern const struct inode_operations erofs_fast_symlink_iops;
 
