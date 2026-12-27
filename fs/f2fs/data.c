@@ -1022,14 +1022,6 @@ static int __get_data_block(struct inode *inode, sector_t iblock,
 	return err;
 }
 
-static int get_data_block(struct inode *inode, sector_t iblock,
-			struct buffer_head *bh_result, int create, int flag,
-			pgoff_t *next_pgofs)
-{
-	return __get_data_block(inode, iblock, bh_result, create,
-							flag, next_pgofs);
-}
-
 static int get_data_block_dio(struct inode *inode, sector_t iblock,
 			struct buffer_head *bh_result, int create)
 {
@@ -1061,8 +1053,8 @@ static inline loff_t blk_to_logical(struct inode *inode, sector_t blk)
 int f2fs_fiemap(struct inode *inode, struct fiemap_extent_info *fieinfo,
 		u64 start, u64 len)
 {
-	struct buffer_head map_bh;
-	sector_t start_blk, last_blk;
+	struct f2fs_map_blocks map;
+	sector_t start_blk, last_blk, max_blk, nr_blocks;
 	pgoff_t next_pgofs;
 	u64 logical = 0, phys = 0, size = 0;
 	u32 flags = 0;
@@ -1080,32 +1072,49 @@ int f2fs_fiemap(struct inode *inode, struct fiemap_extent_info *fieinfo,
 
 	inode_lock(inode);
 
-	if (logical_to_blk(inode, len) == 0)
-		len = blk_to_logical(inode, 1);
+	/* VFS can clamp a range starting at s_maxbytes to zero. */
+	if (!len)
+		goto out;
 
 	start_blk = logical_to_blk(inode, start);
 	last_blk = logical_to_blk(inode, start + len - 1);
+	max_blk = F2FS_I_SB(inode)->max_file_blocks;
 
 next:
-	memset(&map_bh, 0, sizeof(struct buffer_head));
-	map_bh.b_size = len;
+	if (start_blk >= max_blk) {
+		flags |= FIEMAP_EXTENT_LAST;
+		goto fill;
+	}
 
-	ret = get_data_block(inode, start_blk, &map_bh, 0,
-					F2FS_GET_BLOCK_FIEMAP, &next_pgofs);
+	/* Look beyond the requested range only to determine LAST. */
+	nr_blocks = start_blk <= last_blk ? last_blk - start_blk + 1 : 1;
+	nr_blocks = min(nr_blocks, max_blk - start_blk);
+map_again:
+	memset(&map, 0, sizeof(map));
+	map.m_lblk = start_blk;
+	map.m_len = nr_blocks;
+	map.m_next_pgofs = &next_pgofs;
+	ret = f2fs_map_blocks(inode, &map, 0, F2FS_GET_BLOCK_FIEMAP);
 	if (ret)
 		goto out;
 
 	/* HOLE */
-	if (!buffer_mapped(&map_bh)) {
+	if (!(map.m_flags & F2FS_MAP_MAPPED)) {
 		start_blk = next_pgofs;
 
-		if (blk_to_logical(inode, start_blk) < blk_to_logical(inode,
-					F2FS_I_SB(inode)->max_file_blocks))
+		if (start_blk < max_blk)
 			goto prep_next;
 
 		flags |= FIEMAP_EXTENT_LAST;
+	} else if (start_blk <= last_blk &&
+			map.m_len == last_blk - start_blk + 1 &&
+			nr_blocks < max_blk - start_blk) {
+		/* Return the complete overlapping extent, as FIEMAP allows. */
+		nr_blocks = max_blk - start_blk;
+		goto map_again;
 	}
 
+fill:
 	if (size) {
 		if (f2fs_encrypted_inode(inode))
 			flags |= FIEMAP_EXTENT_DATA_ENCRYPTED;
@@ -1114,17 +1123,17 @@ next:
 				phys, size, flags);
 	}
 
-	if (start_blk > last_blk || ret)
+	if (start_blk >= max_blk || start_blk > last_blk || ret)
 		goto out;
 
 	logical = blk_to_logical(inode, start_blk);
-	phys = blk_to_logical(inode, map_bh.b_blocknr);
-	size = map_bh.b_size;
+	phys = blk_to_logical(inode, map.m_pblk);
+	size = blk_to_logical(inode, map.m_len);
 	flags = 0;
-	if (buffer_unwritten(&map_bh))
+	if (map.m_flags & F2FS_MAP_UNWRITTEN)
 		flags = FIEMAP_EXTENT_UNWRITTEN;
 
-	start_blk += logical_to_blk(inode, size);
+	start_blk += map.m_len;
 
 prep_next:
 	cond_resched();
@@ -1188,12 +1197,13 @@ static int f2fs_mpage_readpages(struct address_space *mapping,
 	sector_t last_block_in_file;
 	sector_t block_nr;
 	struct f2fs_map_blocks map;
+	pgoff_t next_pgofs = 0;
 
 	map.m_pblk = 0;
 	map.m_lblk = 0;
 	map.m_len = 0;
 	map.m_flags = 0;
-	map.m_next_pgofs = NULL;
+	map.m_next_pgofs = &next_pgofs;
 
 	for (page_idx = 0; nr_pages; page_idx++, nr_pages--) {
 
@@ -1218,24 +1228,35 @@ static int f2fs_mpage_readpages(struct address_space *mapping,
 		/*
 		 * Map blocks using the previous result first.
 		 */
-		if ((map.m_flags & F2FS_MAP_MAPPED) &&
-				block_in_file > map.m_lblk &&
-				block_in_file < (map.m_lblk + map.m_len))
+		if (map.m_flags & F2FS_MAP_MAPPED) {
+			if (block_in_file > map.m_lblk &&
+					block_in_file < (map.m_lblk + map.m_len))
+				goto got_it;
+		} else if (block_in_file > map.m_lblk &&
+				block_in_file < next_pgofs) {
+			/* Reuse the confirmed hole within this read batch. */
 			goto got_it;
+		}
 
 		/*
 		 * Then do more f2fs_map_blocks() calls until we are
 		 * done with this page.
 		 */
 		map.m_flags = 0;
+		next_pgofs = 0;
 
 		if (block_in_file < last_block) {
 			map.m_lblk = block_in_file;
 			map.m_len = last_block - block_in_file;
 
 			if (f2fs_map_blocks(inode, &map, 0,
-						F2FS_GET_BLOCK_READ))
+						F2FS_GET_BLOCK_READ)) {
+				next_pgofs = 0;
 				goto set_error_page;
+			}
+			if (!(map.m_flags & F2FS_MAP_MAPPED) &&
+					next_pgofs > last_block)
+				next_pgofs = last_block;
 		}
 got_it:
 		if ((map.m_flags & F2FS_MAP_MAPPED)) {

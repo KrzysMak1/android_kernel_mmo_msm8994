@@ -19,12 +19,14 @@ config EROFS_FS
 	  If unsure, say N.
 
 config EROFS_FS_DIO
-	bool "EROFS direct reads of aligned flat files"
+	bool "EROFS direct reads of aligned raw files"
 	depends on EROFS_FS
 	default n
 	help
-	  Allow O_DIRECT read-only access for regular flat-plain files with
-	  filesystem-block-aligned size and a complete on-disk extent.
+	  Allow O_DIRECT read-only access for regular flat-plain files and,
+	  when chunk-based files are selected, regular chunk-based files with
+	  filesystem-block-aligned size. Use the existing raw extent mapper
+	  for chunks, with ordinary read holes handled by block DIO.
 	  Use the mounted block device and the existing Linux 3.10 block DIO
 	  path. Compressed, inline, partial-block and other inode types retain
 	  their existing buffered-only behavior. No image format changes.
@@ -189,9 +191,11 @@ config EROFS_FS_ZIP_DEFLATE_WORKSPACE
 	select ZLIB_INFLATE
 	default n
 	help
-	  Prepare one serialized raw DEFLATE decoder context at filesystem
-	  subsystem initialization. No DEFLATE image is admitted by this
-	  option. The existing LZ4 and literal decoders remain unchanged.
+	  Prepare up to two raw DEFLATE decoder contexts at filesystem
+	  subsystem initialization. If only one is allocated, decoding is
+	  serialized; if none is allocated, DEFLATE decoding is unavailable.
+	  No DEFLATE image is admitted by this option. The existing LZ4
+	  and literal decoders remain unchanged.
 
 config EROFS_FS_ZIP_DEFLATE_SINGLE
 	bool "EROFS bounded single-page raw DEFLATE profile"
@@ -211,10 +215,12 @@ config EROFS_FS_ZIP_MICROLZMA_WORKSPACE
 	select XZ_DEC_MICROLZMA
 	default n
 	help
-	  Prepare one serialized MicroLZMA decoder context with the fixed
+	  Prepare up to two MicroLZMA decoder contexts, each with the fixed
 	  32 KiB dictionary used by the qualified one-page producer profile.
-	  No MicroLZMA image is admitted by this option. Existing LZ4,
-	  literal and DEFLATE decoders remain unchanged.
+	  If only one is allocated, decoding is serialized; if none is
+	  allocated, MicroLZMA decoding is unavailable. No MicroLZMA image
+	  is admitted by this option. Existing LZ4, literal and DEFLATE
+	  decoders remain unchanged.
 
 config EROFS_FS_ZIP_MICROLZMA_SINGLE
 	bool "EROFS bounded single-page MicroLZMA profile"
@@ -232,9 +238,11 @@ config EROFS_FS_ZIP_ZSTD_WORKSPACE
 	select ZSTD_DECOMPRESS
 	default n
 	help
-	  Prepare one serialized Zstandard stream with a fixed 32 KiB
-	  window and private page-sized discard buffer. No Zstandard
-	  filesystem image is admitted by this option.
+	  Prepare up to two Zstandard streams, each with a fixed 32 KiB
+	  window and private page-sized discard buffer. If only one is
+	  allocated, decoding is serialized; if none is allocated,
+	  Zstandard decoding is unavailable. No Zstandard filesystem
+	  image is admitted by this option.
 
 config EROFS_FS_ZIP_ZSTD_SINGLE
 	bool "EROFS bounded single-page Zstandard profile"
