@@ -63,8 +63,41 @@ Dir::Cache::srcpkgcache "$aptroot/srcpkgcache.bin";
 APT
 export APT_CONFIG="$aptroot/apt.conf"
 apt-get update
-qver='1:8.2.2+ds-0ubuntu1.18'
-qpackages=("qemu-system-arm=$qver" "qemu-system-common=$qver" "qemu-system-data=$qver")
+# Resolve the current signed Ubuntu candidate, not an expired package pin.
+# All three must agree on the same supported 8.2.2 Ubuntu package family and
+# cannot be older than the last reviewed minimum or an installed package.
+qemu_min='1:8.2.2+ds-0ubuntu1.18'
+qver=
+qpackages=()
+for package in qemu-system-arm qemu-system-common qemu-system-data; do
+    policy=$(apt-cache policy "$package")
+    printf '%s\n' "$policy"
+    candidate=$(awk '$1=="Candidate:" {print $2}' <<<"$policy")
+    installed=$(awk '$1=="Installed:" {print $2}' <<<"$policy")
+    test -n "$installed"
+    [[ "$installed" != *$'\n'* ]]
+    if ! [[ "$candidate" =~ ^1:8\.2\.2\+ds-0ubuntu1(\.[0-9]+)?$ ]]; then
+        echo "HOLD: no supported signed Ubuntu 8.2.2 candidate for $package"
+        exit 1
+    fi
+    if ! dpkg --compare-versions "$candidate" ge "$qemu_min"; then
+        echo "HOLD: candidate is older than the reviewed minimum for $package"
+        exit 1
+    fi
+    if [[ "$installed" != '(none)' ]] &&
+       ! dpkg --compare-versions "$candidate" ge "$installed"; then
+        echo "HOLD: candidate would downgrade installed $package"
+        exit 1
+    fi
+    if [[ -z "$qver" ]]; then
+        qver="$candidate"
+    elif [[ "$candidate" != "$qver" ]]; then
+        echo "HOLD: signed QEMU package candidate versions disagree"
+        exit 1
+    fi
+    qpackages+=("$package=$candidate")
+done
+printf 'Selected signed QEMU candidate: %s\n' "${qpackages[@]}"
 # Resolve only ordinary missing runtime dependencies and bc if needed. No
 # proposed removal/upgrade of installed host packages is acceptable here.
 extra_packages=()
@@ -130,7 +163,7 @@ if grep -F 'not found' "$out/qemu-libs"; then
     exit 1
 fi
 env LD_LIBRARY_PATH="$qlibs" "$qemu" --version | tee "$out/qemu-version"
-grep -F 'version 8.2.2' "$out/qemu-version"
+grep -E '^QEMU emulator version 8\.2\.2([[:space:]]|$)' "$out/qemu-version"
 sha256sum "$qemu"
 if ! command -v bc >/dev/null; then
     test -x "$qroot/usr/bin/bc"
@@ -231,4 +264,4 @@ if grep -E 'Kernel panic|Unable to handle kernel|Oops:|BUG:|WARNING:' "$out/seri
     exit 1
 fi
 test -z "$(git -C "$kernel" status --porcelain --untracked-files=all)"
-echo "PASS_GENERIC_ARM64_BOOT_ONLY: no filesystem mount, ROM, handset, or performance claim."
+echo "PASS_GENERIC_ARM64_BOOT_ONLY: ordinary neutral initramfs; no EROFS/F2FS data mounts, ROM, handset, or performance claim."

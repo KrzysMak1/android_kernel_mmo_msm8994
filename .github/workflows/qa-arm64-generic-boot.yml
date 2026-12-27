@@ -29,7 +29,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: kernel
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
 
       - name: Bind exact combined owner source and QA-only additions
@@ -38,13 +38,16 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = ebb7a2d8958e457ab6feb166aadd53dbfd838061
-          test "$(git rev-parse HEAD~2)" = 59f4bb24d7f1da5ea7d4c564b63daf9c077eab1f
-          test "$(git rev-parse HEAD~2^{tree})" = 152aad54ee4cf4af9599b9a2afbdf851fa8ad6fe
-          test "$(git rev-parse HEAD~1^{tree})" = 7dd8b6c9f5db748e15b8868b47742c71b0c8d759
+          test "$(git rev-parse HEAD^)" = ddd30a941d6c166968cd7cedd1038543c680d4e2
+          test "$(git rev-parse HEAD~1^{tree})" = 968bf63f1766bb7203b3e1e861ecd60e659fcf39
+          test "$(git rev-parse HEAD~2)" = ebb7a2d8958e457ab6feb166aadd53dbfd838061
+          test "$(git rev-parse HEAD~2^{tree})" = 7dd8b6c9f5db748e15b8868b47742c71b0c8d759
+          test "$(git rev-parse HEAD~3)" = 59f4bb24d7f1da5ea7d4c564b63daf9c077eab1f
+          test "$(git rev-parse HEAD~3^{tree})" = 152aad54ee4cf4af9599b9a2afbdf851fa8ad6fe
           test "$(git rev-parse HEAD:fs)" = 4526d95ad91b25c86050340a0620a3e76cc5e8e9
           test "$(git rev-parse HEAD:arch/arm64/configs/defconfig)" = 3421f316f5dc69f14bb6718de7790db2244f6f6f
-          diff -u <(printf '%s\n' .github/qa/arm64-generic-boot.sh .github/qa/arm64-generic-init.c .github/workflows/qa-arm64-generic-boot.yml | sort) <(git diff --name-only HEAD^ HEAD | sort)
+          test "$(git rev-parse HEAD:.github/qa/arm64-generic-init.c)" = 17e0e0d4db51299ff7e9428ccc2b5ec796468b65
+          diff -u <(printf '%s\n' .github/qa/arm64-generic-boot.sh .github/workflows/qa-arm64-generic-boot.yml | sort) <(git diff --name-only HEAD^ HEAD | sort)
           test -z "$(git status --porcelain --untracked-files=all)"
           git show -s --format='%H %T' HEAD
 
