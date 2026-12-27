@@ -5,6 +5,22 @@
 #define Z_EROFS_ZSTD_WINDOW	32768U
 
 struct z_erofs_zstd_ctx;
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+/*
+ * Exclusive private operation, zero initialize and never copy this owner.
+ * Prepare in sleepable context before the locked payload getter and all
+ * codec/collection locks. Release only after the terminal payload put.
+ * No global context, worker attachment or concurrent admission authority.
+ */
+struct z_erofs_mixed_ztail_zstd_owner {
+	struct z_erofs_zstd_ctx *ctx;
+};
+int z_erofs_mixed_ztail_zstd_prepare(
+		struct z_erofs_mixed_ztail_zstd_owner *owner);
+void z_erofs_mixed_ztail_zstd_release(
+		struct z_erofs_mixed_ztail_zstd_owner *owner);
+#endif
+
 /* Caller owns exclusive sleepable state and distinct input/output pages.
  * Output array spans the requested offset and length; NULL slots discarded.
  */

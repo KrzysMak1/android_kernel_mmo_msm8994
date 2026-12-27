@@ -54,6 +54,54 @@ void z_erofs_zstd_context_put(struct z_erofs_zstd_ctx *ctx)
 	if (ctx)
 		mutex_unlock(&zstd_workspace_mutex);
 }
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+/* Fixed native state allocated before taking the private payload lease. */
+int z_erofs_mixed_ztail_zstd_prepare(
+		struct z_erofs_mixed_ztail_zstd_owner *owner)
+{
+	struct z_erofs_zstd_ctx *ctx;
+	size_t size;
+
+	if (owner->ctx)
+		return -EINVAL;
+	might_sleep();
+	size = zstd_dstream_workspace_bound(Z_EROFS_ZSTD_WINDOW);
+	if (!size || zstd_is_error(size))
+		return -EINVAL;
+	ctx = vmalloc(sizeof(*ctx));
+	if (!ctx)
+		return -ENOMEM;
+	ctx->workspace = vmalloc(size);
+	if (!ctx->workspace)
+		goto out_ctx;
+	ctx->stream = zstd_init_dstream(Z_EROFS_ZSTD_WINDOW,
+				       ctx->workspace, size);
+	if (!ctx->stream)
+		goto out_workspace;
+	owner->ctx = ctx;
+	return 0;
+
+out_workspace:
+	vfree(ctx->workspace);
+out_ctx:
+	vfree(ctx);
+	return -ENOMEM;
+}
+
+/* Caller has completed the private payload put before releasing state. */
+void z_erofs_mixed_ztail_zstd_release(
+		struct z_erofs_mixed_ztail_zstd_owner *owner)
+{
+	if (owner->ctx) {
+		might_sleep();
+		/* The static stream resides in this caller-owned workspace. */
+		vfree(owner->ctx->workspace);
+		vfree(owner->ctx);
+		owner->ctx = NULL;
+	}
+}
+#endif
+
 enum z_erofs_zstd_input {
 	Z_EROFS_ZSTD_RAW1,
 	Z_EROFS_ZSTD_RAW2,
