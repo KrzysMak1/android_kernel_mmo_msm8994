@@ -45,6 +45,8 @@
 #include <linux/workqueue.h>
 
 #include "uc120_core.h"
+#include "uc120_mux.h"
+#include "../../usb/dwc3/talkman-mux.h"
 
 /* VBUS goes off by itself if the state machine stops looking for this long */
 #define UC120_WATCHDOG_MS	3000
@@ -58,6 +60,9 @@ static struct uc120_params params = {
 struct uc120 {
 	struct spi_device *spi;
 	struct uc120_core core;
+	struct uc120_mux mux;
+	u32 host_start;
+	bool host_trial, host_failed;
 	struct mutex lock;		/* the core */
 	struct mutex vbus_lock;		/* the OTG boost, watchdog too */
 	struct task_struct *thread;
@@ -477,6 +482,7 @@ static int uc120_op_host_charge(void *ctx, int ma)
  * comes and goes behind its hub says nothing about it.
  */
 static atomic_t uc120_usb_count = ATOMIC_INIT(0);
+static atomic_t uc120_ss_count = ATOMIC_INIT(0);
 
 static bool uc120_on_our_port(struct usb_device *udev)
 {
@@ -501,6 +507,8 @@ static int uc120_usb_notify(struct notifier_block *nb, unsigned long action,
 		atomic_inc(&uc120_usb_count);
 	else
 		atomic_dec(&uc120_usb_count);
+	if (((struct usb_device *)data)->speed == USB_SPEED_SUPER)
+		atomic_add(action == USB_DEVICE_ADD ? 1 : -1, &uc120_ss_count);
 	uc120_wake();
 	return NOTIFY_OK;
 }
@@ -543,6 +551,76 @@ static void uc120_op_log(void *ctx, const char *fmt, ...)
 	va_end(args);
 }
 
+/* NOT 1:1 with Windows. Leave gate 5 and all power policy to the core. */
+static void uc120_op_mux_off(void *ctx)
+{
+	struct uc120 *uc = ctx;
+
+	uc120_mux_off(&uc->mux);
+	if (uc->mux.dirty)
+		dev_err(&uc->spi->dev, "mux EN low failed\n");
+	uc->host_trial = uc->host_failed = false;
+}
+
+static bool uc120_mux_pending(void *ctx)
+{
+	struct uc120 *uc = ctx;
+	int status;
+
+	/* Observe only. The normal event loop owns the acknowledgement. */
+	if (ACCESS_ONCE(uc->kick) || ACCESS_ONCE(uc->core.abort))
+		return true;
+	status = uc120_rd(&uc->core, UC120_INT);
+	return status < 0 || (status & 0x3c);
+}
+
+static void uc120_mux_step(struct uc120 *uc)
+{
+	struct uc120_core *c = &uc->core;
+	bool allow, fault = uc->mux.fault;
+
+	if (!uc->mux.ready)
+		return;
+	allow = dwc3_msm_ss_allowed(uc120_usb_psy(uc), c->host_on);
+	if (!c->host_on) {
+		uc->host_trial = uc->host_failed = false;
+	} else if (uc->host_trial && !atomic_read(&uc120_ss_count) &&
+		   (u32)(uc120_op_now_ms(uc) - uc->host_start) >= 3000) {
+		/* xHCI's USB2 companion port stays live. No power cycle. */
+		uc->host_failed = true;
+	}
+	uc120_mux_update(&uc->mux, c, allow && !uc->host_failed,
+			 uc120_mux_pending);
+	if (!fault && uc->mux.fault)
+		dev_err(&uc->spi->dev, "mux write failed, USB2 only\n");
+	if (c->host_on && uc->mux.orient && !uc->host_trial) {
+		uc->host_start = uc120_op_now_ms(uc);
+		uc->host_trial = true;
+	}
+}
+
+static void uc120_mux_probe(struct uc120 *uc)
+{
+	struct device *dev = &uc->spi->dev;
+	struct device_node *np = dev->of_node;
+	struct uc120_mux *m = &uc->mux;
+
+	if (!of_find_property(np, "microsoft,mux-en-gpio", NULL))
+		return;
+	m->en = of_get_named_gpio(np, "microsoft,mux-en-gpio", 0);
+	m->pol = of_get_named_gpio(np, "microsoft,mux-pol-gpio", 0);
+	m->amsel = of_get_named_gpio(np, "microsoft,mux-amsel-gpio", 0);
+	if (!gpio_is_valid(m->en) || !gpio_is_valid(m->pol) ||
+	    !gpio_is_valid(m->amsel) ||
+	    devm_gpio_request(dev, m->en, "uc120-en") ||
+	    devm_gpio_request(dev, m->pol, "uc120-pol") ||
+	    devm_gpio_request(dev, m->amsel, "uc120-amsel")) {
+		dev_warn(dev, "mux unavailable, USB2 only\n");
+		return;
+	}
+	m->ready = true;
+}
+
 static const struct uc120_ops uc120_ops = {
 	.xfer		= uc120_op_xfer,
 	.power		= uc120_op_power,
@@ -558,6 +636,7 @@ static const struct uc120_ops uc120_ops = {
 	.host_charge	= uc120_op_host_charge,
 	.usb_devices	= uc120_op_usb_devices,
 	.watchdog	= uc120_op_watchdog,
+	.mux_off	= uc120_op_mux_off,
 	.sleep_ms	= uc120_op_sleep_ms,
 	.delay_us	= uc120_op_delay_us,
 	.now_ms		= uc120_op_now_ms,
@@ -581,6 +660,7 @@ static int uc120_thread(void *data)
 			break;
 		mutex_lock(&uc->lock);
 		ms = uc120_core_step(&uc->core);
+		uc120_mux_step(uc);
 		mutex_unlock(&uc->lock);
 	}
 	return 0;
@@ -633,6 +713,7 @@ static int uc120_sleep_prepare(struct uc120 *uc)
 	uc->core.abort = true;
 	mutex_lock(&uc->lock);
 	uc->core.abort = false;
+	uc120_op_mux_off(uc);
 	uc120_core_suspend(&uc->core);
 	mutex_unlock(&uc->lock);
 
@@ -741,6 +822,7 @@ static int uc120_probe(struct spi_device *spi)
 		uc->irq = rc > 0 ? rc : 0;
 	}
 
+	uc120_mux_probe(uc);
 	uc120_core_init(&uc->core, &uc120_ops, uc, &params);
 	rc = device_create_file(&spi->dev, &dev_attr_status);
 	if (rc)
@@ -774,6 +856,7 @@ static void uc120_quiesce(struct uc120 *uc, const char *why)
 	uc->core.abort = true;
 	kthread_stop(uc->thread);
 	mutex_lock(&uc->lock);
+	uc120_op_mux_off(uc);
 	uc120_core_stop(&uc->core, why);
 	uc->core.suspended = true;
 	mutex_unlock(&uc->lock);

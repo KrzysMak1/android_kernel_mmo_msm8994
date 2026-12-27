@@ -223,6 +223,7 @@ struct msm_ssphy_qmp {
 	struct clk		*phy_reset;
 	struct clk		*phy_phy_reset;
 	bool			clk_enabled;
+	bool			talkman_ss, pipe_enabled, resume_failed;
 	bool			cable_connected;
 	bool			in_suspend;
 	bool			override_pll_cal;
@@ -239,6 +240,10 @@ static inline char *get_cable_status_str(struct msm_ssphy_qmp *phy)
 static void msm_ssusb_qmp_enable_autonomous(struct msm_ssphy_qmp *phy)
 {
 	u8 val;
+
+	if (phy->talkman_ss && (!phy->clk_enabled || phy->resume_failed ||
+			       phy->in_suspend))
+		return;
 
 	dev_dbg(phy->phy.dev, "enabling QMP autonomous mode with cable %s\n",
 			get_cable_status_str(phy));
@@ -285,7 +290,7 @@ static int msm_ssusb_qmp_config_vdd(struct msm_ssphy_qmp *phy, int high)
 
 static int msm_ssusb_qmp_ldo_enable(struct msm_ssphy_qmp *phy, int on)
 {
-	int rc = 0;
+	int rc = 0, err = 0;
 
 	dev_dbg(phy->phy.dev, "reg (%s)\n", on ? "HPM" : "LPM");
 
@@ -303,12 +308,14 @@ static int msm_ssusb_qmp_ldo_enable(struct msm_ssphy_qmp *phy, int on)
 						USB_SSPHY_1P8_VOL_MAX);
 	if (rc) {
 		dev_err(phy->phy.dev, "unable to set voltage for vdda18\n");
+		err = rc;
 		goto put_vdda18_lpm;
 	}
 
 	rc = regulator_enable(phy->vdda18);
 	if (rc) {
 		dev_err(phy->phy.dev, "Unable to enable vdda18\n");
+		err = rc;
 		goto unset_vdda18;
 	}
 
@@ -329,6 +336,8 @@ put_vdda18_lpm:
 	if (rc < 0)
 		dev_err(phy->phy.dev, "Unable to set LPM of vdda18\n");
 
+	if (phy->talkman_ss && err)
+		return err;
 	return rc < 0 ? rc : 0;
 }
 
@@ -342,8 +351,13 @@ static int msm_ssphy_qmp_init_clocks(struct msm_ssphy_qmp *phy)
 		ret = PTR_ERR(phy->aux_clk);
 		return ret;
 	}
-	clk_set_rate(phy->aux_clk, clk_round_rate(phy->aux_clk, ULONG_MAX));
-	clk_prepare_enable(phy->aux_clk);
+	ret = clk_set_rate(phy->aux_clk,
+			   clk_round_rate(phy->aux_clk, ULONG_MAX));
+	if (ret && phy->talkman_ss)
+		return ret;
+	ret = clk_prepare_enable(phy->aux_clk);
+	if (ret && phy->talkman_ss)
+		return ret;
 
 	phy->cfg_ahb_clk = devm_clk_get(phy->phy.dev, "cfg_ahb_clk");
 	if (IS_ERR(phy->cfg_ahb_clk)) {
@@ -351,7 +365,10 @@ static int msm_ssphy_qmp_init_clocks(struct msm_ssphy_qmp *phy)
 		ret = PTR_ERR(phy->cfg_ahb_clk);
 		goto disable_aux_clk;
 	}
-	clk_prepare_enable(phy->cfg_ahb_clk);
+	ret = clk_prepare_enable(phy->cfg_ahb_clk);
+	if (ret && phy->talkman_ss)
+		goto disable_aux_clk;
+	ret = 0;
 
 	phy->pipe_clk = devm_clk_get(phy->phy.dev, "pipe_clk");
 	if (IS_ERR(phy->pipe_clk)) {
@@ -393,7 +410,8 @@ static int msm_ssphy_qmp_init_clocks(struct msm_ssphy_qmp *phy)
 	return ret;
 
 disable_pipe_clk:
-	clk_disable_unprepare(phy->pipe_clk);
+	if (!phy->talkman_ss || phy->switch_pipe_clk_src)
+		clk_disable_unprepare(phy->pipe_clk);
 disable_cfg_ahb_clk:
 	clk_disable_unprepare(phy->cfg_ahb_clk);
 disable_aux_clk:
@@ -420,6 +438,27 @@ static int configure_phy_regs(struct usb_phy *uphy,
 	return 0;
 }
 
+/* NOT 1:1 with Windows. Track the late PIPE vote across POR and resume. */
+static int msm_ssphy_enable_pipe(struct msm_ssphy_qmp *phy)
+{
+	int ret;
+
+	if (phy->talkman_ss && phy->pipe_enabled)
+		return 0;
+	ret = clk_prepare_enable(phy->pipe_clk);
+	if (!phy->talkman_ss)
+		return 0;
+	phy->pipe_enabled = !ret;
+	return ret;
+}
+
+static void msm_ssphy_disable_pipe(struct msm_ssphy_qmp *phy)
+{
+	if (!phy->talkman_ss || phy->pipe_enabled)
+		clk_disable_unprepare(phy->pipe_clk);
+	phy->pipe_enabled = false;
+}
+
 /* SSPHY Initialization */
 static int msm_ssphy_qmp_init(struct usb_phy *uphy)
 {
@@ -434,6 +473,8 @@ static int msm_ssphy_qmp_init(struct usb_phy *uphy)
 
 	if (phy->emulation)
 		return 0;
+	if (phy->resume_failed)
+		return -EIO;
 
 	if (!phy->clk_enabled) {
 		ret = msm_ssphy_qmp_init_clocks(phy);
@@ -501,9 +542,12 @@ static int msm_ssphy_qmp_init(struct usb_phy *uphy)
 	writel_relaxed(0x00, phy->base + PCIE_USB3_PHY_SW_RESET);
 	writel_relaxed(0x03, phy->base + PCIE_USB3_PHY_START);
 
-	if (!phy->switch_pipe_clk_src)
+	if (!phy->switch_pipe_clk_src) {
 		/* this clock wasn't enabled before, enable it now */
-		clk_prepare_enable(phy->pipe_clk);
+		ret = msm_ssphy_enable_pipe(phy);
+		if (ret)
+			return ret;
+	}
 
 	/* Wait for PHY initialization to be done */
 	do {
@@ -539,6 +583,9 @@ static int msm_ssphy_qmp_reset(struct usb_phy *uphy)
 	int ret;
 
 	dev_dbg(uphy->dev, "Resetting QMP phy\n");
+
+	if (phy->resume_failed)
+		return -EIO;
 
 	if (!phy->clk_enabled) {
 		ret = msm_ssphy_qmp_init_clocks(phy);
@@ -642,12 +689,16 @@ static int msm_ssphy_power_enable(struct msm_ssphy_qmp *phy, bool on)
 	if (!host && !phy->cable_connected) {
 		if (on) {
 			ret = regulator_enable(phy->vdd);
+			if (ret && phy->talkman_ss)
+				return ret;
 			if (ret)
 				dev_err(phy->phy.dev,
 					"regulator_enable(phy->vdd) failed, ret=%d",
 					ret);
 
 			ret = msm_ssusb_qmp_ldo_enable(phy, 1);
+			if (ret && phy->talkman_ss)
+				regulator_disable(phy->vdd);
 			if (ret)
 				dev_err(phy->phy.dev,
 				"msm_ssusb_qmp_ldo_enable(1) failed, ret=%d\n",
@@ -680,7 +731,10 @@ static int msm_ssphy_qmp_set_suspend(struct usb_phy *uphy, int suspend)
 {
 	struct msm_ssphy_qmp *phy = container_of(uphy, struct msm_ssphy_qmp,
 					phy);
+	int ret;
 
+	if (phy->resume_failed)
+		return -EIO;
 	dev_dbg(uphy->dev, "QMP PHY set_suspend for %s called with cable %s\n",
 			(suspend ? "suspend" : "resume"),
 			get_cable_status_str(phy));
@@ -703,7 +757,7 @@ static int msm_ssphy_qmp_set_suspend(struct usb_phy *uphy, int suspend)
 	if (suspend) {
 		msm_ssusb_qmp_enable_autonomous(phy);
 		if (!phy->cable_connected) {
-			clk_disable_unprepare(phy->pipe_clk);
+			msm_ssphy_disable_pipe(phy);
 			writel_relaxed(0x00,
 				phy->base + PCIE_USB3_PHY_POWER_DOWN_CONTROL);
 		}
@@ -713,20 +767,39 @@ static int msm_ssphy_qmp_set_suspend(struct usb_phy *uphy, int suspend)
 		msm_ssphy_power_enable(phy, 0);
 		dev_dbg(uphy->dev, "QMP PHY is suspend\n");
 	} else {
-		msm_ssphy_power_enable(phy, 1);
-		clk_prepare_enable(phy->aux_clk);
-		clk_prepare_enable(phy->cfg_ahb_clk);
+		ret = msm_ssphy_power_enable(phy, 1);
+		if (ret && phy->talkman_ss)
+			goto failed;
+		ret = clk_prepare_enable(phy->aux_clk);
+		if (ret && phy->talkman_ss)
+			goto power_off;
+		ret = clk_prepare_enable(phy->cfg_ahb_clk);
+		if (ret && phy->talkman_ss)
+			goto disable_aux;
 		if (!phy->cable_connected) {
-			clk_prepare_enable(phy->pipe_clk);
+			ret = msm_ssphy_enable_pipe(phy);
+			if (ret)
+				goto disable_cfg;
 			writel_relaxed(0x01,
 				phy->base + PCIE_USB3_PHY_POWER_DOWN_CONTROL);
 		}
-		msm_ssusb_qmp_enable_autonomous(phy);
 		phy->in_suspend = false;
+		msm_ssusb_qmp_enable_autonomous(phy);
 		dev_dbg(uphy->dev, "QMP PHY is resumed\n");
 	}
 
 	return 0;
+
+disable_cfg:
+	clk_disable_unprepare(phy->cfg_ahb_clk);
+disable_aux:
+	clk_disable_unprepare(phy->aux_clk);
+power_off:
+	msm_ssphy_power_enable(phy, 0);
+failed:
+	/* NOT 1:1 with Windows. Avoid unclocked QMP access on later POR. */
+	phy->resume_failed = true;
+	return ret;
 }
 
 static int msm_ssphy_qmp_notify_connect(struct usb_phy *uphy,
@@ -782,6 +855,8 @@ static int msm_ssphy_qmp_probe(struct platform_device *pdev)
 
 	phy->emulation = of_property_read_bool(dev->of_node,
 						"qcom,emulation");
+	phy->talkman_ss = of_property_read_bool(dev->of_node,
+						"microsoft,talkman-ss");
 
 	ret = of_property_read_u32_array(dev->of_node, "qcom,vdd-voltage-level",
 					 (u32 *) phy->vdd_levels,
@@ -822,8 +897,14 @@ static int msm_ssphy_qmp_probe(struct platform_device *pdev)
 	}
 
 	phy->ldo_clk = devm_clk_get(dev, "ldo_clk");
-	if (!IS_ERR(phy->ldo_clk))
-		clk_prepare_enable(phy->ldo_clk);
+	if (!IS_ERR(phy->ldo_clk)) {
+		ret = clk_prepare_enable(phy->ldo_clk);
+		if (ret && phy->talkman_ss)
+			goto disable_ldo;
+	} else if (phy->talkman_ss) {
+		ret = PTR_ERR(phy->ldo_clk);
+		goto disable_ldo;
+	}
 
 	platform_set_drvdata(pdev, phy);
 
@@ -860,6 +941,7 @@ static int msm_ssphy_qmp_probe(struct platform_device *pdev)
 disable_ss_ldo:
 	if (!IS_ERR(phy->ldo_clk))
 		clk_disable_unprepare(phy->ldo_clk);
+disable_ldo:
 	msm_ssusb_qmp_ldo_enable(phy, 0);
 disable_ss_vdd:
 	regulator_disable(phy->vdd);
@@ -879,13 +961,19 @@ static int msm_ssphy_qmp_remove(struct platform_device *pdev)
 	usb_remove_phy(&phy->phy);
 	if (!IS_ERR(phy->ldo_clk))
 		clk_disable_unprepare(phy->ldo_clk);
-	msm_ssusb_qmp_ldo_enable(phy, 0);
-	regulator_disable(phy->vdd);
+	if (!phy->talkman_ss || !phy->resume_failed) {
+		msm_ssusb_qmp_ldo_enable(phy, 0);
+		regulator_disable(phy->vdd);
+	}
 	msm_ssusb_qmp_config_vdd(phy, 0);
-	clk_disable_unprepare(phy->aux_clk);
-	clk_disable_unprepare(phy->cfg_ahb_clk);
-	clk_disable_unprepare(phy->pipe_clk);
-	kfree(phy);
+	if (!phy->talkman_ss || (phy->clk_enabled && !phy->resume_failed &&
+				 !phy->in_suspend)) {
+		clk_disable_unprepare(phy->aux_clk);
+		clk_disable_unprepare(phy->cfg_ahb_clk);
+	}
+	msm_ssphy_disable_pipe(phy);
+	if (!phy->talkman_ss)
+		kfree(phy);
 	return 0;
 }
 

@@ -56,6 +56,7 @@
 #include <linux/usb/otg.h>
 
 #include "core.h"
+#include "talkman-ss.h"
 #include "gadget.h"
 #include "debug.h"
 #include "io.h"
@@ -1896,6 +1897,21 @@ static int dwc3_gadget_set_selfpowered(struct usb_gadget *g,
 }
 
 #define DWC3_SOFT_RESET_TIMEOUT	10  /* 10 msec */
+/* NOT 1:1 with Windows. No synchronous wait for link training. */
+static void dwc3_ss_timeout(struct work_struct *work)
+{
+	struct dwc3 *dwc = container_of(work, struct dwc3, ss_timeout.work);
+	unsigned long flags;
+
+	spin_lock_irqsave(&dwc->lock, flags);
+	if (dwc3_ss_stalled(dwc) && !atomic_read(&dwc->in_lpm) &&
+	    time_after_eq(jiffies, dwc->ss_deadline)) {
+		dwc3_ss_fallback(dwc, -ETIMEDOUT);
+		dwc3_notify_event(dwc, DWC3_SS_TIMEOUT);
+	}
+	spin_unlock_irqrestore(&dwc->lock, flags);
+}
+
 static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
 {
 	u32			reg;
@@ -1943,6 +1959,15 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
 	}
 
 	dwc3_writel(dwc->regs, DWC3_DCTL, reg);
+
+	if (dwc->talkman_ss) {
+		cancel_delayed_work(&dwc->ss_timeout);
+		if (is_on && dwc->maximum_speed == USB_SPEED_SUPER) {
+			dwc->ss_deadline = jiffies + msecs_to_jiffies(3000);
+			schedule_delayed_work(&dwc->ss_timeout,
+					      msecs_to_jiffies(3000));
+		}
+	}
 
 	do {
 		reg = dwc3_readl(dwc->regs, DWC3_DSTS);
@@ -2139,6 +2164,8 @@ static int __dwc3_gadget_start(struct dwc3 *dwc)
 	int			ret = 0;
 	u32			reg;
 
+	if (dwc->talkman_ss)
+		dwc3_notify_event(dwc, DWC3_SS_POLICY);
 	reg = dwc3_readl(dwc->regs, DWC3_DCFG);
 	reg &= ~(DWC3_DCFG_SPEED_MASK);
 
@@ -2968,6 +2995,8 @@ static void dwc3_gadget_disconnect_interrupt(struct dwc3 *dwc)
 	dwc->start_config_issued = false;
 
 	dwc->gadget.speed = USB_SPEED_UNKNOWN;
+	if (dwc->talkman_ss && !dwc->ss_failed)
+		dwc->gadget.max_speed = USB_SPEED_SUPER;
 	dwc->setup_packet_pending = false;
 	dwc->link_state = DWC3_LINK_STATE_SS_DIS;
 	wake_up_interruptible(&dwc->wait_linkstate);
@@ -3141,6 +3170,9 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 		dwc->gadget.speed = USB_SPEED_LOW;
 		break;
 	}
+
+	if (dwc->talkman_ss && speed != DWC3_DCFG_SUPERSPEED)
+		dwc->gadget.max_speed = USB_SPEED_HIGH;
 
 	/* Enable USB2 LPM Capability */
 
@@ -3698,6 +3730,8 @@ int dwc3_gadget_init(struct dwc3 *dwc)
 	dwc3_gadget->dwc = dwc;
 	dwc3_gadget->disable_during_lpm = false;
 	INIT_WORK(&dwc3_gadget->wakeup_work, dwc3_gadget_wakeup_work);
+	if (dwc->talkman_ss)
+		INIT_DELAYED_WORK(&dwc->ss_timeout, dwc3_ss_timeout);
 
 	dwc->ctrl_req = dma_alloc_coherent(dwc->dev, sizeof(*dwc->ctrl_req),
 			&dwc->ctrl_req_addr, GFP_KERNEL);
@@ -3735,7 +3769,8 @@ int dwc3_gadget_init(struct dwc3 *dwc)
 	dwc->bh.data = (unsigned long)dwc;
 
 	dwc->gadget.ops			= &dwc3_gadget_ops;
-	if (dwc->maximum_speed == USB_SPEED_SUPER)
+	if (dwc->maximum_speed == USB_SPEED_SUPER ||
+	    (dwc->talkman_ss && !dwc->ss_failed))
 		dwc->gadget.max_speed		= USB_SPEED_SUPER;
 	else
 		dwc->gadget.max_speed		= USB_SPEED_HIGH;
@@ -3813,6 +3848,8 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
 	}
 
 	usb_del_gadget_udc(&dwc->gadget);
+	if (dwc->talkman_ss)
+		cancel_delayed_work_sync(&dwc->ss_timeout);
 
 	dwc3_gadget_free_endpoints(dwc);
 

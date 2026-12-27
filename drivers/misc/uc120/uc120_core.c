@@ -145,6 +145,8 @@ static bool uc120_events(struct uc120_core *c, int s)
 			c->ev_attach = 0;
 			/* VBUS first, the bookkeeping can wait */
 			uc120_vbus_drop(c);
+			if (c->ops->mux_off)
+				c->ops->mux_off(c->ctx);
 			break;
 		case TC_DFP_UFP:
 		case TC_DFP_CABLE_UFP:
@@ -276,6 +278,8 @@ static void uc120_forget(struct uc120_core *c)
 {
 	uc120_source_off(c);
 	uc120_host_stop(c);
+	if (c->ops->mux_off)
+		c->ops->mux_off(c->ctx);
 	uc120_pd_reset(c);
 	c->state = ST_DETACHED;
 	c->ev_attach = 0;
@@ -515,6 +519,8 @@ void uc120_core_stop(struct uc120_core *c, const char *why)
 	uc120_log(c, "stop: %s\n", why);
 	uc120_source_off(c);
 	uc120_host_stop(c);
+	if (c->ops->mux_off)
+		c->ops->mux_off(c->ctx);
 	uc120_pd_reset(c);
 	c->state = ST_DETACHED;
 	uc120_apply_limit(c);

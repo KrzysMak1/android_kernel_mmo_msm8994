@@ -138,6 +138,7 @@ struct uc120_ops {
 	int (*usb_devices)(void *ctx);
 	/* VBUS goes off unless this is called again within a few seconds */
 	void (*watchdog)(void *ctx, bool on);
+	void (*mux_off)(void *ctx);
 	void (*sleep_ms)(void *ctx, int ms);
 	void (*delay_us)(void *ctx, int us);
 	/*

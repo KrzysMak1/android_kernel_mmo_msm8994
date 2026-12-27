@@ -14,12 +14,21 @@ Changes, and nothing else:
  * the charger gets qcom,otg-without-usbid;
  * usb-otg-switch, the regulator on PMI8994 GPIO 5, gets a phandle so that
    the new node can refer to it.
+ * only with TALKMAN_USB_SS=1, add the three USB mux outputs, mark the
+   QMP and controller and raise the speed ceiling. Runtime still defaults
+   to HS (dwc3_msm.ss_allow=0).
+ * only with TALKMAN_DP=1, enable PMI8994 GPIO 6 (PD, default high = off)
+   and GPIO 7 (RESET_N, default low = reset) and add the ANX7816 bridge
+   node on I2C11 (i2c@f9967000, reg 0x39). Runtime still defaults to idle
+   (anx7816_talkman.probe=0).
 
 usage: make-talkman-usbc-dtb.py <dtc> <in.dtb> <out.dtb>
 """
-import re, subprocess, sys
+import os, re, subprocess, sys
 
 dtc, src, dst = sys.argv[1:4]
+ss = os.environ.get("TALKMAN_USB_SS") == "1"
+dp = os.environ.get("TALKMAN_DP") == "1"
 
 text = subprocess.run([dtc, "-q", "-I", "dtb", "-O", "dts", src],
                       check=True, stdout=subprocess.PIPE).stdout.decode()
@@ -97,6 +106,9 @@ uc = [
     "vconn-supply = <%s>;" % vconn,
     "vbus-switch-supply = <%s>;" % new_ph2,
 ]
+if ss:
+    for pin, name in enumerate(("pol", "amsel", "en"), 8):
+        uc.append("microsoft,mux-%s-gpio = <%s %d 0>;" % (name, pmi_gpio, pin))
 uc_node = "\n%s\tuc120@0 {\n%s%s\t};\n" % (
     ind, "".join("%s\t\t%s\n" % (ind, p) for p in uc), ind)
 spi = spi[:child.start()] + uc_node + spi[child.end():]
@@ -171,6 +183,72 @@ text = text[:e] + "\n" + "".join(ind + line + "\n" if line else "\n"
 # --- the charger -------------------------------------------------------------
 m = once(r'\n(\t+)qcom,usb-cc-controller;\n')
 text = text[:m.end()] + "%sqcom,otg-without-usbid;\n" % m.group(1) + text[m.end():]
+
+if ss:
+    # NOT 1:1 with Windows. QPNP pin configuration, all outputs initially
+    # low. GPIO 5 remains exclusively with usb-otg-switch.
+    start = once(r'label = "pmi8994-gpio";').start()
+    end = text.index("\n\t\t\t\t};", start)
+    bank = text[start:end]
+    for pin in (8, 9, 10):
+        m = once(r"gpio@c%d00 \{[^}]*qcom,pin-num = <0x0?%x>;\n"
+                 r'(\t+)status = "disabled";' % (pin - 1, pin), bank)
+        settings = ['status = "okay";', "qcom,mode = <1>;",
+                    "qcom,output-type = <0>;", "qcom,invert = <0>;",
+                    "qcom,pull = <5>;", "qcom,vin-sel = <2>;",
+                    "qcom,src-sel = <0>;", "qcom,out-strength = <1>;",
+                    "qcom,master-en = <1>;"]
+        bank = bank[:m.start(1)] + "".join(m[1] + p + "\n" for p in settings).rstrip() + bank[m.end():]
+    text = text[:start] + bank + text[end:]
+    for name in ("dwc3@f9200000", "ssphy@f9b38000"):
+        s, e, ind = node(name)
+        body = text[s:e]
+        if name.startswith("dwc3"):
+            old = once('maximum-speed = "high-speed";', body)
+            body = body.replace(old[0], 'maximum-speed = "super-speed";')
+        else:
+            once('compatible = "qcom,usb-ssphy-qmp";', body)
+            once("qcom,no-pipe-clk-switch;", body)
+        body = body.replace("{\n", "{\n%s\tmicrosoft,talkman-ss;\n" % ind, 1)
+        text = text[:s] + body + text[e:]
+
+if dp:
+    # ANX7816 (MSHW1007) bridge groundwork: PMI8994 GPIO 6 = PD (active-high,
+    # boot high = off), GPIO 7 = RESET_N (active-low, boot low = reset),
+    # drive strength 3 (high) matching \_SB.CPSW PEP.
+    start = once(r'label = "pmi8994-gpio";').start()
+    end = text.index("\n\t\t\t\t};", start)
+    bank = text[start:end]
+    for pin, inv in ((6, 1), (7, 0)):
+        m = once(r"gpio@c%d00 \{[^}]*qcom,pin-num = <0x0?%x>;\n"
+                 r'(\t+)status = "disabled";' % (pin - 1, pin), bank)
+        settings = ['status = "okay";', "qcom,mode = <1>;",
+                    "qcom,output-type = <0>;", "qcom,invert = <%d>;" % inv,
+                    "qcom,pull = <5>;", "qcom,vin-sel = <2>;",
+                    "qcom,src-sel = <0>;", "qcom,out-strength = <3>;",
+                    "qcom,master-en = <1>;"]
+        bank = bank[:m.start(1)] + "".join(m[1] + p + "\n" for p in settings).rstrip() + bank[m.end():]
+    text = text[:start] + bank + text[end:]
+
+    s, e, ind = node("i2c@f9967000")
+    i2c = text[s:e]
+    if "anx7816@" in i2c:
+        die("i2c@f9967000 already has anx7816")
+    anx = [
+        'compatible = "analogix,anx7816-talkman";',
+        "reg = <0x39>;",
+        'clock-names = "xtal";',
+        "clocks = <%s 0xa9a55a68>;" % rpmcc,	# clk_div_clk3
+        "analogix,pd-gpio = <%s 6 0>;" % pmi_gpio,
+        "analogix,reset-gpio = <%s 7 0>;" % pmi_gpio,
+        "analogix,irq-gpio = <%s 41 0>;" % gpio,
+        'status = "okay";',
+    ]
+    anx_node = "\n%s\tanx7816@39 {\n%s%s\t};\n" % (
+        ind, "".join("%s\t\t%s\n" % (ind, p) for p in anx), ind)
+    last = i2c.rindex("\n" + ind + "};")
+    i2c = i2c[:last] + "\n" + anx_node.rstrip("\n") + i2c[last:]
+    text = text[:s] + i2c + text[e:]
 
 subprocess.run([dtc, "-q", "-I", "dts", "-O", "dtb", "-o", dst, "-"],
                input=text.encode(), check=True)

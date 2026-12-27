@@ -734,6 +734,8 @@ struct dwc3_scratchpad_array {
 #define DWC3_CORE_PM_RESUME_EVENT			6
 #define DWC3_CONTROLLER_POST_INITIALIZATION_EVENT	7
 #define DWC3_CONTROLLER_CONNDONE_EVENT			8
+#define DWC3_SS_POLICY					9
+#define DWC3_SS_TIMEOUT					10
 
 #define MAX_INTR_STATS				10
 /**
@@ -842,6 +844,9 @@ struct dwc3 {
 	u32			u1;
 	u32			u1u2;
 	u32			maximum_speed;
+	bool			talkman_ss, ss_failed;
+	struct delayed_work	ss_timeout;
+	unsigned long		ss_deadline;
 	u32			revision;
 	u32			mode;
 

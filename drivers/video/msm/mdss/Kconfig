@@ -54,6 +54,15 @@ config FB_MSM_MDSS_MDP3
 	The MDP3 provides support for an older version display controller
 	included in latest display sub-system, known as MDSS.
 
+config FB_MSM_MDSS_ANX7816_TALKMAN
+	depends on FB_MSM_MDSS_HDMI_PANEL && I2C && OF
+	bool "Lumia 950 ANX7816 HDMI to DisplayPort bridge check"
+	default n
+	---help---
+	  Groundwork for a monitor over USB-C on the Lumia 950. With
+	  anx7816_talkman.probe=1 the bridge is powered once to read its chip
+	  ID and powered down again. It gives no picture yet. If unsure, say N.
+
 config FB_MSM_MDSS_XLOG_DEBUG
 	depends on FB_MSM_MDSS
 	bool "Enable MDSS debugging"

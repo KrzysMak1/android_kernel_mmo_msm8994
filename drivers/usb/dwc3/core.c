@@ -56,6 +56,7 @@
 #include <linux/usb/of.h>
 
 #include "core.h"
+#include "talkman-ss.h"
 #include "gadget.h"
 #include "io.h"
 
@@ -122,7 +123,7 @@ static int dwc3_init_usb_phys(struct dwc3 *dwc)
 				__func__, ret);
 		return ret;
 	}
-	ret = usb_phy_init(dwc->usb3_phy);
+	ret = dwc3_ss_fallback(dwc, usb_phy_init(dwc->usb3_phy));
 	if (ret) {
 		pr_err("%s: usb_phy_init(dwc->usb3_phy) returned %d\n",
 				__func__, ret);
@@ -196,7 +197,7 @@ static int dwc3_core_reset(struct dwc3 *dwc)
 
 	/* Reset PHYs */
 	usb_phy_reset(dwc->usb2_phy);
-	usb_phy_reset(dwc->usb3_phy);
+	dwc3_ss_fallback(dwc, usb_phy_reset(dwc->usb3_phy));
 
 	/* Initialize PHYs */
 	ret = dwc3_init_usb_phys(dwc);
@@ -413,6 +414,18 @@ int dwc3_core_init(struct dwc3 *dwc)
 	if (ret)
 		goto err0;
 
+	/* NOT 1:1 with Windows. Select HS before the device reset too,
+	 * including POR after a failed SS session. Keep STAR#9000525659.
+	 */
+	if (dwc->talkman_ss)
+		dwc3_notify_event(dwc, DWC3_SS_POLICY);
+	if (dwc->talkman_ss && dwc->maximum_speed == USB_SPEED_HIGH &&
+	    dwc->revision >= DWC3_REVISION_220A) {
+		reg = dwc3_readl(dwc->regs, DWC3_DCFG);
+		reg &= ~DWC3_DCFG_SPEED_MASK;
+		dwc3_writel(dwc->regs, DWC3_DCFG, reg | DWC3_DCFG_HIGHSPEED);
+	}
+
 	/* issue device SoftReset too */
 	timeout = jiffies + msecs_to_jiffies(500);
 	dwc3_writel(dwc->regs, DWC3_DCTL, DWC3_DCTL_CSFTRST);
@@ -624,6 +637,8 @@ static int dwc3_probe(struct platform_device *pdev)
 	dwc->usb3_u1u2_disable = of_property_read_bool(node,
 						"snps,usb3-u1u2-disable");
 	dwc->maximum_speed = of_usb_get_maximum_speed(node);
+	dwc->talkman_ss = dwc->maximum_speed == USB_SPEED_SUPER &&
+			of_property_read_bool(node, "microsoft,talkman-ss");
 	ret = of_property_read_u32(node, "snps,hird_thresh", &hird_thresh);
 	if (!ret)
 		dwc->hird_thresh = (u8) hird_thresh;
@@ -665,6 +680,12 @@ static int dwc3_probe(struct platform_device *pdev)
 		return -EPROBE_DEFER;
 	}
 
+	/* NOT 1:1 with Windows. A missing QMP provider cannot defer HS. */
+	if (dwc->talkman_ss && IS_ERR(dwc->usb3_phy)) {
+		dwc->dev = dev;
+		dwc3_ss_fallback(dwc, PTR_ERR(dwc->usb3_phy));
+		dwc->usb3_phy = NULL;
+	}
 	if (IS_ERR(dwc->usb3_phy)) {
 		ret = PTR_ERR(dwc->usb3_phy);
 
@@ -690,6 +711,10 @@ static int dwc3_probe(struct platform_device *pdev)
 	dwc->regs	= regs;
 	dwc->regs_size	= resource_size(res);
 	dwc->dev	= dev;
+	if (dwc->talkman_ss) {
+		dwc3_ss_policy(dwc, false);
+		dwc3_notify_event(dwc, DWC3_SS_POLICY);
+	}
 
 	dev->dma_mask	= dev->parent->dma_mask;
 	dev->dma_parms	= dev->parent->dma_parms;
@@ -954,7 +979,7 @@ static int dwc3_resume(struct device *dev)
 	if(!dwc3_notify_event(dwc, DWC3_CORE_PM_RESUME_EVENT))
 		return 0;
 
-	ret = usb_phy_init(dwc->usb3_phy);
+	ret = dwc3_ss_fallback(dwc, usb_phy_init(dwc->usb3_phy));
 	if (ret) {
 		pr_err("%s: usb_phy_init(dwc->usb3_phy) returned %d\n",
 				__func__, ret);

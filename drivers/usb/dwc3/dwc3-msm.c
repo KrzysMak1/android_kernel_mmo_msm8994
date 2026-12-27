@@ -54,6 +54,13 @@
 #include "dbm.h"
 #include "debug.h"
 #include "xhci.h"
+#include "talkman-ss.h"
+#include "talkman-mux.h"
+
+/* NOT 1:1 with Windows. The DT variant alone never authorizes SS. */
+static bool ss_allow;
+module_param(ss_allow, bool, S_IRUGO | S_IWUSR);
+MODULE_PARM_DESC(ss_allow, "Allow Talkman SS on the next USB session");
 
 /* cpu to fix usb interrupt */
 static int cpu_to_affin;
@@ -1167,11 +1174,21 @@ static void dwc3_msm_notify_event(struct dwc3 *dwc, unsigned event)
 	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
 	u32 reg;
 
+	if (event == DWC3_SS_POLICY) {
+		dwc3_ss_policy(dwc, ACCESS_ONCE(ss_allow));
+		return;
+	}
+	if (event == DWC3_SS_TIMEOUT) {
+		queue_work(system_nrt_wq, &mdwc->restart_usb_work);
+		return;
+	}
+
 	if (dwc->revision < DWC3_REVISION_230A)
 		return;
 
 	switch (event) {
 	case DWC3_CONTROLLER_ERROR_EVENT:
+		dwc3_ss_fallback(dwc, -EIO);
 		dev_info(mdwc->dev,
 			"DWC3_CONTROLLER_ERROR_EVENT received, irq cnt %lu\n",
 			dwc->irq_cnt);
@@ -1710,7 +1727,7 @@ static int dwc3_msm_suspend(struct dwc3_msm *mdwc)
 
 	usb_phy_set_suspend(mdwc->hs_phy, 1);
 
-	if (can_suspend_ssphy) {
+	if (can_suspend_ssphy && !(mdwc->lpm_flags & MDWC3_PHY_REF_CLK_OFF)) {
 		usb_phy_set_suspend(mdwc->ss_phy, 1);
 		usleep_range(1000, 1200);
 		clk_disable_unprepare(mdwc->ref_clk);
@@ -1839,9 +1856,14 @@ static int dwc3_msm_resume(struct dwc3_msm *mdwc)
 
 
 	if (mdwc->lpm_flags & MDWC3_PHY_REF_CLK_OFF) {
-		clk_prepare_enable(mdwc->ref_clk);
-		usb_phy_set_suspend(mdwc->ss_phy, 0);
-		mdwc->lpm_flags &= ~MDWC3_PHY_REF_CLK_OFF;
+		ret = clk_prepare_enable(mdwc->ref_clk);
+		if (ret && dwc->talkman_ss) {
+			dwc3_ss_fallback(dwc, ret);
+		} else {
+			dwc3_ss_fallback(dwc,
+				usb_phy_set_suspend(mdwc->ss_phy, 0));
+			mdwc->lpm_flags &= ~MDWC3_PHY_REF_CLK_OFF;
+		}
 	}
 	usleep_range(1000, 1200);
 
@@ -1872,7 +1894,7 @@ static int dwc3_msm_resume(struct dwc3_msm *mdwc)
 		}
 
 		/* Reset SS PHY */
-		ret = usb_phy_reset(mdwc->ss_phy);
+		ret = dwc3_ss_fallback(dwc, usb_phy_reset(mdwc->ss_phy));
 		if (ret) {
 			dev_err(mdwc->dev, "ssphy reset failed\n");
 			return ret;
@@ -1893,6 +1915,11 @@ static int dwc3_msm_resume(struct dwc3_msm *mdwc)
 	}
 
 	atomic_set(&dwc->in_lpm, 0);
+
+	/* A training deadline may have expired with the clocks stopped. */
+	if (dwc->talkman_ss && dwc3_ss_stalled(dwc) &&
+	    time_after_eq(jiffies, dwc->ss_deadline))
+		schedule_delayed_work(&dwc->ss_timeout, 0);
 
 	msm_bam_notify_lpm_resume(DWC3_CTRL);
 	/* disable wakeup from LPM */
@@ -2332,6 +2359,30 @@ bool dwc3_msm_host_stopped(struct power_supply *psy)
 	       dotg->otg.phy->state != OTG_STATE_A_HOST;
 }
 EXPORT_SYMBOL_GPL(dwc3_msm_host_stopped);
+
+bool dwc3_msm_ss_allowed(struct power_supply *psy, bool host)
+{
+	struct dwc3_msm *mdwc;
+	struct dwc3 *dwc;
+	enum usb_device_speed speed;
+
+	if (!psy || psy->get_property != dwc3_msm_power_get_property_usb)
+		return false;
+	mdwc = container_of(psy, struct dwc3_msm, usb_psy);
+	if (!mdwc->dwc3)
+		return false;
+	dwc = platform_get_drvdata(mdwc->dwc3);
+	if (!dwc || !dwc->talkman_ss || ACCESS_ONCE(dwc->ss_failed))
+		return false;
+	speed = ACCESS_ONCE(dwc->gadget.speed);
+	if (!ACCESS_ONCE(ss_allow)) {
+		if (!host && speed == USB_SPEED_SUPER && !mdwc->in_restart)
+			queue_work(system_nrt_wq, &mdwc->restart_usb_work);
+		return false;
+	}
+	return host || speed == USB_SPEED_UNKNOWN || speed == USB_SPEED_SUPER;
+}
+EXPORT_SYMBOL_GPL(dwc3_msm_ss_allowed);
 
 static int dwc3_msm_power_set_property_usb(struct power_supply *psy,
 				  enum power_supply_property psp,
@@ -3356,8 +3407,21 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 		goto put_dwc3;
 	}
 
-	mdwc->ss_phy = devm_usb_get_phy_by_phandle(&mdwc->dwc3->dev,
+	dwc = platform_get_drvdata(mdwc->dwc3);
+	if (dwc && dwc->talkman_ss) {
+		/* Keep the core's decision. Glue also stores flags on the PHY. */
+		mdwc->ss_phy = dwc->usb3_phy;
+		if (!mdwc->ss_phy)
+			mdwc->ss_phy = devm_kzalloc(dev, sizeof(*mdwc->ss_phy),
+						     GFP_KERNEL);
+		if (!mdwc->ss_phy) {
+			ret = -ENOMEM;
+			goto put_dwc3;
+		}
+	} else {
+		mdwc->ss_phy = devm_usb_get_phy_by_phandle(&mdwc->dwc3->dev,
 							"usb-phy", 1);
+	}
 	if (IS_ERR(mdwc->ss_phy)) {
 		dev_err(&pdev->dev, "unable to get ssphy device\n");
 		ret = PTR_ERR(mdwc->ss_phy);
@@ -3503,7 +3567,15 @@ static int dwc3_msm_remove_children(struct device *dev, void *data)
 static int dwc3_msm_remove(struct platform_device *pdev)
 {
 	struct dwc3_msm	*mdwc = platform_get_drvdata(pdev);
+	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
 	int ret_pm;
+
+	if (dwc && dwc->talkman_ss) {
+		dwc->ss_failed = true;
+		if (dwc->gadget.ops)
+			cancel_delayed_work_sync(&dwc->ss_timeout);
+		cancel_work_sync(&mdwc->restart_usb_work);
+	}
 
 	if (cpu_to_affin)
 		unregister_cpu_notifier(&mdwc->dwc3_cpu_notifier);
