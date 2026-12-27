@@ -46,6 +46,31 @@ void z_erofs_microlzma_context_put(struct xz_dec_microlzma *state)
 		mutex_unlock(&microlzma_workspace_mutex);
 }
 
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+/* Fixed native state allocated before taking the private payload lease. */
+int z_erofs_mixed_ztail_microlzma_prepare(
+		struct z_erofs_mixed_ztail_microlzma_owner *owner)
+{
+	if (owner->state)
+		return -EINVAL;
+	might_sleep();
+	owner->state = xz_dec_microlzma_alloc(XZ_PREALLOC,
+					    Z_EROFS_MICROLZMA_DICT_SIZE);
+	return owner->state ? 0 : -ENOMEM;
+}
+
+/* Caller has completed the private payload put before releasing state. */
+void z_erofs_mixed_ztail_microlzma_release(
+		struct z_erofs_mixed_ztail_microlzma_owner *owner)
+{
+	if (owner->state) {
+		might_sleep();
+		xz_dec_microlzma_end(owner->state);
+		owner->state = NULL;
+	}
+}
+#endif
+
 enum z_erofs_microlzma_input {
 	Z_EROFS_MICROLZMA_RAW1,
 	Z_EROFS_MICROLZMA_RAW2,

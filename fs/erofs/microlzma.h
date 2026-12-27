@@ -8,6 +8,23 @@
 
 struct xz_dec_microlzma;
 
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+/*
+ * Exclusive private operation, zero initialize and never copy this owner.
+ * Prepare in sleepable context before the locked payload getter and all
+ * codec/collection locks. Release only after the terminal payload put.
+ * No global context, worker attachment or concurrent admission authority.
+ */
+struct z_erofs_mixed_ztail_microlzma_owner {
+	struct xz_dec_microlzma *state;
+};
+int z_erofs_mixed_ztail_microlzma_prepare(
+		struct z_erofs_mixed_ztail_microlzma_owner *owner);
+void z_erofs_mixed_ztail_microlzma_release(
+		struct z_erofs_mixed_ztail_microlzma_owner *owner);
+#endif
+
+
 /*
  * One physical input page, right-aligned MicroLZMA, fixed 32 KiB
  * XZ_PREALLOC context. Caller owns exclusive state and distinct input
