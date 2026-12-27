@@ -18,14 +18,14 @@
 static int __z_erofs_parse_mixed_cfg_records(const struct erofs_super_block *dsb,
 				   size_t sb_bytes,
 				   struct z_erofs_mixed_cfgs *out,
-				   unsigned int lz4_blocks)
+				   unsigned int lz4_blocks, bool ztail)
 {
 	struct z_erofs_mixed_cfgs parsed = { 0 };
 	const unsigned int compat = EROFS_FEATURE_COMPAT_SB_CHKSUM |
 				    EROFS_FEATURE_COMPAT_MTIME;
 	const u8 *record;
 	size_t left, size;
-	unsigned int bits, alg, feature_compat;
+	unsigned int bits, alg, feature_compat, feature_incompat;
 	__le16 len;
 	union {
 		struct z_erofs_lz4_cfgs lz4;
@@ -46,12 +46,18 @@ static int __z_erofs_parse_mixed_cfg_records(const struct erofs_super_block *dsb
 	    sb_bytes > EROFS_BLKSIZ - EROFS_SUPER_OFFSET)
 		return -EOPNOTSUPP;
 	feature_compat = le32_to_cpu(dsb->feature_compat);
+	feature_incompat = EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+			   EROFS_FEATURE_INCOMPAT_LZ4_0PADDING;
+	/* Only the separately observed private cap1/compat3 tail profile. */
+	if (ztail) {
+		if (lz4_blocks != 1 || feature_compat != compat)
+			return -EOPNOTSUPP;
+		feature_incompat |= EROFS_FEATURE_INCOMPAT_ZTAILPACKING;
+	}
 	if (dsb->sb_extslots || dsb->blkszbits != LOG_BLOCK_SIZE ||
 	    (feature_compat != compat &&
 	     feature_compat != (compat | EROFS_FEATURE_COMPAT_XATTR_FILTER)) ||
-	    le32_to_cpu(dsb->feature_incompat) !=
-		(EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
-		 EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) ||
+	    le32_to_cpu(dsb->feature_incompat) != feature_incompat ||
 	    memchr_inv(dsb->reserved2, 0, sizeof(dsb->reserved2)))
 		return -EOPNOTSUPP;
 
@@ -60,7 +66,7 @@ static int __z_erofs_parse_mixed_cfg_records(const struct erofs_super_block *dsb
 	if (!bits || !(bits & (bits - 1)) ||
 	    (bits & ~Z_EROFS_MIXED_DISK_MASK) ||
 	    (lz4_blocks != 1 && !(bits & (1U << Z_EROFS_COMPRESSION_LZ4))) ||
-	    (lz4_blocks >= 4 && bits != Z_EROFS_MIXED_DISK_MASK))
+	    ((lz4_blocks >= 4 || ztail) && bits != Z_EROFS_MIXED_DISK_MASK))
 		return -EOPNOTSUPP;
 
 	record = (const u8 *)dsb + sizeof(*dsb);
@@ -96,7 +102,8 @@ static int __z_erofs_parse_mixed_cfg_records(const struct erofs_super_block *dsb
 		switch (alg) {
 		case Z_EROFS_COMPRESSION_LZ4:
 			if (le16_to_cpu(cfg.lz4.max_pclusterblks) != lz4_blocks ||
-			    (lz4_blocks >= 4 && le16_to_cpu(cfg.lz4.max_distance) != 65535) ||
+			    ((lz4_blocks >= 4 || ztail) &&
+			     le16_to_cpu(cfg.lz4.max_distance) != 65535) ||
 			    memchr_inv(cfg.lz4.reserved, 0, sizeof(cfg.lz4.reserved)))
 				return -EOPNOTSUPP;
 			parsed.lz4_distance = le16_to_cpu(cfg.lz4.max_distance);
@@ -136,7 +143,7 @@ int z_erofs_parse_mixed_cfg_records(const struct erofs_super_block *dsb,
 				   size_t sb_bytes,
 				   struct z_erofs_mixed_cfgs *out)
 {
-	return __z_erofs_parse_mixed_cfg_records(dsb, sb_bytes, out, 1);
+	return __z_erofs_parse_mixed_cfg_records(dsb, sb_bytes, out, 1, false);
 }
 
 /* Dormant 8 KiB LZ4-only width preparation; no disk admission caller. */
@@ -144,7 +151,7 @@ int z_erofs_parse_mixed_cfg_records_8k(const struct erofs_super_block *dsb,
 				   size_t sb_bytes,
 				   struct z_erofs_mixed_cfgs *out)
 {
-	return __z_erofs_parse_mixed_cfg_records(dsb, sb_bytes, out, 2);
+	return __z_erofs_parse_mixed_cfg_records(dsb, sb_bytes, out, 2, false);
 }
 
 /* Dormant exact mask15, four-page LZ4 record; no checked mount caller. */
@@ -152,7 +159,7 @@ int z_erofs_parse_mixed_cfg_records_16k(const struct erofs_super_block *dsb,
 				   size_t sb_bytes,
 				   struct z_erofs_mixed_cfgs *out)
 {
-	return __z_erofs_parse_mixed_cfg_records(dsb, sb_bytes, out, 4);
+	return __z_erofs_parse_mixed_cfg_records(dsb, sb_bytes, out, 4, false);
 }
 
 /* Dormant exact mask15 LZ4 record; no checked mount caller. */
@@ -160,7 +167,7 @@ int z_erofs_parse_mixed_cfg_records_32k(const struct erofs_super_block *dsb,
 				   size_t sb_bytes,
 				   struct z_erofs_mixed_cfgs *out)
 {
-	return __z_erofs_parse_mixed_cfg_records(dsb, sb_bytes, out, 8);
+	return __z_erofs_parse_mixed_cfg_records(dsb, sb_bytes, out, 8, false);
 }
 
 /* Dormant exact mask15 LZ4 record; no checked mount caller. */
@@ -168,5 +175,19 @@ int z_erofs_parse_mixed_cfg_records_64k(const struct erofs_super_block *dsb,
 				   size_t sb_bytes,
 				   struct z_erofs_mixed_cfgs *out)
 {
-	return __z_erofs_parse_mixed_cfg_records(dsb, sb_bytes, out, 16);
+	return __z_erofs_parse_mixed_cfg_records(dsb, sb_bytes, out, 16, false);
+}
+
+/* Private typed description only; no owner or checked mount caller. */
+int z_erofs_parse_mixed_ztail_profile(const struct erofs_super_block *dsb,
+				     size_t sb_bytes,
+				     struct z_erofs_mixed_ztail_profile *out)
+{
+	struct z_erofs_mixed_ztail_profile parsed;
+	int ret = __z_erofs_parse_mixed_cfg_records(dsb, sb_bytes,
+						  &parsed.records, 1, true);
+
+	if (!ret)
+		*out = parsed;
+	return ret;
 }

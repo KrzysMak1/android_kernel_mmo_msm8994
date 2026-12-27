@@ -17,6 +17,16 @@ int z_erofs_mixed_decode_inode_identity(
 		const struct z_erofs_mixed_cfgs *cfg,
 		const struct z_erofs_map_header *h, unsigned int datalayout,
 		struct z_erofs_mixed_inode_identity *out);
+/* Private tail-header description; no resolved extent or page ownership. */
+struct z_erofs_mixed_ztail_inode_identity {
+	struct z_erofs_mixed_inode_identity codec;
+	u16 idata_size;
+	bool inline_tail;
+};
+int z_erofs_mixed_decode_ztail_identity(
+		const struct z_erofs_mixed_ztail_profile *profile,
+		const struct z_erofs_map_header *h, unsigned int datalayout,
+		struct z_erofs_mixed_ztail_inode_identity *out);
 int z_erofs_mixed_resolved_runtime(
 		const struct z_erofs_mixed_inode_identity *identity,
 		unsigned int headtype, u8 *runtime);

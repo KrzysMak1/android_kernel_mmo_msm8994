@@ -85,6 +85,51 @@ int z_erofs_mixed_decode_inode_identity(
 }
 
 /*
+ * Private description of the official mask15 cap1/compat3 tail header.
+ * This does not resolve a tail, validate a metadata span or publish inode/map
+ * state. The caller owns a stable complete header and parsed private profile.
+ */
+int z_erofs_mixed_decode_ztail_identity(
+		const struct z_erofs_mixed_ztail_profile *profile,
+		const struct z_erofs_map_header *h, unsigned int datalayout,
+		struct z_erofs_mixed_ztail_inode_identity *out)
+{
+	const struct z_erofs_mixed_cfgs *cfg = &profile->records;
+	struct z_erofs_mixed_ztail_inode_identity identity = { 0 };
+	unsigned int advise, expected;
+	int ret;
+
+	if (cfg->disk_mask != Z_EROFS_MIXED_DISK_MASK ||
+	    cfg->lz4_pcluster_blocks != 1 || cfg->lz4_distance != 65535 ||
+	    cfg->stream_8k_mask)
+		return -EOPNOTSUPP;
+	if (datalayout == EROFS_INODE_FLAT_COMPRESSION_LEGACY)
+		expected = Z_EROFS_ADVISE_BIG_PCLUSTER_1;
+	else if (datalayout == EROFS_INODE_FLAT_COMPRESSION)
+		expected = Z_EROFS_ADVISE_COMPACTED_2B |
+			   Z_EROFS_ADVISE_BIG_PCLUSTER_1 |
+			   Z_EROFS_ADVISE_BIG_PCLUSTER_2;
+	else
+		return -EOPNOTSUPP;
+
+	advise = le16_to_cpu(h->h_advise);
+	identity.inline_tail = !!(advise & Z_EROFS_ADVISE_INLINE_PCLUSTER);
+	identity.idata_size = le16_to_cpu(h->h_idata_size);
+	if (identity.inline_tail)
+		expected |= Z_EROFS_ADVISE_INLINE_PCLUSTER;
+	if (h->h_reserved1 || h->h_clusterbits || (h->h_algorithmtype >> 4) ||
+	    advise != expected || identity.idata_size >= EROFS_BLKSIZ ||
+	    (!!identity.idata_size != identity.inline_tail))
+		return -EOPNOTSUPP;
+	ret = z_erofs_mixed_identity_from_disk(cfg, h->h_algorithmtype & 15,
+					      &identity.codec);
+	if (ret)
+		return ret;
+	*out = identity;
+	return 0;
+}
+
+/*
  * Input must be the resolved extent head, after the caller's own lookback.
  * A literal PLAIN head uses SHIFTED, irrespective of the inode compressor.
  * NONHEAD and reserved HEAD2 are not resolved/qualified identities here.
