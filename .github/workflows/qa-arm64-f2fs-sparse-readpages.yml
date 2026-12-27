@@ -1,0 +1,209 @@
+name: Talkman19 ARM64 F2FS sparse readpages QA (branch only)
+
+on:
+  push:
+    branches:
+      - qa/talkman19-f2fs-sparse-readpages-20261227
+
+permissions:
+  contents: read
+
+concurrency:
+  group: talkman19-arm64-f2fs-sparse-readpages-qa
+  cancel-in-progress: false
+
+jobs:
+  kernel:
+    if: github.repository == 'KrzysMak1/android_kernel_mmo_msm8994' && github.ref == 'refs/heads/qa/talkman19-f2fs-sparse-readpages-20261227'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        profile: [stock, selected]
+    env:
+      LC_ALL: C
+      PROFILE: ${{ matrix.profile }}
+      OWNER_BASE: "59f4bb24d7f1da5ea7d4c564b63daf9c077eab1f"
+      OWNER_BASE_TREE: "152aad54ee4cf4af9599b9a2afbdf851fa8ad6fe"
+      QA_FS_TREE: "dff5fe7c4de2bbea833692a0b1c50dc44fa9b2a9"
+      KBUILD_BUILD_TIMESTAMP: "Sun Dec 27 00:00:00 UTC 2026"
+      KBUILD_BUILD_USER: qa
+      KBUILD_BUILD_HOST: github-standard-runner
+      KBUILD_BUILD_VERSION: "1"
+    steps:
+      - name: Checkout exact branch event source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: kernel
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Bind exact reviewed source
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse "$OWNER_BASE^{tree}")" = "$OWNER_BASE_TREE"
+          git merge-base --is-ancestor "$OWNER_BASE" HEAD
+          test "$(git rev-parse HEAD:fs)" = "$QA_FS_TREE"
+          test "$(git rev-parse HEAD:fs/f2fs/data.c)" = 9e13975a4e585a89ce1e429a12aa340233339c98
+          test "$(git rev-parse HEAD:arch/arm64/configs/mmo_defconfig)" = 5b87a441642794d90b89734613a88b12742e949c
+          expected_paths=(
+            .github/workflows/qa-arm64-f2fs-sparse-readpages.yml
+            fs/f2fs/data.c
+          )
+          diff -u <(printf '%s\n' "${expected_paths[@]}" | LC_ALL=C sort) <(git diff --name-only "$OWNER_BASE" HEAD | LC_ALL=C sort)
+          test -z "$(git status --porcelain --untracked-files=all)"
+          git show -s --format='%H %T' HEAD
+
+      - name: Checkout pinned LineageOS ARM64 GCC
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9
+          ref: 5e030eafe024784a73cdf47e6936ac0dbfc763dc
+          path: tc-aarch64
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned LineageOS ARM32 GCC
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9
+          ref: 111258a10e017f067b27e6cfcea7619d753f3309
+          path: tc-arm
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install ordinary host build prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential bc bison flex libssl-dev libelf-dev libncurses-dev zlib1g-dev python3 perl gzip cpio ca-certificates
+          gcc --version
+          make --version
+          python3 --version
+          bc --version
+
+      - name: Check compiler identity and adapt only Python shebangs
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_toolchain() {
+            local dir="$1" prefix="$2" commit="$3" tree="$4" real_hash="$5" wrapper
+            test "$(git -C "$dir" rev-parse HEAD)" = "$commit"
+            test "$(git -C "$dir" rev-parse HEAD^{tree})" = "$tree"
+            test -z "$(git -C "$dir" status --porcelain --untracked-files=all)"
+            printf '%s  %s\n' "$real_hash" "$dir/bin/real-$prefix-gcc" | sha256sum -c
+            for wrapper in "$dir/bin/$prefix-gcc" "$dir/bin/$prefix-g++"; do
+              printf '%s  %s\n' d6feb5d499457af0e4ed41d45e008e61dc69a6b644940686703f2e8386461049 "$wrapper" | sha256sum -c
+              sed -i '1s|^#!/usr/bin/python$|#!/usr/bin/python3|' "$wrapper"
+              printf '%s  %s\n' 78a50fd89b4927046a0aa8e90f695f3cf7fc24367d5dc5de74c8e4a49823f008 "$wrapper" | sha256sum -c
+            done
+            diff -u <(printf '%s\n' "bin/$prefix-g++" "bin/$prefix-gcc" | LC_ALL=C sort) <(git -C "$dir" diff --name-only | LC_ALL=C sort)
+            "$dir/bin/$prefix-gcc" --version
+          }
+          check_toolchain tc-aarch64 aarch64-linux-android 5e030eafe024784a73cdf47e6936ac0dbfc763dc e7490667e01ac0301c96915927902e3e654437d0 d0778e4c07ba17c6d56859d74317c810a32497c31a72de630766f2bff727c867
+          check_toolchain tc-arm arm-linux-androideabi 111258a10e017f067b27e6cfcea7619d753f3309 e21ca99fc9d742dd0e44b1713360c60bee35d434 f723c62a4ea233c25914b0216ca9ae917fe99d3a7b67a780910a65e66143ff9b
+          df -h "$RUNNER_TEMP"
+          available=$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1)
+          test "$available" -ge 2147483648
+
+      - name: Real Kbuild configuration and ARM64 linked kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          kernel="$GITHUB_WORKSPACE/kernel"
+          out="$RUNNER_TEMP/talkman19-$PROFILE"
+          test ! -e "$out"
+          mkdir "$out"
+          export ARCH=arm64
+          export CROSS_COMPILE="$GITHUB_WORKSPACE/tc-aarch64/bin/aarch64-linux-android-"
+          export CROSS_COMPILE_ARM32="$GITHUB_WORKSPACE/tc-arm/bin/arm-linux-androideabi-"
+          export PATH="$GITHUB_WORKSPACE/tc-aarch64/bin:$GITHUB_WORKSPACE/tc-arm/bin:$PATH"
+          make -C "$kernel" O="$out" mmo_defconfig
+          positive=(EXT4_FS DM_VERITY SECURITY_SELINUX)
+          disabled=(QUOTA FS_ENCRYPTION)
+          if [[ "$PROFILE" == selected ]]; then
+            selected=(
+              F2FS_FS F2FS_STAT_FS F2FS_FS_XATTR F2FS_FS_POSIX_ACL F2FS_FS_SECURITY
+              EROFS_FS EROFS_FS_XATTR EROFS_FS_POSIX_ACL EROFS_FS_SECURITY EROFS_FS_ZIP
+              EROFS_FS_LZ4_8K_PCLUSTER EROFS_FS_LZ4_64K_PCLUSTER
+              EROFS_FS_LZ4_128K_PCLUSTER EROFS_FS_LZ4_256K_PCLUSTER
+              EROFS_FS_ZTAILPACKING EROFS_FS_CHUNKED_FILE EROFS_FS_LEGACY_DONTALLOC
+              EROFS_FS_LEGACY_DELAYED_CACHE
+              EROFS_FS_ZIP_DEFLATE_WORKSPACE EROFS_FS_ZIP_DEFLATE_SINGLE
+              EROFS_FS_ZIP_MICROLZMA_WORKSPACE EROFS_FS_ZIP_MICROLZMA_SINGLE
+              EROFS_FS_ZIP_ZSTD_WORKSPACE EROFS_FS_ZIP_ZSTD_SINGLE
+              EROFS_FS_PURE_STREAM_8K_ADMISSION EROFS_FS_SINGLE_CODEC_XATTR_FILTER
+              EROFS_FS_MIXED_CODEC_CONFIG_HELPER EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+              EROFS_FS_MIXED_CODEC_OWNER_PREP EROFS_FS_MIXED_CODEC_ADMISSION
+              EROFS_FS_MIXED_CODEC_SUBSETS EROFS_FS_MIXED_LZ4_8K_ADMISSION
+              EROFS_FS_MIXED_LZ4_16K_ADMISSION EROFS_FS_MIXED_LZ4_32K_ADMISSION
+              EROFS_FS_MIXED_LZ4_64K_ADMISSION EROFS_FS_MIXED_STREAM_8K_ADMISSION
+              DM_VERITY_FEC
+            )
+            for flag in "${selected[@]}"; do
+              "$kernel/scripts/config" --file "$out/.config" --enable "$flag"
+            done
+            positive+=("${selected[@]}")
+            disabled+=(F2FS_FS_ENCRYPTION F2FS_FAULT_INJECTION EROFS_FS_DIO)
+            for flag in "${disabled[@]}"; do
+              "$kernel/scripts/config" --file "$out/.config" --disable "$flag"
+            done
+          else
+            test "$PROFILE" = stock
+            disabled+=(F2FS_FS EROFS_FS DM_VERITY_FEC)
+          fi
+          make -C "$kernel" O="$out" olddefconfig
+          for flag in "${positive[@]}"; do
+            grep -Fx "CONFIG_$flag=y" "$out/.config"
+          done
+          for flag in "${disabled[@]}"; do
+            grep -Fx "# CONFIG_$flag is not set" "$out/.config"
+          done
+          cp "$out/.config" "$out/qa-config"
+          make -C "$kernel" O="$out" -j4 TALKMAN_COMPAT_DTBS=0 TALKMAN_HILL_FLASH=0 TALKMAN_FM=0 TALKMAN_USBC=0 TALKMAN_GLANCE=0 Image.gz-dtb
+          cmp "$out/qa-config" "$out/.config"
+          test -z "$(git -C "$kernel" status --porcelain --untracked-files=all)"
+
+      - name: Verify actual linked objects and board image composition
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/talkman19-$PROFILE"
+          boot="$out/arch/arm64/boot"
+          a="$boot/dts/msm8992-mmo-talkman.dtb"
+          b="$boot/dts/msm8994-mmo-cityman.dtb"
+          for file in "$out/vmlinux" "$out/System.map" "$boot/Image" "$boot/Image.gz" "$boot/Image.gz-dtb" "$a" "$b"; do
+            test -s "$file"
+          done
+          tc="$GITHUB_WORKSPACE/tc-aarch64/bin/aarch64-linux-android-"
+          "${tc}readelf" -h "$out/vmlinux" > "$out/qa-elf-header"
+          grep -E 'Machine:.*AArch64' "$out/qa-elf-header"
+          "${tc}nm" --defined-only "$out/vmlinux" > "$out/qa-symbols"
+          for symbol in ext4_fs_type verity_ctr selinux_init; do
+            grep -E "[[:space:]][a-zA-Z] $symbol$" "$out/qa-symbols"
+          done
+          if [[ "$PROFILE" == selected ]]; then
+            for symbol in f2fs_fs_type f2fs_fiemap f2fs_setxattr f2fs_read_data_pages erofs_fs_type erofs_install_checked_mixed_config z_erofs_mixed_worker_decompress verity_fec_decode z_erofs_deflate_context_init z_erofs_microlzma_context_init z_erofs_zstd_context_init z_erofs_deflate_decompress z_erofs_microlzma_decompress z_erofs_zstd_decompress z_erofs_deflate_decompress_8k z_erofs_microlzma_decompress_8k z_erofs_zstd_decompress_8k; do
+              grep -E "[[:space:]][a-zA-Z] $symbol$" "$out/qa-symbols"
+            done
+            for obj in fs/f2fs/data.o fs/f2fs/f2fs.o; do
+              test -s "$out/$obj"
+              "${tc}readelf" -h "$out/$obj" | grep -E 'Machine:.*AArch64'
+            done
+          else
+            if grep -Eq '[[:space:]][a-zA-Z] (f2fs_fs_type|f2fs_fiemap|f2fs_read_data_pages|erofs_fs_type)$' "$out/qa-symbols"; then
+              echo 'Unexpected filesystem object in stock linked kernel'
+              exit 1
+            fi
+          fi
+          gzip -dc "$boot/Image.gz" | cmp - "$boot/Image"
+          cat "$boot/Image.gz" "$a" "$b" | cmp - "$boot/Image.gz-dtb"
+          sha256sum "$out/.config" "$out/vmlinux" "$out/System.map" "$boot/Image" "$boot/Image.gz" "$boot/Image.gz-dtb" "$a" "$b"
+          echo "QA linked kernel and ordered Talkman/Cityman package verified for $PROFILE; no ROM, mount or device claim."
