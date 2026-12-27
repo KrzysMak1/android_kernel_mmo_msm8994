@@ -4,6 +4,9 @@
  *             https://www.huawei.com/
  */
 #include "internal.h"
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+#include "mixed_identity.h"
+#endif
 #include <linux/prefetch.h>
 #ifdef CONFIG_EROFS_FS_DIO
 #include <linux/aio.h>
@@ -58,6 +61,91 @@ struct page *erofs_get_meta_page(struct super_block *sb, erofs_blk_t blkaddr)
 		lock_page(page);
 	return page;
 }
+
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+/* Compare the complete CPU description, never any struct padding. */
+static bool z_erofs_mixed_ztail_tag_equal(
+		const struct z_erofs_mixed_ztail_map_tag *a,
+		const struct z_erofs_mixed_ztail_map_tag *b)
+{
+	return a->nid == b->nid && a->logical_start == b->logical_start &&
+	       a->logical_size == b->logical_size && a->head_lcn == b->head_lcn &&
+	       a->metadata_block == b->metadata_block &&
+	       a->metadata_offset == b->metadata_offset &&
+	       a->metadata_size == b->metadata_size &&
+	       a->runtime == b->runtime && a->headtype == b->headtype;
+}
+
+/*
+ * Dormant private locked payload lease. Call in sleepable context, before
+ * any codec, collection or pagemap locks. Caller owns stable inode/SB and
+ * read-only backing lifetime and an empty lease; this is not mount trust.
+ * Do not carry this locked page into existing unlocked collection queues.
+ */
+int z_erofs_mixed_ztail_payload_get(struct inode *inode,
+		const struct z_erofs_mixed_ztail_profile *profile,
+		const struct z_erofs_mixed_ztail_inode_identity *identity,
+		const struct z_erofs_mixed_ztail_map_tag *expected,
+		struct z_erofs_mixed_ztail_payload_lease *lease)
+{
+	struct super_block *sb = inode->i_sb;
+	struct erofs_sb_info *sbi = EROFS_SB(sb);
+	struct z_erofs_mixed_ztail_payload_lease held = { 0 };
+	struct inode *bd_inode;
+	struct address_space *mapping;
+	struct page *page;
+	loff_t bdevbytes;
+	int err;
+
+	if (lease->page || !sb->s_bdev || !sb->s_bdev->bd_inode)
+		return -EOPNOTSUPP;
+	bd_inode = sb->s_bdev->bd_inode;
+	mapping = bd_inode->i_mapping;
+	bdevbytes = i_size_read(bd_inode);
+	if (!mapping || mapping->host != bd_inode || bdevbytes <= 0 ||
+	    !sbi->blocks || blknr_to_addr((u64)sbi->blocks) > (u64)bdevbytes)
+		return -EOPNOTSUPP;
+
+	might_sleep();
+	/* Re-establish the actual index-derived tag before taking payload IO. */
+	err = z_erofs_mixed_ztail_describe_tail(inode, profile, identity,
+					      &held.tag);
+	if (err)
+		return err;
+	if (!z_erofs_mixed_ztail_tag_equal(&held.tag, expected) ||
+	    blknr_to_addr((u64)held.tag.metadata_block + 1) > (u64)bdevbytes)
+		return -EOPNOTSUPP;
+
+	page = erofs_get_meta_page(sb, held.tag.metadata_block);
+	if (IS_ERR(page))
+		return PTR_ERR(page);
+	/* The getter owns exactly one locked page reference on success. */
+	if (page->mapping != mapping || page->index != held.tag.metadata_block ||
+	    !PageUptodate(page) || PageError(page) || PageDirty(page) ||
+	    PageWriteback(page)) {
+		unlock_page(page);
+		put_page(page);
+		return -EOPNOTSUPP;
+	}
+
+	held.inode = inode;
+	held.sb = sb;
+	held.mapping = mapping;
+	held.page = page;
+	/* Retain both lock and reference until the explicit private put. */
+	*lease = held;
+	return 0;
+}
+
+void z_erofs_mixed_ztail_payload_put(struct z_erofs_mixed_ztail_payload_lease *lease)
+{
+	if (lease->page) {
+		unlock_page(lease->page);
+		put_page(lease->page);
+	}
+	memset(lease, 0, sizeof(*lease));
+}
+#endif
 
 static int erofs_map_blocks_flatmode(struct inode *inode,
 				     struct erofs_map_blocks *map,

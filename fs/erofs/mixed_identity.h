@@ -49,5 +49,25 @@ int z_erofs_mixed_ztail_describe_tail(struct inode *inode,
 		const struct z_erofs_mixed_ztail_profile *profile,
 		const struct z_erofs_mixed_ztail_inode_identity *identity,
 		struct z_erofs_mixed_ztail_map_tag *out);
+
+/*
+ * Private locked payload page reference, never an existing collection lease.
+ * The caller owns stable borrowed inode/SB/mapping identity and RO lifetime.
+ * Call get before any codec/collection locks with a zero-initialized lease;
+ * retain the lock and reference only until the matching private put.
+ */
+struct z_erofs_mixed_ztail_payload_lease {
+	struct inode *inode;
+	struct super_block *sb;
+	struct address_space *mapping;
+	struct page *page;
+	struct z_erofs_mixed_ztail_map_tag tag;
+};
+int z_erofs_mixed_ztail_payload_get(struct inode *inode,
+		const struct z_erofs_mixed_ztail_profile *profile,
+		const struct z_erofs_mixed_ztail_inode_identity *identity,
+		const struct z_erofs_mixed_ztail_map_tag *expected,
+		struct z_erofs_mixed_ztail_payload_lease *lease);
+void z_erofs_mixed_ztail_payload_put(struct z_erofs_mixed_ztail_payload_lease *lease);
 #endif
 #endif
