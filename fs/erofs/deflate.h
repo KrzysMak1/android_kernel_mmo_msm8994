@@ -40,6 +40,25 @@ int z_erofs_mixed_ztail_deflate_prepare(
 		struct z_erofs_mixed_ztail_deflate_owner *owner);
 void z_erofs_mixed_ztail_deflate_release(
 		struct z_erofs_mixed_ztail_deflate_owner *owner);
+
+/* Existing kmap() is a direct lowmem page address on this 4K ARM64 scope. */
+#include <linux/highmem.h>
+#if defined(CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE) && \
+	defined(CONFIG_ARM64) && !defined(CONFIG_HIGHMEM) && \
+	!defined(CONFIG_ARM64_64K_PAGES) && !defined(ARCH_HAS_KMAP) && \
+	!defined(WANT_PAGE_VIRTUAL)
+#define Z_EROFS_MIXED_ZTAIL_DEFLATE_DIRECT 1
+struct z_erofs_mixed_ztail_payload_lease;
+/*
+ * Caller owns exclusive preallocated state, the locked payload lease and
+ * the complete preowned output vector. Copy neither ownership object.
+ * Terminal payload put precedes private state release.
+ */
+int z_erofs_mixed_ztail_deflate_decode(
+		const struct z_erofs_mixed_ztail_deflate_owner *owner,
+		const struct z_erofs_mixed_ztail_payload_lease *lease,
+		const struct z_erofs_decompress_req *rq, unsigned int nr_out);
+#endif
 #endif
 
 #ifdef CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE
