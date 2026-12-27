@@ -74,5 +74,27 @@ struct z_erofs_decompress_req;
 int z_erofs_mixed_ztail_copy_literal(
 		const struct z_erofs_mixed_ztail_payload_lease *lease,
 		const struct z_erofs_decompress_req *rq, unsigned int nr_out);
+
+/* Existing page_address() is direct lowmem on this 4K ARM64 scope. */
+#include <linux/highmem.h>
+#if defined(CONFIG_ARM64) && !defined(CONFIG_HIGHMEM) && \
+	!defined(CONFIG_ARM64_64K_PAGES) && !defined(ARCH_HAS_KMAP) && \
+	!defined(WANT_PAGE_VIRTUAL)
+#define Z_EROFS_MIXED_ZTAIL_LZ4_DIRECT 1
+#define Z_EROFS_MIXED_ZTAIL_LZ4_SCRATCH_ORDER 2
+/*
+ * Exclusive private operation, zero initialize and never copy this owner.
+ * Four contiguous pages allocated before the locked payload getter;
+ * future output scope is at most three pages. Release only after the
+ * terminal payload put. No global, per-CPU or concurrent admission owner.
+ */
+struct z_erofs_mixed_ztail_lz4_owner {
+	u8 *scratch;
+};
+int z_erofs_mixed_ztail_lz4_prepare(
+		struct z_erofs_mixed_ztail_lz4_owner *owner);
+void z_erofs_mixed_ztail_lz4_release(
+		struct z_erofs_mixed_ztail_lz4_owner *owner);
+#endif
 #endif
 #endif
