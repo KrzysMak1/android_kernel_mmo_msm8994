@@ -881,10 +881,18 @@ static void register_cluster_lpm_stats(struct lpm_cluster *cl,
 		register_cluster_lpm_stats(child, cl);
 }
 
+#ifdef CONFIG_DEBUG_FS
+extern void clock_debug_snapshot(void);
+#endif
+
 static int lpm_suspend_prepare(void)
 {
 	suspend_in_progress = true;
 	msm_mpm_suspend_prepare();
+#ifdef CONFIG_DEBUG_FS
+	/* NOT 1:1 with Windows. After MPM votes, before CPU teardown. */
+	clock_debug_snapshot();
+#endif
 	lpm_stats_suspend_enter();
 
 	return 0;

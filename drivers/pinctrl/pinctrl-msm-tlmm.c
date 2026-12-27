@@ -21,6 +21,7 @@
 #include <linux/pinctrl/pinconf-generic.h>
 #include <linux/spinlock.h>
 #include <linux/syscore_ops.h>
+#include <linux/wakeup_reason.h>
 #include "pinctrl-msm.h"
 
 /* config translations */
@@ -957,8 +958,18 @@ static void msm_tlmm_gp_irq_resume(void)
 	int num_irqs = ic->num_irqs;
 
 	spin_lock_irqsave(&ic->irq_lock, irq_flags);
-	for_each_set_bit(i, ic->wake_irqs, num_irqs)
+	for_each_set_bit(i, ic->wake_irqs, num_irqs) {
+#ifdef CONFIG_SUSPEND
+		/* NOT 1:1 with Windows. Observe before restoring the mask. */
+		if (msm_tlmm_get_intr_status(ic, i)) {
+			unsigned int irq = irq_find_mapping(ic->domain, i);
+
+			if (irq)
+				log_wakeup_reason(irq);
+		}
+#endif
 		msm_tlmm_set_intr_cfg_enable(ic, i, 0);
+	}
 
 	for_each_set_bit(i, ic->enabled_irqs, num_irqs)
 		msm_tlmm_set_intr_cfg_enable(ic, i, 1);

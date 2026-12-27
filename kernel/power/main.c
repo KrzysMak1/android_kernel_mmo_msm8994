@@ -144,6 +144,8 @@ static char *suspend_step_name(enum suspend_stat_step step)
 		return "prepare";
 	case SUSPEND_SUSPEND:
 		return "suspend";
+	case SUSPEND_SUSPEND_LATE:
+		return "suspend_late";
 	case SUSPEND_SUSPEND_NOIRQ:
 		return "suspend_noirq";
 	case SUSPEND_RESUME_NOIRQ:
@@ -154,6 +156,9 @@ static char *suspend_step_name(enum suspend_stat_step step)
 		return "";
 	}
 }
+
+/* NOT 1:1 with Windows. Retain paired failures beyond the short rings. */
+extern void dpm_show_failures(struct seq_file *s);
 
 static int suspend_stats_show(struct seq_file *s, void *unused)
 {
@@ -207,6 +212,7 @@ static int suspend_stats_show(struct seq_file *s, void *unused)
 			suspend_step_name(
 				suspend_stats.failed_steps[index]));
 	}
+	dpm_show_failures(s);
 
 	return 0;
 }

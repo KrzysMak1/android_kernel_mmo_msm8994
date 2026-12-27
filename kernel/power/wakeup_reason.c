@@ -30,6 +30,17 @@
 
 #define MAX_WAKEUP_REASON_IRQS 32
 static int irq_list[MAX_WAKEUP_REASON_IRQS];
+/*
+ * NOT 1:1 with Windows. Cache names while devices are still suspended.
+ * Keep each sysfs result below one page even with long action names.
+ */
+static char irq_names[MAX_WAKEUP_REASON_IRQS][96];
+static struct {
+	int irq;
+	unsigned int count;
+	char name[48];
+} wake_counts[48];
+static int nr_counts;
 static int irqcount;
 static bool suspend_abort;
 static char abort_reason[MAX_SUSPEND_ABORT_LEN];
@@ -45,16 +56,14 @@ static ssize_t last_resume_reason_show(struct kobject *kobj, struct kobj_attribu
 		char *buf)
 {
 	int irq_no, buf_offset = 0;
-	struct irq_desc *desc;
 	spin_lock(&resume_reason_lock);
 	if (suspend_abort) {
 		buf_offset = sprintf(buf, "Abort: %s", abort_reason);
 	} else {
 		for (irq_no = 0; irq_no < irqcount; irq_no++) {
-			desc = irq_to_desc(irq_list[irq_no]);
-			if (desc && desc->action && desc->action->name)
+			if (irq_names[irq_no][0])
 				buf_offset += sprintf(buf + buf_offset, "%d %s\n",
-						irq_list[irq_no], desc->action->name);
+						irq_list[irq_no], irq_names[irq_no]);
 			else
 				buf_offset += sprintf(buf + buf_offset, "%d\n",
 						irq_list[irq_no]);
@@ -84,11 +93,27 @@ static ssize_t last_suspend_time_show(struct kobject *kobj,
 				sleep_time.tv_sec, sleep_time.tv_nsec);
 }
 
+static ssize_t wake_irq_counts_show(struct kobject *kobj,
+		struct kobj_attribute *attr, char *buf)
+{
+	int i, len = 0;
+
+	spin_lock(&resume_reason_lock);
+	for (i = 0; i < nr_counts; i++)
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%d %u %s\n",
+				wake_counts[i].irq, wake_counts[i].count,
+				wake_counts[i].name);
+	spin_unlock(&resume_reason_lock);
+	return len;
+}
+
+static struct kobj_attribute counts = __ATTR_RO(wake_irq_counts);
 static struct kobj_attribute resume_reason = __ATTR_RO(last_resume_reason);
 static struct kobj_attribute suspend_time = __ATTR_RO(last_suspend_time);
 
 static struct attribute *attrs[] = {
 	&resume_reason.attr,
+	&counts.attr,
 	&suspend_time.attr,
 	NULL,
 };
@@ -103,14 +128,26 @@ static struct attribute_group attr_group = {
 void log_wakeup_reason(int irq)
 {
 	struct irq_desc *desc;
+	const char *name = "";
+	int i;
+
 	desc = irq_to_desc(irq);
 	if (desc && desc->action && desc->action->name)
-		printk(KERN_INFO "Resume caused by IRQ %d, %s\n", irq,
-				desc->action->name);
-	else
-		printk(KERN_INFO "Resume caused by IRQ %d\n", irq);
+		name = desc->action->name;
+	else if (desc && desc->name)
+		name = desc->name;
 
 	spin_lock(&resume_reason_lock);
+	/* syscore_resume() also runs when a pending wake aborted entry. */
+	if (suspend_abort) {
+		spin_unlock(&resume_reason_lock);
+		return;
+	}
+	for (i = 0; i < irqcount; i++)
+		if (irq_list[i] == irq) {
+			spin_unlock(&resume_reason_lock);
+			return;
+		}
 	if (irqcount == MAX_WAKEUP_REASON_IRQS) {
 		spin_unlock(&resume_reason_lock);
 		printk(KERN_WARNING "Resume caused by more than %d IRQs\n",
@@ -118,8 +155,19 @@ void log_wakeup_reason(int irq)
 		return;
 	}
 
+	for (i = 0; i < nr_counts && wake_counts[i].irq != irq; i++)
+		;
+	if (i < ARRAY_SIZE(wake_counts)) {
+		if (i == nr_counts)
+			nr_counts++;
+		wake_counts[i].irq = irq;
+		wake_counts[i].count++;
+		strlcpy(wake_counts[i].name, name, sizeof(wake_counts[i].name));
+	}
+	strlcpy(irq_names[irqcount], name, sizeof(irq_names[0]));
 	irq_list[irqcount++] = irq;
 	spin_unlock(&resume_reason_lock);
+	printk(KERN_INFO "Resume caused by IRQ %d %s\n", irq, name);
 }
 
 int check_wakeup_reason(int irq)

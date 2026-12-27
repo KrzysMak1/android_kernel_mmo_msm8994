@@ -21,6 +21,7 @@
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/irqdomain.h>
+#include <linux/wakeup_reason.h>
 #include <linux/interrupt.h>
 #include <linux/spmi.h>
 #include <linux/radix-tree.h>
@@ -626,6 +627,8 @@ static int __qpnpint_handle_irq(struct spmi_controller *spmi_ctrl,
 		return -EINVAL;
 	}
 
+	if (show && !chip_lookup[busno])
+		return -ENODEV;
 	domain = chip_lookup[busno]->domain;
 	irq = irq_find_mapping(domain, hwirq);
 
@@ -633,6 +636,13 @@ static int __qpnpint_handle_irq(struct spmi_controller *spmi_ctrl,
 		struct irq_desc *desc;
 		const char *name = "null";
 
+		/* NOT 1:1 with Windows. Only the resume scan uses show. */
+#ifdef CONFIG_SUSPEND
+		if (irq)
+			log_wakeup_reason(irq);
+#endif
+		if (!qpnpint_show_resume_irq())
+			return 0;
 		desc = irq_to_desc(irq);
 		if (desc == NULL)
 			name = "stray irq";

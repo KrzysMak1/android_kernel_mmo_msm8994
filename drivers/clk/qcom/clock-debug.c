@@ -36,6 +36,62 @@ static DEFINE_MUTEX(clk_list_lock);
 static struct dentry *debugfs_base;
 static u32 debug_suspend;
 
+/* NOT 1:1 with Windows. Mode 2 keeps the last snapshot off the console. */
+static char suspend_buf[16384];
+static int suspend_len;
+static unsigned int suspend_seq;
+static DEFINE_MUTEX(suspend_lock);
+
+extern int regulator_suspend_votes(char *buf, int size);
+
+void clock_debug_snapshot(void)
+{
+	struct clk *c;
+	int len;
+
+	if (debug_suspend != 2 || !mutex_trylock(&suspend_lock))
+		return;
+	len = scnprintf(suspend_buf, sizeof(suspend_buf), "sample %u\n",
+			++suspend_seq);
+	if (mutex_trylock(&clk_list_lock)) {
+		list_for_each_entry(c, &clk_list, list) {
+			if (c->prepare_count || c->count)
+				len += scnprintf(suspend_buf + len,
+					sizeof(suspend_buf) - len,
+					"clk %s %u %u %lu\n", c->dbg_name,
+					c->prepare_count, c->count, c->rate);
+		}
+		mutex_unlock(&clk_list_lock);
+	} else {
+		len += scnprintf(suspend_buf + len, sizeof(suspend_buf) - len,
+				"clocks busy\n");
+	}
+#ifdef CONFIG_REGULATOR
+	len += regulator_suspend_votes(suspend_buf + len,
+				       sizeof(suspend_buf) - len);
+#endif
+	if (len == sizeof(suspend_buf) - 1)
+		strcpy(suspend_buf + len - 11, "\ntruncated\n");
+	suspend_len = len;
+	mutex_unlock(&suspend_lock);
+}
+
+static ssize_t suspend_votes_read(struct file *file, char __user *buf,
+				size_t count, loff_t *pos)
+{
+	ssize_t ret;
+
+	mutex_lock(&suspend_lock);
+	ret = simple_read_from_buffer(buf, count, pos, suspend_buf, suspend_len);
+	mutex_unlock(&suspend_lock);
+	return ret;
+}
+
+static const struct file_operations suspend_votes_fops = {
+	.read = suspend_votes_read,
+	.llseek = default_llseek,
+};
+
 static int clock_debug_rate_set(void *data, u64 val)
 {
 	struct clk *clock = data;
@@ -616,6 +672,8 @@ static int clock_debug_init(void)
 		return -ENOMEM;
 	}
 
+	debugfs_create_file("suspend_votes", S_IRUSR, debugfs_base, NULL,
+			    &suspend_votes_fops);
 	if (!debugfs_create_file("enabled_clocks", S_IRUGO, debugfs_base, NULL,
 				&enabled_clocks_fops))
 		return -ENOMEM;
@@ -669,7 +727,7 @@ out:
  */
 void clock_debug_print_enabled(void)
 {
-	if (likely(!debug_suspend))
+	if (likely(!debug_suspend) || debug_suspend == 2)
 		return;
 
 	clock_debug_print_enabled_clocks(NULL);

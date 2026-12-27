@@ -923,7 +923,8 @@ static irqreturn_t pmic_arb_periph_irq(int irq, void *dev_id)
 
 static void spmi_pmic_arb_resume(void)
 {
-	if (qpnpint_show_resume_irq())
+	/* NOT 1:1 with Windows. Show mode never acknowledges the IRQ. */
+	if (IS_ENABLED(CONFIG_SUSPEND) || qpnpint_show_resume_irq())
 		__pmic_arb_periph_irq(the_pmic_arb->pic_irq,
 						the_pmic_arb, true);
 }

@@ -71,7 +71,8 @@ static int try_to_freeze_tasks(bool user_only)
 #ifdef CONFIG_PM_SLEEP
 			pm_get_active_wakeup_sources(suspend_abort,
 				MAX_SUSPEND_ABORT_LEN);
-			log_suspend_abort_reason(suspend_abort);
+			/* NOT 1:1 with Windows. Names may contain '%'. */
+			log_suspend_abort_reason("%s", suspend_abort);
 #endif
 			wakeup = true;
 			break;

@@ -99,6 +99,10 @@ struct regulator {
 	int min_uV;
 	int max_uV;
 	int enabled;
+#ifdef CONFIG_DEBUG_FS
+	/* NOT 1:1 with Windows. Last accepted mode, not a hardware read. */
+	unsigned int vote_mode;
+#endif
 	char *supply_name;
 	struct device_attribute dev_attr;
 	struct regulator_dev *rdev;
@@ -1799,6 +1803,114 @@ static int _regulator_disable(struct regulator_dev *rdev)
 	return ret;
 }
 
+/* NOT 1:1 with Windows. TSC1, DISP, CAMF and CAMT D3 drop these votes.
+ * Only retire the always-on floor after the driver's own last power-down
+ * (or immediately for idle L17). Keep the constraint for boot and late init.
+ * The next normal enable goes through _regulator_enable(), even if the switch
+ * has since been cleared.
+ */
+static bool talkman_l22_off;
+module_param(talkman_l22_off, bool, 0600);
+static bool talkman_l14_off;
+module_param(talkman_l14_off, bool, 0600);
+static bool talkman_l17_off;
+
+static void talkman_drop_floor(struct regulator_dev *rdev)
+{
+	struct regulator *reg;
+	const char *compatible;
+	const char *alt_compatible = NULL;
+	int idle_load;
+	bool allow_zero = false;
+
+	if (!rdev->constraints || !rdev->constraints->always_on ||
+	    rdev->use_count > 1 || rdev->supply || rdev->deferred_disables ||
+	    !_regulator_can_change_status(rdev) || !rdev->desc->ops->disable ||
+	    !rdev->desc->ops->enable || !of_machine_is_compatible("mmo,talkman"))
+		return;
+
+	if (ACCESS_ONCE(talkman_l22_off) &&
+	    !strcmp(rdev_get_name(rdev), "pm8994_l22")) {
+		compatible = "synaptics,rmi4";
+		idle_load = 0;
+	} else if (ACCESS_ONCE(talkman_l14_off) &&
+		   !strcmp(rdev_get_name(rdev), "pm8994_l14")) {
+		compatible = "qcom,mdss-dsi-ctrl";
+		idle_load = 100;
+	} else if (ACCESS_ONCE(talkman_l17_off) &&
+		   !strcmp(rdev_get_name(rdev), "pm8994_l17")) {
+		compatible = "mmo,talkman-cci-scan";
+		alt_compatible = "qcom,camera";
+		idle_load = 0;
+		allow_zero = true;
+	} else {
+		return;
+	}
+
+	if (!allow_zero && rdev->use_count != 1)
+		return;
+	if (_regulator_is_enabled(rdev) <= 0)
+		return;
+
+	list_for_each_entry(reg, &rdev->consumer_list, list) {
+		if (reg->enabled || reg->uA_load != idle_load || !reg->dev ||
+		    !reg->dev->of_node)
+			return;
+		if (!of_device_is_compatible(reg->dev->of_node, compatible) &&
+		    (!alt_compatible ||
+		     !of_device_is_compatible(reg->dev->of_node,
+					      alt_compatible)))
+			return;
+	}
+
+	/* RPM rolls back a failed disable. Keep the original floor then. */
+	if (_regulator_do_disable(rdev)) {
+		rdev_warn(rdev, "idle disable failed, retaining vote\n");
+		return;
+	}
+	rdev->use_count = 0;
+	_notifier_call_chain(rdev, REGULATOR_EVENT_DISABLE, NULL);
+}
+
+static int talkman_l17_set(const char *val, const struct kernel_param *kp)
+{
+	struct regulator_dev *rdev;
+	bool prev = talkman_l17_off;
+	int ret;
+
+	ret = param_set_bool(val, kp);
+	if (ret || talkman_l17_off == prev ||
+	    !of_machine_is_compatible("mmo,talkman"))
+		return ret;
+
+	mutex_lock(&regulator_list_mutex);
+	list_for_each_entry(rdev, &regulator_list, list) {
+		if (strcmp(rdev_get_name(rdev), "pm8994_l17"))
+			continue;
+		mutex_lock(&rdev->mutex);
+		if (talkman_l17_off) {
+			talkman_drop_floor(rdev);
+		} else if (rdev->constraints && rdev->constraints->always_on &&
+			   rdev->use_count == 0 && !rdev->supply &&
+			   _regulator_can_change_status(rdev) &&
+			   rdev->desc->ops->enable &&
+			   _regulator_is_enabled(rdev) == 0) {
+			if (_regulator_do_enable(rdev))
+				rdev_warn(rdev, "idle restore failed\n");
+		}
+		mutex_unlock(&rdev->mutex);
+		break;
+	}
+	mutex_unlock(&regulator_list_mutex);
+	return 0;
+}
+
+static const struct kernel_param_ops talkman_l17_ops = {
+	.set = talkman_l17_set,
+	.get = param_get_bool,
+};
+module_param_cb(talkman_l17_off, &talkman_l17_ops, &talkman_l17_off, 0600);
+
 /**
  * regulator_disable - disable regulator output
  * @regulator: regulator source
@@ -1821,8 +1933,13 @@ int regulator_disable(struct regulator *regulator)
 
 	mutex_lock(&rdev->mutex);
 	ret = _regulator_disable(rdev);
-	if (ret == 0)
+	if (ret == 0) {
 		regulator->enabled--;
+		if (!regulator->enabled && (ACCESS_ONCE(talkman_l22_off) ||
+					    ACCESS_ONCE(talkman_l14_off) ||
+					    ACCESS_ONCE(talkman_l17_off)))
+			talkman_drop_floor(rdev);
+	}
 	mutex_unlock(&rdev->mutex);
 
 	if (ret == 0 && rdev->supply)
@@ -2864,6 +2981,10 @@ int regulator_set_mode(struct regulator *regulator, unsigned int mode)
 
 	ret = rdev->desc->ops->set_mode(rdev, mode);
 out:
+#ifdef CONFIG_DEBUG_FS
+	if (!ret)
+		regulator->vote_mode = mode;
+#endif
 	mutex_unlock(&rdev->mutex);
 	return ret;
 }
@@ -2994,6 +3115,10 @@ int regulator_set_optimum_mode(struct regulator *regulator, int uA_load)
 		rdev_err(rdev, "failed to set optimum mode %x\n", mode);
 		goto out;
 	}
+#ifdef CONFIG_DEBUG_FS
+	/* DRMS selects a mode for the sum of consumer loads. */
+	regulator->vote_mode = mode;
+#endif
 	ret = mode;
 out:
 	mutex_unlock(&rdev->mutex);
@@ -4151,6 +4276,51 @@ void regulator_unregister(struct regulator_dev *rdev)
 	mutex_unlock(&regulator_list_mutex);
 }
 EXPORT_SYMBOL_GPL(regulator_unregister);
+
+#ifdef CONFIG_DEBUG_FS
+/* NOT 1:1 with Windows. Software votes only. Never query sleeping buses. */
+int regulator_suspend_votes(char *buf, int size)
+{
+	struct regulator_dev *rdev;
+	int len = 0;
+
+	if (!mutex_trylock(&regulator_list_mutex))
+		return scnprintf(buf, size, "regulators busy\n");
+	list_for_each_entry(rdev, &regulator_list, list) {
+		struct regulator *reg;
+		bool always = rdev->constraints && rdev->constraints->always_on;
+
+		if (len >= size - 1)
+			break;
+		if (!ACCESS_ONCE(rdev->use_count) && !always)
+			continue;
+		if (!mutex_trylock(&rdev->mutex)) {
+			len += scnprintf(buf + len, size - len,
+					"reg %s %u %u\n consumers busy\n",
+					rdev_get_name(rdev),
+					ACCESS_ONCE(rdev->use_count), always);
+			continue;
+		}
+		len += scnprintf(buf + len, size - len, "reg %s %u %u\n",
+				rdev_get_name(rdev), rdev->use_count, always);
+		list_for_each_entry(reg, &rdev->consumer_list, list) {
+			if (len >= size - 1)
+				break;
+			/* DRMS also counts load-only votes. */
+			if (reg->enabled <= 0 && !reg->uA_load)
+				continue;
+			len += scnprintf(buf + len, size - len,
+					" vote %s en=%d uA=%d mode=%u\n",
+					reg->supply_name ?: "(null)",
+					reg->enabled, reg->uA_load,
+					reg->vote_mode);
+		}
+		mutex_unlock(&rdev->mutex);
+	}
+	mutex_unlock(&regulator_list_mutex);
+	return len;
+}
+#endif
 
 /**
  * regulator_suspend_prepare - prepare regulators for system wide suspend

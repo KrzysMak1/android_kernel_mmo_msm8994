@@ -37,6 +37,7 @@
 #include <linux/clk/msm-clk.h>
 #include <linux/irqchip/msm-gpio-irq.h>
 #include <linux/irqchip/msm-mpm-irq.h>
+#include <linux/wakeup_reason.h>
 #include <linux/mutex.h>
 #include <asm/arch_timer.h>
 
@@ -580,6 +581,11 @@ void msm_mpm_exit_sleep(bool from_idle)
 			struct irq_desc *desc = apps_irq ?
 				irq_to_desc(apps_irq) : NULL;
 
+#ifdef CONFIG_SUSPEND
+			/* NOT 1:1 with Windows. Skip idle and CPU hotplug. */
+			if (!from_idle && msm_mpm_in_suspend && desc)
+				log_wakeup_reason(apps_irq);
+#endif
 			if (desc && !irqd_is_level_type(&desc->irq_data)) {
 				irq_set_pending(apps_irq);
 				if (from_idle) {
@@ -616,6 +622,24 @@ static void msm_mpm_sys_low_power_modes(bool allow)
 	mutex_unlock(&enable_xo_mutex);
 }
 
+/* NOT 1:1 with Windows. Last suspend's first unlisted hwirq per domain. */
+static int blocked_gpio = -1, blocked_gic = -1;
+static unsigned int xo_blocks;
+module_param(blocked_gpio, int, 0444);
+module_param(blocked_gic, int, 0444);
+module_param(xo_blocks, uint, 0444);
+
+static int first_unlisted_irq(int domain)
+{
+	struct mpm_irqs *u = &unlisted_irqs[domain];
+	unsigned long irq;
+
+	if (!msm_mpm_is_initialized() || !u->wakeup_irqs || !u->size)
+		return -1;
+	irq = find_first_bit(u->wakeup_irqs, u->size);
+	return irq < u->size ? (int)irq : -1;
+}
+
 void msm_mpm_suspend_prepare(void)
 {
 	bool allow;
@@ -625,6 +649,10 @@ void msm_mpm_suspend_prepare(void)
 
 	allow = msm_mpm_irqs_detectable(false) &&
 		msm_mpm_gpio_irqs_detectable(false);
+	blocked_gpio = first_unlisted_irq(MSM_MPM_GPIO_IRQ_DOMAIN);
+	blocked_gic = first_unlisted_irq(MSM_MPM_GIC_IRQ_DOMAIN);
+	if (!allow)
+		xo_blocks++;
 	msm_mpm_in_suspend = true;
 
 	spin_unlock_irqrestore(&msm_mpm_lock, flags);

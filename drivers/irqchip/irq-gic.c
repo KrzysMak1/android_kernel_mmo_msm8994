@@ -37,6 +37,7 @@
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/irqdomain.h>
+#include <linux/wakeup_reason.h>
 #include <linux/interrupt.h>
 #include <linux/percpu.h>
 #include <linux/slab.h>
@@ -290,11 +291,8 @@ static void gic_show_resume_irq(struct gic_chip_data *gic)
 {
 	unsigned int i;
 	u32 enabled;
-	u32 pending[32];
+	u32 pending[32] __aligned(sizeof(unsigned long)) = { 0 };
 	void __iomem *base = gic_data_dist_base(gic);
-
-	if (!msm_show_resume_irq_mask)
-		return;
 
 	raw_spin_lock(&irq_controller_lock);
 	for (i = 0; i * 32 < gic->gic_irqs; i++) {
@@ -307,16 +305,26 @@ static void gic_show_resume_irq(struct gic_chip_data *gic)
 	for (i = find_first_bit((unsigned long *)pending, gic->gic_irqs);
 	i < gic->gic_irqs;
 	i = find_next_bit((unsigned long *)pending, gic->gic_irqs, i+1)) {
-		struct irq_desc *desc = irq_to_desc(i + gic->irq_offset);
+		/* NOT 1:1 with Windows. Use the same translation as dispatch. */
+		unsigned int irq = irq_find_mapping(gic->domain, i);
+		struct irq_desc *desc;
 		const char *name = "null";
 
+		if (!irq)
+			continue;
+#ifdef CONFIG_SUSPEND
+		log_wakeup_reason(irq);
+#endif
+		if (!msm_show_resume_irq_mask)
+			continue;
+		desc = irq_to_desc(irq);
 		if (desc == NULL)
 			name = "stray irq";
 		else if (desc->action && desc->action->name)
 			name = desc->action->name;
 
 		pr_warning("%s: %d triggered %s\n", __func__,
-					i + gic->irq_offset, name);
+					irq, name);
 	}
 }
 

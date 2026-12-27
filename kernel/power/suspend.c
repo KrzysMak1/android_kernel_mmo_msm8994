@@ -227,7 +227,8 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 		} else if (*wakeup) {
 			pm_get_active_wakeup_sources(suspend_abort,
 				MAX_SUSPEND_ABORT_LEN);
-			log_suspend_abort_reason(suspend_abort);
+			/* NOT 1:1 with Windows. Names may contain '%'. */
+			log_suspend_abort_reason("%s", suspend_abort);
 			error = -EBUSY;
 		}
 		syscore_resume();

@@ -1353,6 +1353,15 @@ static void cnss_wlan_pci_remove(struct pci_dev *pdev)
 	device_remove_file(dev, &dev_attr_wlan_setup);
 }
 
+/* NOT 1:1 with Windows. Count callbacks, not firmware residency. */
+static unsigned int wlan_suspends, wlan_failures;
+module_param(wlan_suspends, uint, 0444);
+module_param(wlan_failures, uint, 0444);
+static bool preserve_failed_suspend;
+module_param(preserve_failed_suspend, bool, 0644);
+MODULE_PARM_DESC(preserve_failed_suspend,
+	"Keep PCI state and wake monitoring intact on WLAN suspend failure");
+
 static int cnss_wlan_pci_suspend(struct device *dev)
 {
 	int ret = 0;
@@ -1370,6 +1379,14 @@ static int cnss_wlan_pci_suspend(struct device *dev)
 
 	if (wdriver->suspend) {
 		ret = wdriver->suspend(pdev, state);
+		if (ret) {
+			wlan_failures++;
+			/* A failed device gets no matching system resume. */
+			if (preserve_failed_suspend)
+				goto out;
+		} else {
+			wlan_suspends++;
+		}
 
 		if (penv->pcie_link_state) {
 			pci_save_state(pdev);
