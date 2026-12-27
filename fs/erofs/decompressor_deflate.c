@@ -7,46 +7,58 @@
 #include <linux/zlib.h>
 #include "deflate.h"
 #include "stream_input.h"
+#include "codec_pool.h"
 
-static DEFINE_MUTEX(deflate_workspace_mutex);
-static struct z_erofs_deflate_ctx deflate_workspace;
+static struct z_erofs_codec_pool deflate_pool;
+static struct z_erofs_deflate_ctx deflate_workspace[Z_EROFS_CODEC_POOL_SIZE];
 
-/* Called before filesystem registration; optional failure leaves it absent. */
 void z_erofs_deflate_context_init(void)
 {
 	unsigned int size = ALIGN(zlib_inflate_workspacesize(), sizeof(unsigned long));
+	unsigned int i;
 
-	deflate_workspace.workspace = vmalloc(size + PAGE_SIZE);
-	if (deflate_workspace.workspace)
-		deflate_workspace.scratch = (u8 *)deflate_workspace.workspace + size;
+	for (i = 0; i < Z_EROFS_CODEC_POOL_SIZE; ++i) {
+		struct z_erofs_deflate_ctx *ctx = &deflate_workspace[i];
+
+		ctx->workspace = vmalloc(size + PAGE_SIZE);
+		if (!ctx->workspace)
+			break;
+		ctx->scratch = (u8 *)ctx->workspace + size;
+	}
+	z_erofs_codec_pool_init(&deflate_pool, i);
+	if (i < Z_EROFS_CODEC_POOL_SIZE)
+		pr_warn("EROFS: DEFLATE workspace slots allocated: %u/%u\n",
+			i, Z_EROFS_CODEC_POOL_SIZE);
 }
 
-/* The filesystem is unregistered and its worker queue has drained. */
 void z_erofs_deflate_context_exit(void)
 {
-	vfree(deflate_workspace.workspace);
-	deflate_workspace.workspace = NULL;
-	deflate_workspace.scratch = NULL;
+	unsigned int i;
+
+	for (i = 0; i < deflate_pool.count; ++i) {
+		vfree(deflate_workspace[i].workspace);
+		deflate_workspace[i].workspace = NULL;
+		deflate_workspace[i].scratch = NULL;
+	}
+	deflate_pool.count = 0;
 }
 
 bool z_erofs_deflate_context_ready(void)
 {
-	return deflate_workspace.workspace != NULL;
+	return z_erofs_codec_pool_ready(&deflate_pool);
 }
 
 struct z_erofs_deflate_ctx *z_erofs_deflate_context_get(void)
 {
 	if (!z_erofs_deflate_context_ready())
 		return NULL;
-	might_sleep();
-	mutex_lock(&deflate_workspace_mutex);
-	return &deflate_workspace;
+	return &deflate_workspace[z_erofs_codec_pool_get(&deflate_pool)];
 }
 
 void z_erofs_deflate_context_put(struct z_erofs_deflate_ctx *ctx)
 {
 	if (ctx)
-		mutex_unlock(&deflate_workspace_mutex);
+		z_erofs_codec_pool_put(&deflate_pool, ctx - deflate_workspace);
 }
 
 static int __z_erofs_deflate_decompress(const struct z_erofs_decompress_req *rq,
