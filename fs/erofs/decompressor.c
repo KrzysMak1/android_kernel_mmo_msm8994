@@ -484,6 +484,32 @@ int z_erofs_mixed_ztail_copy_literal(
 }
 #endif
 
+#ifdef Z_EROFS_MIXED_ZTAIL_LZ4_DIRECT
+/* Private fixed contiguous scratch, before locked payload get. */
+int z_erofs_mixed_ztail_lz4_prepare(
+		struct z_erofs_mixed_ztail_lz4_owner *owner)
+{
+	if (PAGE_SIZE != EROFS_BLKSIZ || owner->scratch)
+		return -EINVAL;
+	might_sleep();
+	owner->scratch = (u8 *)__get_free_pages(GFP_KERNEL,
+					Z_EROFS_MIXED_ZTAIL_LZ4_SCRATCH_ORDER);
+	return owner->scratch ? 0 : -ENOMEM;
+}
+
+/* Caller completes terminal payload put before releasing scratch. */
+void z_erofs_mixed_ztail_lz4_release(
+		struct z_erofs_mixed_ztail_lz4_owner *owner)
+{
+	if (owner->scratch) {
+		might_sleep();
+		free_pages((unsigned long)owner->scratch,
+			   Z_EROFS_MIXED_ZTAIL_LZ4_SCRATCH_ORDER);
+		owner->scratch = NULL;
+	}
+}
+#endif
+
 int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 		       struct list_head *pagepool,
 		       struct z_erofs_deflate_ctx *ctx,
