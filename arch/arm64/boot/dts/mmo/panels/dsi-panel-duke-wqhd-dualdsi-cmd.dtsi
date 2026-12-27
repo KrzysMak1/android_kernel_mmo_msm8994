@@ -100,6 +100,22 @@
        		00 24 0A 0A 26 25 09
 			];
 		qcom,mdss-dsi-off-command-state = "dsi_hs_mode";
+		qcom,mdss-dsi-lp-mode-on-command = [
+			/* leave HBM (0x53 0x20), enter_idle_mode, enter_partial_mode, partial_rows(0..2559; NOT 1:1 with Windows), wrctrld(0x24) */
+			15 01 00 00 00 00 02 53 20
+			05 01 00 00 00 00 02 39 00
+			05 01 00 00 00 00 02 12 00
+			39 01 00 00 00 00 05 30 00 00 09 FF
+			15 01 00 00 00 00 02 53 24
+			];
+		qcom,mdss-dsi-lp-mode-on-command-state = "dsi_hs_mode";
+		qcom,mdss-dsi-lp-mode-off-command = [
+			/* wrctrld(0x20) + 5ms wait, enter_normal_mode, exit_idle_mode */
+			15 01 00 00 05 00 02 53 20
+			05 01 00 00 00 00 02 13 00
+			05 01 00 00 00 00 02 38 00
+			];
+		qcom,mdss-dsi-lp-mode-off-command-state = "dsi_hs_mode";
 		qcom,mdss-pan-physical-width-dimension = <65>;
 		qcom,mdss-pan-physical-height-dimension = <115>;
 	};
@@ -189,6 +205,22 @@
        		00 24 0A 0A 26 25 09
 			];
 		qcom,mdss-dsi-off-command-state = "dsi_hs_mode";
+		qcom,mdss-dsi-lp-mode-on-command = [
+			/* leave HBM (0x53 0x20), enter_idle_mode, enter_partial_mode, partial_rows(0..2559; NOT 1:1 with Windows), wrctrld(0x24) */
+			15 01 00 00 00 00 02 53 20
+			05 01 00 00 00 00 02 39 00
+			05 01 00 00 00 00 02 12 00
+			39 01 00 00 00 00 05 30 00 00 09 FF
+			15 01 00 00 00 00 02 53 24
+			];
+		qcom,mdss-dsi-lp-mode-on-command-state = "dsi_hs_mode";
+		qcom,mdss-dsi-lp-mode-off-command = [
+			/* wrctrld(0x20) + 5ms wait, enter_normal_mode, exit_idle_mode */
+			15 01 00 00 05 00 02 53 20
+			05 01 00 00 00 00 02 13 00
+			05 01 00 00 00 00 02 38 00
+			];
+		qcom,mdss-dsi-lp-mode-off-command-state = "dsi_hs_mode";
 		qcom,mdss-pan-physical-width-dimension = <65>;
 		qcom,mdss-pan-physical-height-dimension = <115>;
 	};

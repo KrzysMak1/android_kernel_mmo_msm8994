@@ -523,6 +523,7 @@ struct mdss_panel_timing {
 struct mdss_panel_data {
 	struct mdss_panel_info panel_info;
 	void (*set_backlight) (struct mdss_panel_data *pdata, u32 bl_level);
+	bool (*lp_mode_ready) (struct mdss_panel_data *pdata);
 	unsigned char *mmss_cc_base;
 
 	/**

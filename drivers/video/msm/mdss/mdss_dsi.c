@@ -870,8 +870,21 @@ static int mdss_dsi_unblank(struct mdss_panel_data *pdata)
 
 	if (pdata->panel_info.blank_state == MDSS_PANEL_BLANK_LOW_POWER) {
 		pr_debug("%s: dsi_unblank with panel always on\n", __func__);
-		if (ctrl_pdata->low_power_config)
+		if (ctrl_pdata->low_power_config) {
 			ret = ctrl_pdata->low_power_config(pdata, false);
+			if (ret) {
+				struct mdss_dsi_ctrl_pdata *sctrl;
+
+				pr_err("%s: LP exit failed (%d), requesting full off/on recovery\n",
+					__func__, ret);
+				ctrl_pdata->ctrl_state &= ~CTRL_STATE_PANEL_INIT;
+				if (mdss_dsi_sync_wait_enable(ctrl_pdata)) {
+					sctrl = mdss_dsi_get_other_ctrl(ctrl_pdata);
+					if (sctrl)
+						sctrl->ctrl_state &= ~CTRL_STATE_PANEL_INIT;
+				}
+			}
+		}
 		goto error;
 	}
 
@@ -923,9 +936,17 @@ static int mdss_dsi_blank(struct mdss_panel_data *pdata, int power_state)
 
 	if (mdss_panel_is_power_on_lp(power_state)) {
 		pr_debug("%s: low power state requested\n", __func__);
-		if (ctrl_pdata->low_power_config)
+		if (ctrl_pdata->low_power_config) {
 			ret = ctrl_pdata->low_power_config(pdata, true);
+			if (ret)
+				pr_err("%s: LP entry failed (%d), aborting LP transition\n",
+					__func__, ret);
+		}
 		goto error;
+	} else if (pdata->panel_info.blank_state == MDSS_PANEL_BLANK_LOW_POWER &&
+			ctrl_pdata->low_power_config && ctrl_pdata->lp_cmds_sent) {
+		/* Leave panel idle/partial cleanly before normal off */
+		ctrl_pdata->low_power_config(pdata, false);
 	}
 
 	if (pdata->panel_info.type == MIPI_VIDEO_PANEL &&

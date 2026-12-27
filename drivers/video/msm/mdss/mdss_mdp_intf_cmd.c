@@ -821,22 +821,38 @@ static int mdss_mdp_cmd_panel_on(struct mdss_mdp_ctl *ctl,
 		sctx = (struct mdss_mdp_cmd_ctx *) sctl->intf_ctx[MASTER_CTX];
 
 	if (!__mdss_mdp_cmd_is_panel_power_on_interactive(ctx)) {
+		int err = 0;
+
 		if (ctl->pending_mode_switch != SWITCH_RESOLUTION) {
 			rc = mdss_mdp_ctl_intf_event(ctl,
 					MDSS_EVENT_LINK_READY, NULL);
 			WARN(rc, "intf %d link ready error (%d)\n",
 					ctl->intf_num, rc);
+			if (!err && rc)
+				err = rc;
 
 			rc = mdss_mdp_ctl_intf_event(ctl,
 					MDSS_EVENT_UNBLANK, NULL);
 			WARN(rc, "intf %d unblank error (%d)\n",
 					ctl->intf_num, rc);
+			if (!err && rc)
+				err = rc;
 
 			rc = mdss_mdp_ctl_intf_event(ctl,
 					MDSS_EVENT_PANEL_ON, NULL);
 			WARN(rc, "intf %d panel on error (%d)\n",
 					ctl->intf_num, rc);
+			if (!err && rc)
+				err = rc;
 
+			/*
+			 * Only a failed low power exit is reported: it runs
+			 * from FBIOBLANK, so the caller can recover. From off
+			 * the panel is turned on by the first kickoff, and
+			 * leaving the state at off would skip the next stop.
+			 */
+			if (err && !__mdss_mdp_cmd_is_panel_power_off(ctx))
+				return err;
 		}
 
 		rc = mdss_mdp_tearcheck_enable(ctl, true);
@@ -1269,13 +1285,13 @@ int mdss_mdp_cmd_stop(struct mdss_mdp_ctl *ctl, int panel_power_state)
 			turn_off_clocks = true;
 		} else {
 			/*
-			 * Transition from ultra low power to low power does
-			 * not require any special handling. Just rest the
-			 * intf_stopped flag so that the clocks would
-			 * get turned on when the first update comes.
+			 * Transition from ultra low power to low power:
+			 * reset intf_stopped and re-enable tearcheck in case
+			 * MDSS did not power collapse while in LP2.
 			 */
 			pr_debug("%s: reset intf_stopped flag.\n", __func__);
 			ctx->intf_stopped = 0;
+			mdss_mdp_cmd_restore(ctl);
 			goto end;
 		}
 	}
@@ -1305,14 +1321,21 @@ int mdss_mdp_cmd_stop(struct mdss_mdp_ctl *ctl, int panel_power_state)
 
 panel_events:
 	if ((ctl->num == 0) && send_panel_events) {
+		int off_rc;
+
 		pr_debug("%s: send panel events\n", __func__);
 		ret = mdss_mdp_ctl_intf_event(ctl, MDSS_EVENT_BLANK,
 				(void *) (long int) panel_power_state);
 		WARN(ret, "intf %d unblank error (%d)\n", ctl->intf_num, ret);
+		if (ret && mdss_panel_is_power_on_lp(panel_power_state))
+			goto end;
 
-		ret = mdss_mdp_ctl_intf_event(ctl, MDSS_EVENT_PANEL_OFF,
+		off_rc = mdss_mdp_ctl_intf_event(ctl, MDSS_EVENT_PANEL_OFF,
 				(void *) (long int) panel_power_state);
-		WARN(ret, "intf %d unblank error (%d)\n", ctl->intf_num, ret);
+		WARN(off_rc, "intf %d unblank error (%d)\n",
+				ctl->intf_num, off_rc);
+		if (!ret)
+			ret = off_rc;
 	}
 
 

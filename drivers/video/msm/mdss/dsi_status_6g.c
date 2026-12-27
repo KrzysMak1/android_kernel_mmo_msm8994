@@ -93,6 +93,12 @@ void mdss_check_dsi_ctrl_status(struct work_struct *work, uint32_t interval)
 		return;
 	}
 
+	if (mdss_panel_is_power_on_lp(pstatus_data->mfd->panel_power_state)) {
+		pr_debug("%s: panel in low power mode, skipping ESD check\n",
+			__func__);
+		return;
+	}
+
 	if (!pdata->panel_info.esd_rdy) {
 		pr_warn("%s: unblank not complete, reschedule check status\n",
 			__func__);
@@ -131,6 +137,8 @@ void mdss_check_dsi_ctrl_status(struct work_struct *work, uint32_t interval)
 		mutex_lock(&mdp5_data->ov_lock);
 
 	if (mdss_panel_is_power_off(pstatus_data->mfd->panel_power_state) ||
+			mdss_panel_is_power_on_lp(
+				pstatus_data->mfd->panel_power_state) ||
 			pstatus_data->mfd->shutdown_pending) {
 		if (mipi->mode == DSI_CMD_MODE)
 			mutex_unlock(&mdp5_data->ov_lock);

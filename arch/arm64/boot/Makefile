@@ -52,6 +52,14 @@ $(TALKMAN_USBC_DTB): $(firstword $(DTB_OBJS)) $(TALKMAN_COMPAT_DIR)/make-talkman
 	python3 $(TALKMAN_COMPAT_DIR)/make-talkman-usbc-dtb.py $(objtree)/scripts/dtc/dtc $< $@
 DTB_OBJS := $(TALKMAN_USBC_DTB) $(TALKMAN_COMPAT_DIR)/cityman-preserved.dtb
 endif
+# Talkman Glance variant: opt-in Duke panel LP1/LP2 DCS command sets
+# (off by default; kernel also gates execution on mdss_dsi_panel.lp_mode_enable=1).
+ifeq ($(TALKMAN_GLANCE),1)
+TALKMAN_GLANCE_DTB := $(obj)/talkman-glance.dtb
+$(TALKMAN_GLANCE_DTB): $(firstword $(DTB_OBJS)) $(TALKMAN_COMPAT_DIR)/make-talkman-glance-dtb.py FORCE
+	python3 $(TALKMAN_COMPAT_DIR)/make-talkman-glance-dtb.py $(objtree)/scripts/dtc/dtc $< $@
+DTB_OBJS := $(TALKMAN_GLANCE_DTB) $(TALKMAN_COMPAT_DIR)/cityman-preserved.dtb
+endif
 quiet_cmd_talkman_compat = CAT     $@
       cmd_talkman_compat = (cd $(TALKMAN_COMPAT_DIR) && sha256sum -c SHA256SUMS) && cat $(obj)/Image.gz $(DTB_OBJS) > $@
 endif

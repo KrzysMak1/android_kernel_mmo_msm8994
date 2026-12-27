@@ -485,6 +485,18 @@ static ssize_t mdss_mdp_show_blank_event(struct device *dev,
 	return ret;
 }
 
+static ssize_t mdss_fb_show_lp_mode_supported(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct fb_info *fbi = dev_get_drvdata(dev);
+	struct msm_fb_data_type *mfd = (struct msm_fb_data_type *)fbi->par;
+	struct mdss_panel_data *pdata = dev_get_platdata(&mfd->pdev->dev);
+	bool ready = (pdata && pdata->lp_mode_ready) ?
+		pdata->lp_mode_ready(pdata) : false;
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", ready ? 1 : 0);
+}
+
 static void __mdss_fb_idle_notify_work(struct work_struct *work)
 {
 	struct delayed_work *dw = to_delayed_work(work);
@@ -753,6 +765,8 @@ static DEVICE_ATTR(msm_fb_type, S_IRUGO, mdss_fb_get_type, NULL);
 static DEVICE_ATTR(msm_fb_split, S_IRUGO | S_IWUSR, mdss_fb_show_split,
 					mdss_fb_store_split);
 static DEVICE_ATTR(show_blank_event, S_IRUGO, mdss_mdp_show_blank_event, NULL);
+static DEVICE_ATTR(lp_mode_supported, S_IRUGO,
+	mdss_fb_show_lp_mode_supported, NULL);
 static DEVICE_ATTR(idle_time, S_IRUGO | S_IWUSR | S_IWGRP,
 	mdss_fb_get_idle_time, mdss_fb_set_idle_time);
 static DEVICE_ATTR(idle_notify, S_IRUGO, mdss_fb_get_idle_notify, NULL);
@@ -769,6 +783,7 @@ static struct attribute *mdss_fb_attrs[] = {
 	&dev_attr_msm_fb_type.attr,
 	&dev_attr_msm_fb_split.attr,
 	&dev_attr_show_blank_event.attr,
+	&dev_attr_lp_mode_supported.attr,
 	&dev_attr_idle_time.attr,
 	&dev_attr_idle_notify.attr,
 	&dev_attr_msm_fb_panel_info.attr,
@@ -1648,6 +1663,12 @@ static int mdss_fb_blank_sub(int blank_mode, struct fb_info *info,
 	case FB_BLANK_UNBLANK:
 		pr_debug("unblank called. cur pwr state=%d\n", cur_power_state);
 		ret = mdss_fb_blank_unblank(mfd);
+		if (ret && mdss_panel_is_power_on_lp(cur_power_state)) {
+			pr_warn("mdss_fb: LP unblank failed (%d), falling back to off/on\n",
+				ret);
+			mdss_fb_blank_blank(mfd, MDSS_PANEL_POWER_OFF);
+			ret = mdss_fb_blank_unblank(mfd);
+		}
 		break;
 	case BLANK_FLAG_ULP:
 		req_power_state = MDSS_PANEL_POWER_LP2;
@@ -1658,6 +1679,14 @@ static int mdss_fb_blank_sub(int blank_mode, struct fb_info *info,
 		}
 
 		ret = mdss_fb_blank_blank(mfd, req_power_state);
+		if (ret) {
+			int lp_err = ret;
+
+			pr_warn("mdss_fb: LP2 entry failed (%d), falling back to power off\n",
+				lp_err);
+			mdss_fb_blank_blank(mfd, MDSS_PANEL_POWER_OFF);
+			ret = lp_err;
+		}
 		break;
 	case BLANK_FLAG_LP:
 		req_power_state = MDSS_PANEL_POWER_LP1;
@@ -1675,6 +1704,14 @@ static int mdss_fb_blank_sub(int blank_mode, struct fb_info *info,
 		}
 
 		ret = mdss_fb_blank_blank(mfd, req_power_state);
+		if (ret) {
+			int lp_err = ret;
+
+			pr_warn("mdss_fb: LP1 entry failed (%d), falling back to power off\n",
+				lp_err);
+			mdss_fb_blank_blank(mfd, MDSS_PANEL_POWER_OFF);
+			ret = lp_err;
+		}
 		break;
 	case FB_BLANK_HSYNC_SUSPEND:
 	case FB_BLANK_POWERDOWN:

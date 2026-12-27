@@ -31,6 +31,11 @@
 
 DEFINE_LED_TRIGGER(bl_led_trigger);
 
+static bool lp_mode_enable;
+module_param(lp_mode_enable, bool, 0644);
+MODULE_PARM_DESC(lp_mode_enable,
+	"Enable opt-in panel low-power (doze/AOD) DCS commands (default: 0)");
+
 void mdss_dsi_panel_pwm_cfg(struct mdss_dsi_ctrl_pdata *ctrl)
 {
 	if (ctrl->pwm_pmi)
@@ -141,16 +146,17 @@ u32 mdss_dsi_panel_cmd_read(struct mdss_dsi_ctrl_pdata *ctrl, char cmd0,
 	return 0;
 }
 
-static void mdss_dsi_panel_cmds_send(struct mdss_dsi_ctrl_pdata *ctrl,
+static int mdss_dsi_panel_cmds_send_ret(struct mdss_dsi_ctrl_pdata *ctrl,
 			struct dsi_panel_cmds *pcmds, u32 flags)
 {
 	struct dcs_cmd_req cmdreq;
 	struct mdss_panel_info *pinfo;
+	int rc;
 
 	pinfo = &(ctrl->panel_data.panel_info);
 	if (pinfo->dcs_cmd_by_left) {
 		if (ctrl->ndx != DSI_CTRL_LEFT)
-			return;
+			return 0;
 	}
 
 	memset(&cmdreq, 0, sizeof(cmdreq));
@@ -167,7 +173,25 @@ static void mdss_dsi_panel_cmds_send(struct mdss_dsi_ctrl_pdata *ctrl,
 	cmdreq.rlen = 0;
 	cmdreq.cb = NULL;
 
-	mdss_dsi_cmdlist_put(ctrl, &cmdreq);
+	rc = mdss_dsi_cmdlist_put(ctrl, &cmdreq);
+	if (rc < 0)
+		return rc;
+	/*
+	 * mdss_dsi_cmds2buf_tx() returns 0 on DMA/add failure, whereas a
+	 * sync-wait non-trigger link legitimately returns 0 because the
+	 * trigger link broadcasts the command to both links.
+	 */
+	if (rc == 0 && pcmds->cmd_cnt > 0 &&
+			!(mdss_dsi_sync_wait_enable(ctrl) &&
+			  !mdss_dsi_sync_wait_trigger(ctrl)))
+		return -EIO;
+	return 0;
+}
+
+static void mdss_dsi_panel_cmds_send(struct mdss_dsi_ctrl_pdata *ctrl,
+			struct dsi_panel_cmds *pcmds, u32 flags)
+{
+	mdss_dsi_panel_cmds_send_ret(ctrl, pcmds, flags);
 }
 
 static char led_pwm1[2] = {0x51, 0x0};	/* DTYPE_DCS_WRITE1 */
@@ -662,6 +686,7 @@ static int mdss_dsi_panel_on(struct mdss_panel_data *pdata)
 		mdss_dsi_panel_cmds_send(ctrl, on_cmds, CMD_REQ_COMMIT);
 
 end:
+	ctrl->lp_cmds_sent = false;
 	pinfo->blank_state = MDSS_PANEL_BLANK_UNBLANK;
 	pr_debug("%s:-\n", __func__);
 	return 0;
@@ -692,9 +717,43 @@ static int mdss_dsi_panel_off(struct mdss_panel_data *pdata)
 		mdss_dsi_panel_cmds_send(ctrl, &ctrl->off_cmds, CMD_REQ_COMMIT);
 
 end:
+	ctrl->lp_cmds_sent = false;
 	pinfo->blank_state = MDSS_PANEL_BLANK_BLANK;
 	pr_debug("%s:-\n", __func__);
 	return 0;
+}
+
+static bool mdss_dsi_panel_lp_cmds_valid(struct mdss_dsi_ctrl_pdata *ctrl)
+{
+	if (!ctrl)
+		return false;
+	return ctrl->lp_on_cmds.cmd_cnt > 0 && ctrl->lp_off_cmds.cmd_cnt > 0;
+}
+
+static bool mdss_dsi_panel_lp_mode_ready(struct mdss_panel_data *pdata)
+{
+	struct mdss_dsi_ctrl_pdata *ctrl;
+	struct mdss_dsi_ctrl_pdata *sctrl;
+	struct mdss_panel_info *pinfo;
+
+	if (!lp_mode_enable || !pdata)
+		return false;
+
+	pinfo = &pdata->panel_info;
+	if (pinfo->type != MIPI_CMD_PANEL)
+		return false;
+
+	ctrl = container_of(pdata, struct mdss_dsi_ctrl_pdata, panel_data);
+	if (!mdss_dsi_panel_lp_cmds_valid(ctrl))
+		return false;
+
+	if (!pinfo->dcs_cmd_by_left && mdss_dsi_sync_wait_enable(ctrl)) {
+		sctrl = mdss_dsi_get_other_ctrl(ctrl);
+		if (!mdss_dsi_panel_lp_cmds_valid(sctrl))
+			return false;
+	}
+
+	return true;
 }
 
 static int mdss_dsi_panel_low_power_config(struct mdss_panel_data *pdata,
@@ -702,6 +761,7 @@ static int mdss_dsi_panel_low_power_config(struct mdss_panel_data *pdata,
 {
 	struct mdss_dsi_ctrl_pdata *ctrl = NULL;
 	struct mdss_panel_info *pinfo;
+	int rc = 0;
 
 	if (pdata == NULL) {
 		pr_err("%s: Invalid input data\n", __func__);
@@ -712,14 +772,61 @@ static int mdss_dsi_panel_low_power_config(struct mdss_panel_data *pdata,
 	ctrl = container_of(pdata, struct mdss_dsi_ctrl_pdata,
 				panel_data);
 
-	pr_debug("%s: ctrl=%pK ndx=%d enable=%d\n", __func__, ctrl, ctrl->ndx,
-		enable);
+	pr_debug("%s: ctrl=%pK ndx=%d enable=%d lp_en=%d sent=%d\n",
+		__func__, ctrl, ctrl->ndx, enable,
+		lp_mode_enable, ctrl->lp_cmds_sent);
 
-	/* Any panel specific low power commands/config */
-	if (enable)
+	if (enable) {
+		if (mdss_dsi_panel_lp_mode_ready(pdata) && !ctrl->lp_cmds_sent) {
+			rc = mdss_dsi_panel_cmds_send_ret(ctrl,
+				&ctrl->lp_on_cmds, CMD_REQ_COMMIT);
+			if (rc) {
+				struct mdss_dsi_ctrl_pdata *sctrl;
+
+				pr_err("%s: ndx=%d lp_on_cmds failed (%d)\n",
+					__func__, ctrl->ndx, rc);
+				ctrl->lp_cmds_sent = false;
+				if (!pinfo->dcs_cmd_by_left &&
+						mdss_dsi_sync_wait_enable(ctrl)) {
+					sctrl = mdss_dsi_get_other_ctrl(ctrl);
+					if (sctrl) {
+						sctrl->lp_cmds_sent = false;
+						sctrl->panel_data.panel_info.blank_state =
+							MDSS_PANEL_BLANK_UNBLANK;
+					}
+				}
+				return rc;
+			}
+			ctrl->lp_cmds_sent = true;
+		}
 		pinfo->blank_state = MDSS_PANEL_BLANK_LOW_POWER;
-	else
+	} else {
+		if (ctrl->lp_cmds_sent) {
+			ctrl->lp_cmds_sent = false;
+			if (ctrl->lp_off_cmds.cmd_cnt) {
+				rc = mdss_dsi_panel_cmds_send_ret(ctrl,
+					&ctrl->lp_off_cmds, CMD_REQ_COMMIT);
+				if (rc) {
+					struct mdss_dsi_ctrl_pdata *sctrl;
+
+					pr_err("%s: ndx=%d lp_off_cmds failed (%d)\n",
+						__func__, ctrl->ndx, rc);
+					pinfo->blank_state = MDSS_PANEL_BLANK_BLANK;
+					if (!pinfo->dcs_cmd_by_left &&
+							mdss_dsi_sync_wait_enable(ctrl)) {
+						sctrl = mdss_dsi_get_other_ctrl(ctrl);
+						if (sctrl) {
+							sctrl->lp_cmds_sent = false;
+							sctrl->panel_data.panel_info.blank_state =
+								MDSS_PANEL_BLANK_BLANK;
+						}
+					}
+					return rc;
+				}
+			}
+		}
 		pinfo->blank_state = MDSS_PANEL_BLANK_UNBLANK;
+	}
 
 	pr_debug("%s:-\n", __func__);
 	return 0;
@@ -1954,6 +2061,20 @@ static int mdss_panel_parse_dt(struct device_node *np,
 	mdss_dsi_parse_dcs_cmds(np, &ctrl_pdata->off_cmds,
 		"qcom,mdss-dsi-off-command", "qcom,mdss-dsi-off-command-state");
 
+	mdss_dsi_parse_dcs_cmds(np, &ctrl_pdata->lp_on_cmds,
+		"qcom,mdss-dsi-lp-mode-on-command",
+		"qcom,mdss-dsi-lp-mode-on-command-state");
+	mdss_dsi_parse_dcs_cmds(np, &ctrl_pdata->lp_off_cmds,
+		"qcom,mdss-dsi-lp-mode-off-command",
+		"qcom,mdss-dsi-lp-mode-off-command-state");
+	if ((ctrl_pdata->lp_on_cmds.cmd_cnt > 0) !=
+			(ctrl_pdata->lp_off_cmds.cmd_cnt > 0)) {
+		pr_warn("%s: incomplete LP command pair in DT; disabling LP cmds\n",
+			__func__);
+		ctrl_pdata->lp_on_cmds.cmd_cnt = 0;
+		ctrl_pdata->lp_off_cmds.cmd_cnt = 0;
+	}
+
 	pinfo->mipi.force_clk_lane_hs = of_property_read_bool(np,
 		"qcom,mdss-dsi-force-clock-lane-hs");
 
@@ -2015,7 +2136,9 @@ int mdss_dsi_panel_init(struct device_node *node,
 
 	ctrl_pdata->on = mdss_dsi_panel_on;
 	ctrl_pdata->off = mdss_dsi_panel_off;
+	ctrl_pdata->lp_cmds_sent = false;
 	ctrl_pdata->low_power_config = mdss_dsi_panel_low_power_config;
+	ctrl_pdata->panel_data.lp_mode_ready = mdss_dsi_panel_lp_mode_ready;
 	ctrl_pdata->panel_data.set_backlight = mdss_dsi_panel_bl_ctrl;
 	ctrl_pdata->switch_mode = mdss_dsi_panel_switch_mode;
 
