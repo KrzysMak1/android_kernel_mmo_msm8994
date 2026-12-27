@@ -1803,11 +1803,13 @@ static void __validate_and_set_roi(struct msm_fb_data_type *mfd,
 	bool skip_partial_update = true;
 
 	/*
-	 * Talkman: after a PCC change the panel's frame memory outside the
-	 * next partial ROI still holds pixels processed with the old PCC.
-	 * Send one full frame so the whole screen uses the new colours.
+	 * Talkman: after a PCC/PA/AD change the panel's frame memory outside
+	 * the next partial ROI still holds pixels processed with the old state.
+	 * NOT 1:1 with Windows: while Apical AD is running, force full-frame
+	 * updates so sub-ROI never mismatches AD_FRAME_SIZE; when AD is off,
+	 * partial update is unchanged.
 	 */
-	if (mdp5_data->talkman_pcc_full_frame) {
+	if (mdp5_data->talkman_pcc_full_frame || mdp5_data->talkman_ad_active) {
 		mdp5_data->talkman_pcc_full_frame = false;
 		goto set_roi;
 	}
@@ -2995,6 +2997,17 @@ static bool talkman_pcc_twos = true;
 #define TALKMAN_PP_PCC		BIT(0)
 #define TALKMAN_PP_IGC		BIT(1)
 #define TALKMAN_PP_PGC		BIT(2)
+#define TALKMAN_PP_PA		BIT(3)
+#define TALKMAN_PP_AD		BIT(4)
+#define TALKMAN_PA_V2_ALLOWED_FLAGS \
+	(MDP_PP_OPS_WRITE | MDP_PP_OPS_ENABLE | MDP_PP_OPS_DISABLE | \
+	 MDP_PP_PA_HUE_ENABLE | MDP_PP_PA_SAT_ENABLE | \
+	 MDP_PP_PA_VAL_ENABLE | MDP_PP_PA_CONT_ENABLE | \
+	 MDP_PP_PA_HUE_MASK | MDP_PP_PA_SAT_MASK | \
+	 MDP_PP_PA_VAL_MASK | MDP_PP_PA_CONT_MASK)
+#define TALKMAN_AD_CFG_ALLOWED_OPS \
+	(MDP_PP_OPS_ENABLE | MDP_PP_OPS_DISABLE | \
+	 MDP_PP_AD_INIT | MDP_PP_AD_CFG)
 static u32 talkman_pp_owned;
 
 static u32 talkman_pcc_encode(s64 v)
@@ -3171,9 +3184,21 @@ static ssize_t talkman_pcc_format_store(struct device *dev,
 static ssize_t talkman_pp_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
+	struct fb_info *fbi = dev_get_drvdata(dev);
+	struct msm_fb_data_type *mfd = fbi ? fbi->par : NULL;
+	struct mdss_overlay_private *mdp5_data = mfd ? mfd_to_mdp5_data(mfd)
+						     : NULL;
 	ssize_t n;
 
 	mutex_lock(&talkman_pcc_lock);
+	if (mdp5_data && !mdp5_data->talkman_ad_active &&
+			(talkman_pp_owned & TALKMAN_PP_AD)) {
+		/* Sync if AD fault watchdog switched hardware off. */
+		struct mdss_data_type *mdata = mfd_to_mdata(mfd);
+		if (mdata && mdata->nad_cfgs && mdata->ad_cfgs &&
+				mdata->ad_cfgs[0].talkman_fault)
+			talkman_pp_owned &= ~TALKMAN_PP_AD;
+	}
 	n = scnprintf(buf, PAGE_SIZE, "1 %u\n", talkman_pp_owned);
 	mutex_unlock(&talkman_pcc_lock);
 	return n;
@@ -3916,10 +3941,10 @@ static int mdss_mdp_pp_is_disable_op(struct msmfb_mdp_pp *pp)
 }
 
 /*
- * PCC, input LUT and DSPP gamma writes on the primary display: the operations
- * of the colour pipeline. They work with partial update because every one of
- * them makes the next frame a full one. Returns the TALKMAN_PP_* bit and the
- * ops of the request, or 0 for everything else.
+ * PCC, input LUT, DSPP gamma and global PA_V2 writes on the primary display:
+ * the operations of the colour pipeline. They work with partial update because
+ * every one of them makes the next frame a full one. Returns the TALKMAN_PP_*
+ * bit and the ops of the request, or 0 for everything else.
  */
 static u32 talkman_pp_op(struct msm_fb_data_type *mfd,
 		struct msmfb_mdp_pp *pp, u32 *ops)
@@ -3939,6 +3964,40 @@ static u32 talkman_pp_op(struct msm_fb_data_type *mfd,
 		block = lut->data.pgc_lut_data.block;
 		*ops = lut->data.pgc_lut_data.flags;
 		bit = TALKMAN_PP_PGC;
+	} else if (pp->op == mdp_op_pa_v2_cfg) {
+		u32 flags = pp->data.pa_v2_cfg_data.pa_v2_data.flags;
+
+		if (!(flags & MDP_PP_OPS_WRITE) ||
+				(flags & ~TALKMAN_PA_V2_ALLOWED_FLAGS) ||
+				!!(flags & MDP_PP_OPS_ENABLE) ==
+				!!(flags & MDP_PP_OPS_DISABLE))
+			return 0;
+		block = pp->data.pa_v2_cfg_data.block;
+		*ops = flags;
+		bit = TALKMAN_PP_PA;
+	} else if (pp->op == mdp_op_ad_cfg) {
+		u32 ops_in = pp->data.ad_init_cfg.ops;
+
+		if (mfd->index || (ops_in & ~TALKMAN_AD_CFG_ALLOWED_OPS) ||
+				!(ops_in & (MDP_PP_OPS_ENABLE |
+					    MDP_PP_OPS_DISABLE)) ||
+				((ops_in & MDP_PP_OPS_ENABLE) &&
+				 (ops_in & MDP_PP_OPS_DISABLE)))
+			return 0;
+		if ((ops_in & MDP_PP_AD_CFG) &&
+				(pp->data.ad_init_cfg.params.cfg.mode !=
+					MDSS_AD_MODE_AUTO_STR ||
+				 pp->data.ad_init_cfg.params.cfg.bl_ctrl_mode !=
+					MDSS_AD_BL_CTRL_MODE_DIS))
+			return 0;
+		*ops = ops_in;
+		return TALKMAN_PP_AD;
+	} else if (pp->op == mdp_op_ad_input) {
+		if (mfd->index ||
+				pp->data.ad_input.mode != MDSS_AD_MODE_AUTO_STR)
+			return 0;
+		*ops = 0;
+		return TALKMAN_PP_AD;
 	} else {
 		return 0;
 	}
@@ -4054,7 +4113,8 @@ static int mdss_mdp_pp_ioctl(struct msm_fb_data_type *mfd,
 		ret = mdss_mdp_ad_config(mfd, &mdp_pp.data.ad_init_cfg);
 		break;
 	case mdp_op_ad_input:
-		ret = mdss_mdp_ad_input(mfd, &mdp_pp.data.ad_input, 1);
+		ret = mdss_mdp_ad_input(mfd, &mdp_pp.data.ad_input,
+					talkman ? 0 : 1);
 		if (ret > 0) {
 			ret = 0;
 			copyback = 1;
@@ -4095,6 +4155,9 @@ static int mdss_mdp_pp_ioctl(struct msm_fb_data_type *mfd,
 			 * After the new values: a frame already being set up
 			 * must not use up the request before they are there.
 			 */
+			mdp5_data->talkman_pcc_full_frame = true;
+		} else if (talkman == TALKMAN_PP_AD && ret == -EIO) {
+			talkman_pp_owned &= ~TALKMAN_PP_AD;
 			mdp5_data->talkman_pcc_full_frame = true;
 		}
 		mutex_unlock(&talkman_pcc_lock);

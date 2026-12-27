@@ -440,6 +440,10 @@ struct mdss_ad_info {
 	uint32_t bl_lin[AD_BL_LIN_LEN];
 	uint32_t bl_lin_inv[AD_BL_LIN_LEN];
 	uint32_t bl_att_lut[AD_BL_ATT_LUT_LEN];
+	/* Talkman: AD fault/underrun rollback and non-modifying backlight guard */
+	u32 talkman_underrun_base;
+	bool talkman_fault;
+	bool talkman_no_bl_mod;
 };
 
 struct pp_sts_type {
@@ -574,6 +578,8 @@ struct mdss_overlay_private {
 	int dyn_pu_state;
 	/* Talkman: send one full frame after a PCC change (partial update). */
 	bool talkman_pcc_full_frame;
+	/* Talkman: true while Apical AD is active (disables partial ROI mismatch). */
+	bool talkman_ad_active;
 
 	bool handoff;
 	u32 splash_mem_addr;

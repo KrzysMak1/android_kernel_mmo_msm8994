@@ -297,6 +297,7 @@ static int mdss_mdp_hscl_filter[] = {
 
 #define PP_AD_STS_IS_DIRTY(sts) (((sts) & PP_AD_STS_DIRTY_INIT) ||\
 					((sts) & PP_AD_STS_DIRTY_CFG))
+#define MDSS_PP_AD_BYPASS_DEF 0x101
 
 /* Bits 0 and 1 */
 #define MDSS_AD_INPUT_AMBIENT	(0x03)
@@ -433,6 +434,13 @@ static int pp_ad_setup_hw_nums(struct msm_fb_data_type *mfd,
 						struct mdss_ad_info *ad);
 static void pp_ad_bypass_config(struct mdss_ad_info *ad,
 				struct mdss_mdp_ctl *ctl, u32 num, u32 *opmode);
+/*
+ * NOT 1:1 with Windows: Linux MDSS safety watchdog — trips AD back to bypass
+ * on AD_CALC_DONE timeout (10 ms) or rising ctl->underrun_cnt.
+ */
+static void pp_ad_trip_fault_locked(struct mdss_ad_info *ad,
+		struct mdss_mdp_ctl *ctl, struct mdss_data_type *mdata,
+		bool clk_on, const char *reason);
 static int mdss_mdp_ad_setup(struct msm_fb_data_type *mfd);
 static void pp_ad_cfg_lut(char __iomem *addr, u32 *data);
 static int pp_ad_attenuate_bl(struct mdss_ad_info *ad, u32 bl, u32 *bl_out);
@@ -1798,17 +1806,27 @@ static int pp_dspp_setup(u32 disp_num, struct mdss_mdp_mixer *mixer)
 opmode_config:
 	pp_dspp_opmode_config(ctl, dspp_num, pp_sts, mdata->mdp_rev, &opmode);
 
-	if (ad_hw) {
+	if (ad_hw && ad_flags) {
 		mutex_lock(&ad->lock);
 		ad_flags = ad->reg_sts;
-		if (ad_flags & PP_AD_STS_DIRTY_DATA)
-			pp_ad_input_write(ad_hw, ad);
-		if (ad_flags & PP_AD_STS_DIRTY_INIT)
-			pp_ad_init_write(ad_hw, ad, ctl);
-		if (ad_flags & PP_AD_STS_DIRTY_CFG)
-			pp_ad_cfg_write(ad_hw, ad);
-		pp_ad_bypass_config(ad, ctl, ad_hw->num, &ad_bypass);
-		writel_relaxed(ad_bypass, ad_hw->base);
+		if (ad_flags) {
+			bool cfg_buf = !!(ad_flags &
+				(PP_AD_STS_DIRTY_INIT | PP_AD_STS_DIRTY_CFG));
+			if (cfg_buf)
+				writel_relaxed(1,
+					ad_hw->base + MDSS_MDP_REG_AD_CFG_BUF);
+			if (ad_flags & PP_AD_STS_DIRTY_INIT)
+				pp_ad_init_write(ad_hw, ad, ctl);
+			if (ad_flags & PP_AD_STS_DIRTY_CFG)
+				pp_ad_cfg_write(ad_hw, ad);
+			if (ad_flags & PP_AD_STS_DIRTY_DATA)
+				pp_ad_input_write(ad_hw, ad);
+			pp_ad_bypass_config(ad, ctl, ad_hw->num, &ad_bypass);
+			writel_relaxed(ad_bypass, ad_hw->base);
+			if (cfg_buf)
+				writel_relaxed(2,
+					ad_hw->base + MDSS_MDP_REG_AD_CFG_BUF);
+		}
 		mutex_unlock(&ad->lock);
 	}
 
@@ -1957,6 +1975,22 @@ exit:
  * Set dirty and write bits on features that were enabled so they will be
  * reconfigured
  */
+/*
+ * Talkman: AD_BL as Windows computes it for the Duke panel (oempanel.sys
+ * 0x403cec, ctx+0x2050): whole nits of 551 on a 16-bit scale, at least 0x1999.
+ * Full normal backlight is 300 nits. The bright modes (400/550 nits) are not
+ * known here; the change that adds them has to pass them in.
+ */
+static void pp_ad_set_bl_data(struct mdss_ad_info *ad, u32 bl, u32 bl_max)
+{
+	if (!ad->talkman_no_bl_mod) {
+		linear_map(bl, &ad->bl_data, bl_max, MDSS_MDP_AD_BL_SCALE);
+		return;
+	}
+	ad->bl_data = bl_max ? 300 * min(bl, bl_max) / bl_max : 0;
+	ad->bl_data = max_t(u32, ad->bl_data * 0xffff / 551, 0x1999);
+}
+
 int mdss_mdp_pp_resume(struct mdss_mdp_ctl *ctl, u32 dspp_num)
 {
 	u32 flags = 0, disp_num, bl, ret = 0;
@@ -2066,21 +2100,35 @@ int mdss_mdp_pp_resume(struct mdss_mdp_ctl *ctl, u32 dspp_num)
 		}
 
 		mutex_lock(&ad->lock);
-		bl = bl_mfd->ad_bl_level;
-		if (PP_AD_STATE_CFG & ad->state)
-			pp_ad_cfg_write(&mdata->ad_off[dspp_num], ad);
-		if (PP_AD_STATE_INIT & ad->state)
-			pp_ad_init_write(&mdata->ad_off[dspp_num], ad, ctl);
-		if ((PP_AD_STATE_DATA & ad->state) &&
-			(ad->sts & PP_STS_ENABLE)) {
-			ad->last_bl = bl;
-			linear_map(bl, &ad->bl_data,
-				bl_mfd->panel_info->bl_max,
-				MDSS_MDP_AD_BL_SCALE);
-			pp_ad_input_write(&mdata->ad_off[dspp_num], ad);
+		if ((ad->state & PP_AD_STATE_RUN) &&
+				(ad->sts & PP_STS_ENABLE) &&
+				!ad->talkman_fault) {
+			u32 ad_bypass = MDSS_PP_AD_BYPASS_DEF;
+
+			bl = bl_mfd->ad_bl_level ? bl_mfd->ad_bl_level :
+				bl_mfd->bl_level;
+			writel_relaxed(1, mdata->ad_off[dspp_num].base +
+				MDSS_MDP_REG_AD_CFG_BUF);
+			if (PP_AD_STATE_CFG & ad->state)
+				pp_ad_cfg_write(&mdata->ad_off[dspp_num], ad);
+			if (PP_AD_STATE_INIT & ad->state)
+				pp_ad_init_write(&mdata->ad_off[dspp_num],
+					ad, ctl);
+			if ((PP_AD_STATE_DATA & ad->state) &&
+				(ad->sts & PP_STS_ENABLE)) {
+				ad->last_bl = bl;
+				pp_ad_set_bl_data(ad, bl,
+					bl_mfd->panel_info->bl_max);
+				pp_ad_input_write(&mdata->ad_off[dspp_num], ad);
+			}
+			pp_ad_bypass_config(ad, ctl, dspp_num, &ad_bypass);
+			writel_relaxed(ad_bypass, mdata->ad_off[dspp_num].base);
+			writel_relaxed(2, mdata->ad_off[dspp_num].base +
+				MDSS_MDP_REG_AD_CFG_BUF);
+			ad->talkman_underrun_base = ctl->underrun_cnt;
+			if ((PP_AD_STATE_VSYNC & ad->state) && ad->calc_itr)
+				ctl->ops.add_vsync_handler(ctl, &ad->handle);
 		}
-		if ((PP_AD_STATE_VSYNC & ad->state) && ad->calc_itr)
-			ctl->ops.add_vsync_handler(ctl, &ad->handle);
 		mutex_unlock(&ad->lock);
 	}
 
@@ -2221,7 +2269,8 @@ static int pp_ad_calc_bl(struct msm_fb_data_type *mfd, int bl_in, int *bl_out,
 	}
 
 	mutex_lock(&ad->lock);
-	if (!mfd->ad_bl_level)
+	/* Talkman: AD may start later, so keep the level current while it is off. */
+	if (!mfd->ad_bl_level || !(ad->state & PP_AD_STATE_RUN))
 		mfd->ad_bl_level = bl_in;
 	if (!(ad->state & PP_AD_STATE_RUN)) {
 		pr_debug("AD is not running.\n");
@@ -2235,6 +2284,22 @@ static int pp_ad_calc_bl(struct msm_fb_data_type *mfd, int bl_in, int *bl_out,
 			(!ad->bl_mfd) ? NULL : ad->bl_mfd->panel_info);
 		mutex_unlock(&ad->lock);
 		return -EINVAL;
+	}
+
+	/*
+	 * Talkman: in AUTO_STR with bl_ctrl_mode disabled (Windows mode), AD
+	 * never modifies the panel backlight — pass bl_in through verbatim so
+	 * rounding can never raise backlight, while still notifying AD input.
+	 */
+	if (ad->talkman_no_bl_mod) {
+		*bl_out = bl_in;
+		if (bl_in != mfd->ad_bl_level) {
+			mfd->ad_bl_level = bl_in;
+			*bl_out_notify = true;
+			pp_ad_invalidate_input(mfd);
+		}
+		mutex_unlock(&ad->lock);
+		return 0;
 	}
 
 	ret = pp_ad_linearize_bl(ad, bl_in, &temp,
@@ -4547,6 +4612,12 @@ int mdss_mdp_ad_config(struct msm_fb_data_type *mfd,
 	}
 
 	mutex_lock(&ad->lock);
+	if ((init_cfg->ops & MDP_PP_OPS_ENABLE) &&
+			!(init_cfg->ops & MDP_PP_OPS_DISABLE) &&
+			ad->talkman_fault) {
+		ret = -EIO;
+		goto ad_config_exit;
+	}
 	if (init_cfg->ops & MDP_PP_AD_INIT) {
 		memcpy(&ad->init, &init_cfg->params.init,
 				sizeof(struct mdss_ad_init));
@@ -4589,9 +4660,18 @@ int mdss_mdp_ad_config(struct msm_fb_data_type *mfd,
 
 		ad->sts |= PP_AD_STS_DIRTY_INIT;
 	} else if (init_cfg->ops & MDP_PP_AD_CFG) {
+		if (init_cfg->params.cfg.mode == MDSS_AD_MODE_AUTO_BL) {
+			ret = -EINVAL;
+			goto ad_config_exit;
+		}
 		memcpy(&ad->cfg, &init_cfg->params.cfg,
 				sizeof(struct mdss_ad_cfg));
 		ad->cfg.backlight_scale = MDSS_MDP_AD_BL_SCALE;
+		ad->talkman_no_bl_mod =
+			(ad->cfg.mode == MDSS_AD_MODE_AUTO_STR &&
+			 ad->cfg.bl_ctrl_mode == MDSS_AD_BL_CTRL_MODE_DIS);
+		if (ad->talkman_no_bl_mod)
+			ad->cfg.backlight_scale = 0xffff;
 		ad->sts |= PP_AD_STS_DIRTY_CFG;
 	}
 
@@ -4612,7 +4692,21 @@ int mdss_mdp_ad_config(struct msm_fb_data_type *mfd,
 
 
 	if (!ret && (init_cfg->ops & MDP_PP_OPS_DISABLE)) {
+		struct mdss_overlay_private *mdp5_data =
+			mfd_to_mdp5_data(mfd);
+
 		ad->sts &= ~PP_STS_ENABLE;
+		if (!(ad->state & PP_AD_STATE_RUN)) {
+			ad->sts = 0;
+			ad->state = 0;
+			/* A bypass not written yet must still reach the hardware. */
+			ad->reg_sts &= PP_AD_STS_DIRTY_ENABLE;
+		}
+		ad->talkman_fault = false;
+		if (mdp5_data) {
+			mdp5_data->talkman_ad_active = false;
+			mdp5_data->talkman_pcc_full_frame = true;
+		}
 		mutex_unlock(&ad->lock);
 		cancel_work_sync(&ad->calc_work);
 		mutex_lock(&ad->lock);
@@ -4639,6 +4733,21 @@ int mdss_mdp_ad_input(struct msm_fb_data_type *mfd,
 		return ret;
 
 	mutex_lock(&ad->lock);
+	if (ad->talkman_fault) {
+		ret = -EIO;
+		goto error;
+	}
+	if (ad->state & PP_AD_STATE_RUN) {
+		struct mdss_mdp_ctl *ctl = mfd_to_ctl(mfd);
+		struct mdss_data_type *mdata = mfd_to_mdata(mfd);
+		if (ctl && mdata &&
+				ctl->underrun_cnt > ad->talkman_underrun_base) {
+			pp_ad_trip_fault_locked(ad, ctl, mdata, false,
+				"underrun on input");
+			ret = -EIO;
+			goto error;
+		}
+	}
 	if ((!PP_AD_STATE_IS_INITCFG(ad->state) &&
 			!PP_AD_STS_IS_DIRTY(ad->sts)) &&
 			(input->mode != MDSS_AD_MODE_CALIB)) {
@@ -4884,6 +4993,21 @@ static void pp_ad_cfg_write(struct mdss_mdp_ad *ad_hw, struct mdss_ad_info *ad)
 		temp |= ad->cfg.filter[0] & 0xFFFF;
 		writel_relaxed(temp, base + MDSS_MDP_REG_AD_AL_FILT);
 	case MDSS_AD_MODE_AUTO_STR:
+		if (ad->talkman_no_bl_mod) {
+			/*
+			 * Talkman: Windows HAL_MDP_DSPP_AADC_Config writes
+			 * AD_BL_MINMAX, AD_AL_MIN and AD_AL_FILT in AUTO_STR
+			 * mode too (stock Linux only writes them in AUTO_BL).
+			 */
+			temp = ad->cfg.backlight_max << 16;
+			temp |= ad->cfg.backlight_min & 0xFFFF;
+			writel_relaxed(temp, base + MDSS_MDP_REG_AD_BL_MINMAX);
+			writel_relaxed(ad->cfg.amb_light_min,
+					base + MDSS_MDP_REG_AD_AL_MIN);
+			temp = ad->cfg.filter[1] << 16;
+			temp |= ad->cfg.filter[0] & 0xFFFF;
+			writel_relaxed(temp, base + MDSS_MDP_REG_AD_AL_FILT);
+		}
 		pp_ad_cfg_lut(base + MDSS_MDP_REG_AD_LUT_AL,
 				ad->cfg.al_calib_lut);
 		writel_relaxed(ad->cfg.strength_limit,
@@ -4922,7 +5046,6 @@ static void pp_ad_vsync_handler(struct mdss_mdp_ctl *ctl, ktime_t t)
 	}
 }
 
-#define MDSS_PP_AD_BYPASS_DEF 0x101
 static void pp_ad_bypass_config(struct mdss_ad_info *ad,
 				struct mdss_mdp_ctl *ctl, u32 num, u32 *opmode)
 {
@@ -4953,16 +5076,75 @@ static int pp_ad_setup_hw_nums(struct msm_fb_data_type *mfd,
 	return 0;
 }
 
+/*
+ * Talkman: fault rollback for failing AD (calculation timeout or rising
+ * underrun counter). Must be called with ad->lock held; forces AD_BYPASS on
+ * every attached AD block, drops the vsync handler, clears AD state, and
+ * requests a full normal frame to restore unmodified output.
+ */
+/*
+ * NOT 1:1 with Windows: Linux MDSS safety watchdog — trips AD back to bypass
+ * on AD_CALC_DONE timeout (10 ms) or rising ctl->underrun_cnt.
+ */
+static void pp_ad_trip_fault_locked(struct mdss_ad_info *ad,
+		struct mdss_mdp_ctl *ctl, struct mdss_data_type *mdata,
+		bool clk_on, const char *reason)
+{
+	struct msm_fb_data_type *mfd = ad->mfd;
+	struct msm_fb_data_type *bl_mfd = ad->bl_mfd;
+	struct mdss_overlay_private *mdp5_data = mfd ? mfd_to_mdp5_data(mfd)
+						     : NULL;
+	u32 i;
+
+	pr_warn("AD fault (%s): switching AD off and restoring bypass\n",
+		reason);
+	if (clk_on) {
+		for (i = 0; i < mdata->nad_cfgs; i++) {
+			writel_relaxed(MDSS_PP_AD_BYPASS_DEF,
+				mdata->ad_off[i].base);
+		}
+		wmb();
+	}
+	if ((PP_AD_STATE_VSYNC & ad->state) && ctl &&
+			ctl->ops.remove_vsync_handler) {
+		ctl->ops.remove_vsync_handler(ctl, &ad->handle);
+		ad->state &= ~PP_AD_STATE_VSYNC;
+	}
+	ad->sts = 0;
+	ad->reg_sts = PP_AD_STS_DIRTY_ENABLE;
+	ad->state = 0;
+	ad->ad_data = 0;
+	ad->ad_data_mode = 0;
+	ad->last_bl = 0;
+	ad->last_str = 0xFFFFFFFF;
+	ad->calc_itr = 0;
+	ad->calc_hw_num = PP_AD_BAD_HW_NUM;
+	ad->talkman_fault = true;
+	ad->talkman_no_bl_mod = false;
+	if (bl_mfd) {
+		bl_mfd->ext_bl_ctrl = 0;
+		bl_mfd->ext_ad_ctrl = -1;
+	}
+	if (mdp5_data) {
+		mdp5_data->talkman_ad_active = false;
+		mdp5_data->talkman_pcc_full_frame = true;
+	}
+	ad->mfd = NULL;
+	ad->bl_mfd = NULL;
+}
+
 static int mdss_mdp_ad_setup(struct msm_fb_data_type *mfd)
 {
 	int ret = 0;
 	struct mdss_ad_info *ad;
 	struct mdss_mdp_ctl *ctl = mfd_to_ctl(mfd);
 	struct mdss_mdp_ctl *sctl = mdss_mdp_get_split_ctl(ctl);
+	struct mdss_overlay_private *mdp5_data = mfd_to_mdp5_data(mfd);
 	struct msm_fb_data_type *bl_mfd;
 	struct mdss_data_type *mdata;
 	u32 bypass = MDSS_PP_AD_BYPASS_DEF, bl;
 	u32 width;
+	bool was_running;
 
 	ret = mdss_mdp_get_ad(mfd, &ad);
 	if (ret) {
@@ -4985,34 +5167,23 @@ static int mdss_mdp_ad_setup(struct msm_fb_data_type *mfd)
 	mdata = mfd_to_mdata(mfd);
 
 	mutex_lock(&ad->lock);
+	/* Fast path when AD is completely off: touch zero registers or state. */
+	if (!ad->sts && !(ad->state & PP_AD_STATE_RUN)) {
+		mutex_unlock(&ad->lock);
+		goto exit;
+	}
+	was_running = !!(ad->state & PP_AD_STATE_RUN);
+	if (was_running && ctl && ctl->underrun_cnt > ad->talkman_underrun_base) {
+		pp_ad_trip_fault_locked(ad, ctl, mdata, false,
+			"underrun rising");
+		mutex_unlock(&ad->lock);
+		goto exit;
+	}
 	if (ad->sts != last_sts || ad->state != last_state) {
 		last_sts = ad->sts;
 		last_state = ad->state;
 		pr_debug("begining: ad->sts = 0x%08x, state = 0x%08x\n",
 							ad->sts, ad->state);
-	}
-	if (!PP_AD_STS_IS_DIRTY(ad->sts) &&
-		(ad->sts & PP_AD_STS_DIRTY_DATA)) {
-		/*
-		 * Write inputs to regs when the data has been updated or
-		 * Assertive Display is up and running as long as there are
-		 * no updates to AD init or cfg
-		 */
-		ad->sts &= ~PP_AD_STS_DIRTY_DATA;
-		ad->state |= PP_AD_STATE_DATA;
-		pr_debug("dirty data, last_bl = %d\n", ad->last_bl);
-		bl = bl_mfd->ad_bl_level;
-
-		if ((ad->cfg.mode == MDSS_AD_MODE_AUTO_STR) &&
-							(ad->last_bl != bl)) {
-			ad->last_bl = bl;
-			ad->calc_itr = ad->cfg.stab_itr;
-			ad->sts |= PP_AD_STS_DIRTY_VSYNC;
-			linear_map(bl, &ad->bl_data,
-				bl_mfd->panel_info->bl_max,
-				MDSS_MDP_AD_BL_SCALE);
-		}
-		ad->reg_sts |= PP_AD_STS_DIRTY_DATA;
 	}
 
 	if (ad->sts & PP_AD_STS_DIRTY_CFG) {
@@ -5037,14 +5208,37 @@ static int mdss_mdp_ad_setup(struct msm_fb_data_type *mfd)
 			ad->reg_sts |= PP_AD_STS_DIRTY_INIT;
 		}
 	}
+	if (ad->sts & PP_AD_STS_DIRTY_DATA) {
+		/*
+		 * Write inputs to regs when the data has been updated or
+		 * Assertive Display is up and running (including same-commit
+		 * init + cfg + data).
+		 */
+		ad->sts &= ~PP_AD_STS_DIRTY_DATA;
+		ad->state |= PP_AD_STATE_DATA;
+		pr_debug("dirty data, last_bl = %d\n", ad->last_bl);
+		bl = bl_mfd->ad_bl_level ? bl_mfd->ad_bl_level :
+			bl_mfd->bl_level;
+
+		if ((ad->cfg.mode == MDSS_AD_MODE_AUTO_STR) &&
+				((ad->last_bl != bl) || !was_running)) {
+			ad->last_bl = bl;
+			ad->calc_itr = ad->cfg.stab_itr;
+			ad->sts |= PP_AD_STS_DIRTY_VSYNC;
+			pp_ad_set_bl_data(ad, bl,
+				bl_mfd->panel_info->bl_max);
+		}
+		ad->reg_sts |= PP_AD_STS_DIRTY_DATA;
+	}
 
 	width = ctl->width;
 	if (sctl)
 		width += sctl->width;
 
 	/* update ad screen size if it has changed since last configuration */
-	if ((ad->init.frame_w != width) ||
-			(ad->init.frame_h != ctl->height)) {
+	if (((ad->sts & PP_STS_ENABLE) || (ad->state & PP_AD_STATE_INIT)) &&
+			((ad->init.frame_w != width) ||
+			 (ad->init.frame_h != ctl->height))) {
 		pr_debug("changing from %dx%d to %dx%d\n", ad->init.frame_w,
 							ad->init.frame_h,
 							width,
@@ -5057,7 +5251,11 @@ static int mdss_mdp_ad_setup(struct msm_fb_data_type *mfd)
 	if ((ad->sts & PP_STS_ENABLE) && PP_AD_STATE_IS_READY(ad->state)) {
 		bypass = 0;
 		ad->reg_sts |= PP_AD_STS_DIRTY_ENABLE;
+		if (!was_running)
+			ad->talkman_underrun_base = ctl->underrun_cnt;
 		ad->state |= PP_AD_STATE_RUN;
+		if (mdp5_data)
+			mdp5_data->talkman_ad_active = true;
 		if (bl_mfd != mfd)
 			bl_mfd->ext_ad_ctrl = mfd->index;
 		bl_mfd->ext_bl_ctrl = ad->cfg.bl_ctrl_mode;
@@ -5076,6 +5274,7 @@ static int mdss_mdp_ad_setup(struct msm_fb_data_type *mfd)
 			ad->last_bl = 0;
 			ad->calc_itr = 0;
 			ad->calc_hw_num = PP_AD_BAD_HW_NUM;
+			ad->talkman_no_bl_mod = false;
 			memset(&ad->bl_lin, 0, sizeof(uint32_t) *
 								AD_BL_LIN_LEN);
 			memset(&ad->bl_lin_inv, 0, sizeof(uint32_t) *
@@ -5086,6 +5285,10 @@ static int mdss_mdp_ad_setup(struct msm_fb_data_type *mfd)
 			memset(&ad->cfg, 0, sizeof(struct mdss_ad_cfg));
 			bl_mfd->ext_bl_ctrl = 0;
 			bl_mfd->ext_ad_ctrl = -1;
+			if (mdp5_data) {
+				mdp5_data->talkman_ad_active = false;
+				mdp5_data->talkman_pcc_full_frame = true;
+			}
 		}
 		ad->state &= ~PP_AD_STATE_RUN;
 	}
@@ -5120,6 +5323,7 @@ exit:
 }
 
 #define MDSS_PP_AD_SLEEP 10
+#define MDSS_PP_AD_CALC_MAX_POLLS 1000
 static void pp_ad_calc_worker(struct work_struct *work)
 {
 	struct mdss_ad_info *ad;
@@ -5128,6 +5332,8 @@ static void pp_ad_calc_worker(struct work_struct *work)
 	struct mdss_data_type *mdata;
 	char __iomem *base;
 	u32 calc_done = 0;
+	u32 polls = 0;
+	bool faulted = false;
 	ad = container_of(work, struct mdss_ad_info, calc_work);
 
 	mutex_lock(&ad->lock);
@@ -5140,7 +5346,7 @@ static void pp_ad_calc_worker(struct work_struct *work)
 	ctl = mfd_to_ctl(ad->mfd);
 	mdata = mfd_to_mdata(ad->mfd);
 
-	if (!mdata || ad->calc_hw_num >= mdata->nad_cfgs) {
+	if (!mdata || !ctl || ad->calc_hw_num >= mdata->nad_cfgs) {
 		mutex_unlock(&ad->lock);
 		return;
 	}
@@ -5155,19 +5361,29 @@ static void pp_ad_calc_worker(struct work_struct *work)
 	}
 
 	mdss_mdp_clk_ctrl(MDP_BLOCK_POWER_ON);
-	if (PP_AD_STATE_RUN & ad->state) {
+	if (ctl->underrun_cnt > ad->talkman_underrun_base) {
+		pp_ad_trip_fault_locked(ad, ctl, mdata, true,
+			"underrun before calc");
+		faulted = true;
+	} else if (PP_AD_STATE_RUN & ad->state) {
 		/* Kick off calculation */
-		ad->calc_itr--;
+		if (ad->calc_itr)
+			ad->calc_itr--;
 		writel_relaxed(1, base + MDSS_MDP_REG_AD_START_CALC);
-	}
-	if (ad->state & PP_AD_STATE_RUN) {
 		do {
 			calc_done = readl_relaxed(base +
 				MDSS_MDP_REG_AD_CALC_DONE);
-			if (!calc_done)
+			if (!calc_done) {
 				usleep(MDSS_PP_AD_SLEEP);
-		} while (!calc_done && (ad->state & PP_AD_STATE_RUN));
-		if (calc_done) {
+				polls++;
+			}
+		} while (!calc_done && (ad->state & PP_AD_STATE_RUN) &&
+				polls < MDSS_PP_AD_CALC_MAX_POLLS);
+		if (ctl->underrun_cnt > ad->talkman_underrun_base) {
+			pp_ad_trip_fault_locked(ad, ctl, mdata, true,
+				"underrun during calc");
+			faulted = true;
+		} else if (calc_done) {
 			ad->last_str = 0xFF & readl_relaxed(base +
 						MDSS_MDP_REG_AD_STR_OUT);
 			if (MDSS_AD_RUNNING_AUTO_BL(ad))
@@ -5175,6 +5391,10 @@ static void pp_ad_calc_worker(struct work_struct *work)
 			pr_debug("calc_str = %d, calc_itr %d\n",
 							ad->last_str & 0xFF,
 							ad->calc_itr);
+		} else if (ad->state & PP_AD_STATE_RUN) {
+			pp_ad_trip_fault_locked(ad, ctl, mdata, true,
+				"AD_CALC_DONE timeout");
+			faulted = true;
 		} else {
 			ad->last_str = 0xFFFFFFFF;
 		}
@@ -5182,7 +5402,7 @@ static void pp_ad_calc_worker(struct work_struct *work)
 	mdss_mdp_clk_ctrl(MDP_BLOCK_POWER_OFF);
 	complete(&ad->comp);
 
-	if (!ad->calc_itr) {
+	if (!faulted && !ad->calc_itr && (ad->state & PP_AD_STATE_VSYNC)) {
 		ad->state &= ~PP_AD_STATE_VSYNC;
 		ctl->ops.remove_vsync_handler(ctl, &ad->handle);
 	}
