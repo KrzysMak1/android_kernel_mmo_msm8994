@@ -8,6 +8,9 @@
 #include "mixed_identity.h"
 #include "mixed_worker.h"
 #endif
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+#include "bounded_geometry.h"
+#endif
 #include <asm/unaligned.h>
 #include <trace/events/erofs.h>
 
@@ -744,6 +747,178 @@ out:
 	DBG_BUGON(err < 0 && err != -ENOMEM);
 	return err;
 }
+
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+/* Independently bound the complete index region before any index page IO. */
+static u64 z_erofs_mixed_ztail_table_end(u64 haddr, u64 nidx,
+				       unsigned int layout)
+{
+	u64 pos, lcn = nidx - 1;
+	unsigned int initial, compact2, group;
+
+	if (layout == EROFS_INODE_FLAT_COMPRESSION_LEGACY)
+		return haddr + 16 + nidx * sizeof(struct z_erofs_vle_decompressed_index);
+
+	pos = haddr + sizeof(struct z_erofs_map_header);
+	initial = (32 - pos % 32) / 4;
+	if (initial == 8)
+		initial = 0;
+	compact2 = initial < nidx ? rounddown(nidx - initial, 16) : 0;
+	if (lcn < initial) {
+		pos += lcn * 4;
+		group = 8;
+	} else {
+		pos += initial * 4;
+		lcn -= initial;
+		if (lcn < compact2) {
+			pos += lcn * 2;
+			group = 32;
+		} else {
+			pos += compact2 * 2 + (lcn - compact2) * 4;
+			group = 8;
+		}
+	}
+	return round_down(pos, group) + group;
+}
+
+/*
+ * Dormant private descriptor. The caller owns an unpublished, stable
+ * inode geometry prepared from the verified header and private profile.
+ * This function reads indexes, not the payload, and publishes neither
+ * inode/map/SB state nor a held page or codec lease. A future checked
+ * owner must independently establish CRC, trust and lifetime.
+ */
+int z_erofs_mixed_ztail_describe_tail(struct inode *inode,
+		const struct z_erofs_mixed_ztail_profile *profile,
+		const struct z_erofs_mixed_ztail_inode_identity *identity,
+		struct z_erofs_mixed_ztail_map_tag *out)
+{
+	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
+	struct erofs_inode *vi = EROFS_I(inode);
+	const struct z_erofs_mixed_cfgs *cfg = &profile->records;
+	struct z_erofs_mixed_inode_identity codec;
+	struct z_erofs_mixed_ztail_map_tag tag = { 0 };
+	struct erofs_map_blocks map = { 0 };
+	struct z_erofs_maprecorder m = { .inode = inode, .map = &map };
+	u64 size = i_size_read(inode), nidx, ibase, haddr, expected_end, tailoff;
+	u64 bytes = (u64)vi->inode_isize + vi->xattr_isize;
+	u64 devicebytes = blknr_to_addr((u64)sbi->blocks), logical;
+	unsigned int advise, endoff;
+	int err;
+
+	if (!S_ISREG(inode->i_mode) || !size || size > ULONG_MAX ||
+	    !(inode->i_sb->s_flags & MS_RDONLY) ||
+	    sbi->cache_strategy != EROFS_ZIP_CACHE_DISABLED ||
+	    sbi->feature_compat != (EROFS_FEATURE_COMPAT_SB_CHKSUM |
+				    EROFS_FEATURE_COMPAT_MTIME) ||
+	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+				      EROFS_FEATURE_INCOMPAT_LZ4_0PADDING |
+				      EROFS_FEATURE_INCOMPAT_ZTAILPACKING) ||
+	    cfg->disk_mask != Z_EROFS_MIXED_DISK_MASK ||
+	    cfg->lz4_pcluster_blocks != 1 || cfg->lz4_distance != 65535 ||
+	    cfg->stream_8k_mask || !identity->inline_tail ||
+	    !identity->idata_size || identity->idata_size >= EROFS_BLKSIZ ||
+	    vi->z_idata_size != identity->idata_size ||
+	    vi->z_logical_clusterbits != LOG_BLOCK_SIZE ||
+	    vi->z_algorithmtype[0] != identity->codec.disk_id ||
+	    vi->z_algorithmtype[1] ||
+	    (vi->inode_isize != sizeof(struct erofs_inode_compact) &&
+	     vi->inode_isize != sizeof(struct erofs_inode_extended)))
+		return -EOPNOTSUPP;
+	if (vi->datalayout == EROFS_INODE_FLAT_COMPRESSION_LEGACY)
+		advise = Z_EROFS_ADVISE_BIG_PCLUSTER_1;
+	else if (vi->datalayout == EROFS_INODE_FLAT_COMPRESSION)
+		advise = Z_EROFS_ADVISE_COMPACTED_2B |
+			 Z_EROFS_ADVISE_BIG_PCLUSTER_1 |
+			 Z_EROFS_ADVISE_BIG_PCLUSTER_2;
+	else
+		return -EOPNOTSUPP;
+	if (vi->z_advise != (advise | Z_EROFS_ADVISE_INLINE_PCLUSTER))
+		return -EOPNOTSUPP;
+	err = z_erofs_mixed_identity_from_disk(cfg, vi->z_algorithmtype[0],
+					      &codec);
+	if (err || codec.runtime_id != identity->codec.runtime_id)
+		return -EOPNOTSUPP;
+	nidx = ((size - 1) >> LOG_BLOCK_SIZE) + 1;
+	/* The existing compact loader multiplies unsigned index counts by
+	 * two or four before adding them to its 64-bit byte position.
+	 * Keep these intermediate byte counts representable as well.
+	 */
+	if (nidx > UINT_MAX ||
+	    (vi->datalayout == EROFS_INODE_FLAT_COMPRESSION &&
+	     nidx > UINT_MAX / 4) ||
+	    !erofs_bounded_inode_span_valid(sbi, vi->nid, bytes))
+		return -EOPNOTSUPP;
+	ibase = iloc(sbi, vi->nid);
+	haddr = ALIGN(ibase + bytes, 8);
+	expected_end = z_erofs_mixed_ztail_table_end(haddr, nidx, vi->datalayout);
+	if (expected_end >= devicebytes ||
+	    identity->idata_size > devicebytes - expected_end ||
+	    identity->idata_size > EROFS_BLKSIZ - erofs_blkoff(expected_end) ||
+	    !erofs_bounded_inode_span_valid(sbi, vi->nid,
+					expected_end - ibase + identity->idata_size))
+		return -EOPNOTSUPP;
+
+	/* Save the final packed index end before lookback replaces the recorder. */
+	map.m_la = size - 1;
+	map.m_flags = EROFS_MAP_ZIPPED;
+	endoff = (size - 1) & (EROFS_BLKSIZ - 1);
+	err = z_erofs_load_cluster_from_disk(&m, nidx - 1);
+	if (err)
+		goto out_page;
+	tailoff = m.nextpackoff;
+	if (tailoff != expected_end) {
+		err = -EOPNOTSUPP;
+		goto out_page;
+	}
+	switch (m.type) {
+	case Z_EROFS_VLE_CLUSTER_TYPE_PLAIN:
+	case Z_EROFS_VLE_CLUSTER_TYPE_HEAD:
+		if (endoff >= m.clusterofs)
+			break;
+		if (!m.lcn) {
+			err = -EOPNOTSUPP;
+			goto out_page;
+		}
+		m.delta[0] = 1;
+		/* fallthrough */
+	case Z_EROFS_VLE_CLUSTER_TYPE_NONHEAD:
+		err = z_erofs_extent_lookback(&m, m.delta[0]);
+		if (err)
+			goto out_page;
+		break;
+	default:
+		err = -EOPNOTSUPP;
+		goto out_page;
+	}
+	err = z_erofs_mixed_resolved_runtime(&codec, m.type, &tag.runtime);
+	if (err)
+		goto out_page;
+	logical = ((u64)m.lcn << LOG_BLOCK_SIZE) | m.clusterofs;
+	if (logical >= size || size - logical > (8U << 20) - erofs_blkoff(logical) ||
+	    (m.type == Z_EROFS_VLE_CLUSTER_TYPE_PLAIN &&
+	     size - logical != identity->idata_size)) {
+		err = -EOPNOTSUPP;
+		goto out_page;
+	}
+	tag.nid = vi->nid;
+	tag.logical_start = logical;
+	tag.logical_size = size - logical;
+	tag.head_lcn = m.lcn;
+	tag.headtype = m.type;
+	tag.metadata_block = erofs_blknr(tailoff);
+	tag.metadata_offset = erofs_blkoff(tailoff);
+	tag.metadata_size = identity->idata_size;
+	*out = tag;
+	err = 0;
+out_page:
+	if (m.kaddr)
+		kunmap_atomic(m.kaddr);
+	if (map.mpage)
+		put_page(map.mpage);
+	return err;
+}
+#endif
 
 int z_erofs_map_blocks_iter(struct inode *inode,
 			    struct erofs_map_blocks *map, int flags)
