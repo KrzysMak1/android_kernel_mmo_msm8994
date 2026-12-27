@@ -16,6 +16,13 @@ struct z_erofs_mixed_worker {
 };
 
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+/*
+ * Caller pins the still-unpublished SB and stable read-only backing and
+ * supplies the original VFS read-only request independently of s_flags.
+ * Return only a caller-owned CPU description; no profile is published.
+ */
+int erofs_check_private_ztail_profile(struct super_block *sb,
+		bool requested_ro, struct z_erofs_mixed_ztail_profile *out);
 int erofs_install_checked_mixed_config(struct super_block *sb, void *block0);
 int erofs_superblock_csum_verify(struct super_block *sb, void *sbdata);
 #endif
