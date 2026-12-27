@@ -35,4 +35,19 @@ bool z_erofs_mixed_runtime_allowed(const struct z_erofs_mixed_cfgs *cfg,
 bool z_erofs_mixed_physical_blocks_allowed(const struct z_erofs_mixed_cfgs *cfg,
 					  unsigned int runtime,
 					  u64 blocks);
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
+/* CPU geometry only; no payload page or inode/SB/codec lease is owned. */
+struct z_erofs_mixed_ztail_map_tag {
+	erofs_nid_t nid;
+	u64 logical_start, logical_size;
+	u32 head_lcn;
+	erofs_blk_t metadata_block;
+	u16 metadata_offset, metadata_size;
+	u8 runtime, headtype;
+};
+int z_erofs_mixed_ztail_describe_tail(struct inode *inode,
+		const struct z_erofs_mixed_ztail_profile *profile,
+		const struct z_erofs_mixed_ztail_inode_identity *identity,
+		struct z_erofs_mixed_ztail_map_tag *out);
+#endif
 #endif
