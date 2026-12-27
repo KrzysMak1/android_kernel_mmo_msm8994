@@ -7,43 +7,55 @@
 #include <linux/xz_microlzma.h>
 #include "microlzma.h"
 #include "stream_input.h"
+#include "codec_pool.h"
 
-static DEFINE_MUTEX(microlzma_workspace_mutex);
-static struct xz_dec_microlzma *microlzma_workspace;
+static struct z_erofs_codec_pool microlzma_pool;
+static struct xz_dec_microlzma *microlzma_workspace[Z_EROFS_CODEC_POOL_SIZE];
 
-/* Optional allocation before filesystem registration. */
 void z_erofs_microlzma_context_init(void)
 {
-	microlzma_workspace = xz_dec_microlzma_alloc(XZ_PREALLOC,
-						    Z_EROFS_MICROLZMA_DICT_SIZE);
+	unsigned int i;
+
+	for (i = 0; i < Z_EROFS_CODEC_POOL_SIZE; ++i) {
+		microlzma_workspace[i] = xz_dec_microlzma_alloc(XZ_PREALLOC,
+						      Z_EROFS_MICROLZMA_DICT_SIZE);
+		if (!microlzma_workspace[i])
+			break;
+	}
+	z_erofs_codec_pool_init(&microlzma_pool, i);
+	if (i < Z_EROFS_CODEC_POOL_SIZE)
+		pr_warn("EROFS: MicroLZMA workspace slots allocated: %u/%u\n",
+			i, Z_EROFS_CODEC_POOL_SIZE);
 }
 
-/* Filesystem unregistered and worker queue drained. */
 void z_erofs_microlzma_context_exit(void)
 {
-	if (microlzma_workspace)
-		xz_dec_microlzma_end(microlzma_workspace);
-	microlzma_workspace = NULL;
+	unsigned int i;
+
+	for (i = 0; i < microlzma_pool.count; ++i) {
+		xz_dec_microlzma_end(microlzma_workspace[i]);
+		microlzma_workspace[i] = NULL;
+	}
+	microlzma_pool.count = 0;
 }
 
 bool z_erofs_microlzma_context_ready(void)
 {
-	return microlzma_workspace != NULL;
+	return z_erofs_codec_pool_ready(&microlzma_pool);
 }
 
 struct xz_dec_microlzma *z_erofs_microlzma_context_get(void)
 {
 	if (!z_erofs_microlzma_context_ready())
 		return NULL;
-	might_sleep();
-	mutex_lock(&microlzma_workspace_mutex);
-	return microlzma_workspace;
+	return microlzma_workspace[z_erofs_codec_pool_get(&microlzma_pool)];
 }
 
 void z_erofs_microlzma_context_put(struct xz_dec_microlzma *state)
 {
 	if (state)
-		mutex_unlock(&microlzma_workspace_mutex);
+		z_erofs_codec_pool_put(&microlzma_pool,
+				       state == microlzma_workspace[0] ? 0 : 1);
 }
 
 static int __z_erofs_microlzma_decompress(const struct z_erofs_decompress_req *rq,
