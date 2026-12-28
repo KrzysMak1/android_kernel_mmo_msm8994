@@ -4,6 +4,9 @@
  *             https://www.huawei.com/
  */
 #include "compress.h"
+#ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
+#include "bounded_geometry.h"
+#endif
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
 #include "mixed_identity.h"
 #include "mixed_worker.h"
@@ -33,6 +36,38 @@ int z_erofs_fill_inode(struct inode *inode)
 	inode->i_mapping->a_ops = &z_erofs_aops;
 	return 0;
 }
+
+#ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
+/* The official compact producer writes complete index pairs/groups,
+ * including padding of the final 4-byte pair. Bind the entire table
+ * to the selected packed inode's metadata before its reader is usable.
+ */
+static int z_erofs_check_packed_header(struct inode *inode,
+				      const struct z_erofs_map_header *h,
+				      u64 pos)
+{
+	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
+	u64 count = DIV_ROUND_UP_ULL(i_size_read(inode), PAGE_SIZE);
+	u64 base = pos + sizeof(*h);
+	u64 first = ((32 - (base & 31)) / 4) & 7;
+	u64 middle, last, bytes;
+
+	if (!count || count > U32_MAX || h->h_reserved1 || h->h_idata_size ||
+	    h->h_algorithmtype || h->h_clusterbits ||
+	    le16_to_cpu(h->h_advise) !=
+		(Z_EROFS_ADVISE_COMPACTED_2B | Z_EROFS_ADVISE_INTERLACED_PCLUSTER))
+		return -EOPNOTSUPP;
+	if (first > count)
+		first = 0;
+	middle = (count - first) & ~15ULL;
+	last = count - first - middle;
+	bytes = first * 4 + middle * 2 + round_up(last, 2ULL) * 4;
+	if (!erofs_bounded_inode_span_valid(sbi, EROFS_I(inode)->nid,
+				base - iloc(sbi, EROFS_I(inode)->nid) + bytes))
+		return -EOPNOTSUPP;
+	return 0;
+}
+#endif
 
 static int z_erofs_fill_inode_lazy(struct inode *inode)
 {
@@ -76,6 +111,13 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 	kaddr = kmap_atomic(page);
 
 	h = kaddr + erofs_blkoff(pos);
+#ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
+	if (z_erofs_compressed_packed(inode)) {
+		err = z_erofs_check_packed_header(inode, h, pos);
+		if (err)
+			goto unmap_done;
+	}
+#endif
 	vi->z_advise = le16_to_cpu(h->h_advise);
 	vi->z_algorithmtype[0] = h->h_algorithmtype & 15;
 	vi->z_algorithmtype[1] = h->h_algorithmtype >> 4;
@@ -177,6 +219,16 @@ out_unlock:
 	erofs_clear_and_wake_up_bit(EROFS_I_BL_Z_BIT, &vi->flags);
 	return err;
 }
+
+#ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
+int z_erofs_validate_packed_inode(struct inode *inode)
+{
+	if (!z_erofs_compressed_packed(inode) ||
+	    inode->i_mapping->a_ops != &z_erofs_aops)
+		return -EOPNOTSUPP;
+	return z_erofs_fill_inode_lazy(inode);
+}
+#endif
 
 struct z_erofs_maprecorder {
 	struct inode *inode;
@@ -694,6 +746,10 @@ static int z_erofs_do_map_blocks(struct inode *inode,
 			goto unmap_out;
 	} else
 #endif
+	if (z_erofs_compressed_packed(inode) &&
+	    !(map->m_flags & EROFS_MAP_ZIPPED))
+		map->m_algorithmformat = Z_EROFS_COMPRESSION_INTERLACED_RUNTIME;
+	else
 		map->m_algorithmformat = z_erofs_pure_runtime_format(EROFS_I_SB(inode),
 				!!(map->m_flags & EROFS_MAP_ZIPPED),
 				vi->z_algorithmtype[0]);

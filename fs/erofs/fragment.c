@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Whole-file fragments, restricted to an ordinary flat packed inode. */
+/* Whole-file fragments with a checked private packed inode. */
 #include "bounded_geometry.h"
 #include <asm/unaligned.h>
 #include <linux/highmem.h>
@@ -44,8 +44,8 @@ int erofs_fragment_super(struct super_block *sb,
 }
 
 /* Called before the mounted root is returned, after the existing root and
- * managed-cache owners are installed. Only a nonrecursive flat inode can
- * become the private source of the fragment page cache.
+ * managed-cache owners are installed. Only a checked nonrecursive flat
+ * or separately selected compressed packed inode can own this page cache.
  */
 int erofs_fragment_get_packed(struct super_block *sb)
 {
@@ -60,8 +60,27 @@ int erofs_fragment_get_packed(struct super_block *sb)
 	if (inode->i_mode != (S_IFREG | 0600) ||
 	    i_uid_read(inode) || i_gid_read(inode) ||
 	    inode->i_nlink != 1 || vi->xattr_isize ||
-	    !i_size_read(inode) ||
-	    (vi->datalayout != EROFS_INODE_FLAT_INLINE &&
+	    !i_size_read(inode)) {
+		iput(inode);
+		return -EOPNOTSUPP;
+	}
+#ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
+	if (z_erofs_compressed_packed(inode)) {
+		int err;
+
+		if (sbi->cache_strategy != EROFS_ZIP_CACHE_DISABLED ||
+		    !vi->raw_blkaddr || vi->raw_blkaddr > sbi->blocks) {
+			iput(inode);
+			return -EOPNOTSUPP;
+		}
+		err = z_erofs_validate_packed_inode(inode);
+		if (err) {
+			iput(inode);
+			return err;
+		}
+	} else
+#endif
+	if ((vi->datalayout != EROFS_INODE_FLAT_INLINE &&
 	     vi->datalayout != EROFS_INODE_FLAT_PLAIN) ||
 	    inode->i_mapping->a_ops != &erofs_raw_access_aops ||
 	    erofs_bounded_flat_geometry(inode)) {
@@ -91,9 +110,9 @@ static int erofs_fragment_readpage(struct file *file, struct page *page)
 	if (pos < size)
 		count = min_t(u64, PAGE_SIZE, size - pos);
 
-	/* The existing flat-inode page cache resolves both physical blocks
-	 * and its final inline bytes. Never recurse into another fragment
-	 * inode, nor interpret the offset as a physical block number.
+	/* The checked private packed inode owns either the ordinary flat
+	 * or selected compressed page cache. It cannot itself be a fragment.
+	 * Never interpret a fragment offset as a physical block number.
 	 */
 	while (done < count) {
 		u64 srcpos = base + pos + done;

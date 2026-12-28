@@ -556,6 +556,11 @@ static int erofs_build_cache_strategy(struct super_block *sb,
 	if (!err && erofs_mixed_config(sb) && strategy != EROFS_ZIP_CACHE_DISABLED)
 		err = -EOPNOTSUPP;
 #endif
+#ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
+	if (!err && sbi->packed_inode && z_erofs_compressed_packed(sbi->packed_inode) &&
+	    strategy != EROFS_ZIP_CACHE_DISABLED)
+		err = -EOPNOTSUPP;
+#endif
 #ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
 	if (!err && z_erofs_pure_stream_8k(sbi) && strategy != EROFS_ZIP_CACHE_DISABLED)
 		err = -EOPNOTSUPP;
