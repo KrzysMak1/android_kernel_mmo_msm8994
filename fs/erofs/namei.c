@@ -235,6 +235,11 @@ static struct dentry *erofs_lookup(struct inode *dir,
 	} else {
 		erofs_dbg("%s, %s (nid %llu) found, d_type %u", __func__,
 			  dentry->d_name.name, nid, d_type);
+#ifdef CONFIG_EROFS_FS_WHOLE_FRAGMENTS
+		if (erofs_whole_fragments(EROFS_I_SB(dir)) &&
+		    nid == EROFS_I_SB(dir)->packed_nid)
+			return ERR_PTR(-EFSCORRUPTED);
+#endif
 		inode = erofs_iget(dir->i_sb, nid, d_type == EROFS_FT_DIR);
 	}
 	return d_splice_alias(inode, dentry);

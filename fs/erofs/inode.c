@@ -440,6 +440,14 @@ static int erofs_fill_inode(struct inode *inode, int isdir)
 	}
 
 	if (erofs_inode_is_data_compressed(vi->datalayout)) {
+#ifdef CONFIG_EROFS_FS_WHOLE_FRAGMENTS
+		if (erofs_whole_fragments(EROFS_I_SB(inode))) {
+			/* The aligned header can be in this same locked page. */
+			unlock_page(page);
+			put_page(page);
+			return erofs_fragment_fill_inode(inode);
+		}
+#endif
 		err = z_erofs_fill_inode(inode);
 		goto out_unlock;
 	}
