@@ -225,6 +225,18 @@ config EROFS_FS_EXTENT_DEDUPE
 	  decompression cache is disabled. Other dedupe combinations,
 	  packed fragments, and defaults are unchanged.
 
+config EROFS_FS_EXTENT_DEDUPE_LZ4_8K
+	bool "EROFS bounded extent deduplication with 8 KiB LZ4 clusters"
+	depends on EROFS_FS_EXTENT_DEDUPE && EROFS_FS_LZ4_8K_PCLUSTER
+	default n
+	help
+	  Allow the checked extent-deduplication profile without a packed
+	  inode, with one- or two-page LZ4 physical inputs and one-page
+	  literal inputs. Require the exact two-block LZ4 compression
+	  record. Keep private logical collection ownership, no in-place
+	  I/O, foreground decoding and disabled managed cache.
+	  Existing one-page deduplication and fragment profiles are unchanged.
+
 config EROFS_FS_CHUNKED_FILE
 	bool "EROFS single-device chunk-based files"
 	depends on EROFS_FS

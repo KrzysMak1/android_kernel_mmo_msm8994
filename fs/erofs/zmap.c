@@ -119,6 +119,9 @@ static int z_erofs_check_dedupe_header(struct inode *inode,
 	} else {
 		return -EOPNOTSUPP;
 	}
+	if (erofs_extent_dedupe_lz4_8k(sbi))
+		advise |= Z_EROFS_ADVISE_BIG_PCLUSTER_1 |
+			  Z_EROFS_ADVISE_BIG_PCLUSTER_2;
 	if (le16_to_cpu(h->h_advise) != advise ||
 	    !erofs_bounded_inode_span_valid(sbi, vi->nid,
 					base - iloc(sbi, vi->nid) + bytes))

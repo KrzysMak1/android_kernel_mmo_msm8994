@@ -310,6 +310,14 @@ static inline bool erofs_extent_dedupe(struct erofs_sb_info *sbi)
 	return false;
 #endif
 }
+static inline bool erofs_extent_dedupe_lz4_8k(struct erofs_sb_info *sbi)
+{
+	return IS_ENABLED(CONFIG_EROFS_FS_EXTENT_DEDUPE_LZ4_8K) &&
+	       erofs_extent_dedupe(sbi) &&
+	       sbi->feature_incompat == (EROFS_FEATURE_INCOMPAT_FRAGMENTS |
+					EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+					EROFS_FEATURE_INCOMPAT_LZ4_0PADDING);
+}
 static inline bool erofs_whole_fragments(struct erofs_sb_info *sbi)
 {
 	return IS_ENABLED(CONFIG_EROFS_FS_WHOLE_FRAGMENTS) &&
@@ -319,6 +327,7 @@ static inline bool erofs_whole_fragments(struct erofs_sb_info *sbi)
 static inline bool erofs_fragment_lz4_8k(struct erofs_sb_info *sbi)
 {
 	return IS_ENABLED(CONFIG_EROFS_FS_PARTIAL_FRAGMENTS_LZ4_8K) &&
+	       !erofs_extent_dedupe(sbi) &&
 	       sbi->feature_incompat == (EROFS_FEATURE_INCOMPAT_FRAGMENTS |
 					EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
 					EROFS_FEATURE_INCOMPAT_LZ4_0PADDING);

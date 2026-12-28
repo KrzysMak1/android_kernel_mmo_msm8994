@@ -69,6 +69,16 @@ static inline bool z_erofs_compressed_fragment(struct inode *inode)
 #ifdef CONFIG_EROFS_FS_PARTIAL_FRAGMENTS
 int z_erofs_fill_partial_inode(struct inode *inode);
 #endif
+static inline bool z_erofs_dedupe_blocks_allowed(struct erofs_sb_info *sbi,
+						 u8 runtime, unsigned int blocks)
+{
+	if (runtime == Z_EROFS_COMPRESSION_SHIFTED)
+		return blocks == 1;
+	if (runtime != Z_EROFS_COMPRESSION_LZ4)
+		return false;
+	return blocks == 1 || (blocks == 2 && erofs_extent_dedupe_lz4_8k(sbi) &&
+			      erofs_lz4_multiblock_supported(sbi, 2 * PAGE_SIZE));
+}
 #ifdef CONFIG_EROFS_FS_EXTENT_DEDUPE
 int z_erofs_fill_dedupe_inode(struct inode *inode);
 #endif
