@@ -442,6 +442,9 @@ int commit_inmem_pages(struct inode *inode)
  */
 void f2fs_balance_fs(struct f2fs_sb_info *sbi, bool need)
 {
+	/* No foreground GC/checkpoint admission from a dying RO caller. */
+	if (unlikely(f2fs_hidden_selected_no_write(sbi)))
+		return;
 #ifdef CONFIG_F2FS_FAULT_INJECTION
 	if (time_to_inject(sbi, FAULT_CHECKPOINT)) {
 		f2fs_show_injection_info(FAULT_CHECKPOINT);
@@ -463,7 +466,8 @@ void f2fs_balance_fs(struct f2fs_sb_info *sbi, bool need)
 	}
 }
 
-void f2fs_balance_fs_bg(struct f2fs_sb_info *sbi)
+static void f2fs_balance_fs_bg_common(struct f2fs_sb_info *sbi,
+					bool umount_held)
 {
 	/* try to shrink extent cache when there is no enough memory */
 	if (!available_free_memory(sbi, EXTENT_CACHE))
@@ -481,12 +485,26 @@ void f2fs_balance_fs_bg(struct f2fs_sb_info *sbi)
 	if (!is_idle(sbi) && !excess_dirty_nats(sbi))
 		return;
 
+	/* Cache reclaim above is read-only. Do not start media work on RO. */
+	if (unlikely(f2fs_hidden_selected_no_write(sbi)))
+		return;
+
 	/* checkpoint is the only way to shrink partial cached entries */
 	if (!available_free_memory(sbi, NAT_ENTRIES) ||
 			!available_free_memory(sbi, INO_ENTRIES) ||
 			excess_prefree_segs(sbi) ||
 			excess_dirty_nats(sbi) ||
 			f2fs_time_over(sbi, CP_TIME)) {
+#ifdef CONFIG_QUOTA
+		bool owned = f2fs_has_hidden_quota_identity(sbi);
+
+		/* DATA_FLUSH is already checkpoint-related work. Serialize it
+		 * before any data writeback, including preselector transitions.
+		 */
+		if (owned && !umount_held &&
+		    !down_read_trylock(&sbi->sb->s_umount))
+			return;
+#endif
 		if (test_opt(sbi, DATA_FLUSH)) {
 			struct blk_plug plug;
 
@@ -494,10 +512,30 @@ void f2fs_balance_fs_bg(struct f2fs_sb_info *sbi)
 			sync_dirty_inodes(sbi, FILE_INODE);
 			blk_finish_plug(&plug);
 		}
-		f2fs_sync_fs(sbi->sb, true);
+#ifdef CONFIG_QUOTA
+		if (owned) {
+			f2fs_sync_fs_locked(sbi->sb, true);
+			if (!umount_held)
+				up_read(&sbi->sb->s_umount);
+		} else
+#endif
+			f2fs_sync_fs(sbi->sb, true);
 		stat_inc_bg_cp_count(sbi->stat_info);
 	}
 }
+
+void f2fs_balance_fs_bg(struct f2fs_sb_info *sbi)
+{
+	f2fs_balance_fs_bg_common(sbi, false);
+}
+
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+void f2fs_balance_fs_bg_locked(struct f2fs_sb_info *sbi)
+{
+	lockdep_assert_held(&sbi->sb->s_umount);
+	f2fs_balance_fs_bg_common(sbi, true);
+}
+#endif
 
 static int __submit_flush_wait(struct f2fs_sb_info *sbi,
 				struct block_device *bdev)
@@ -555,7 +593,11 @@ repeat:
 			cmd->ret = ret;
 			complete(&cmd->wait);
 		}
-		fcc->dispatch_list = NULL;
+		ACCESS_ONCE(fcc->dispatch_list) = NULL;
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED))
+			wake_up_all(q);
+#endif
 	}
 
 	wait_event_interruptible(*q,
@@ -582,6 +624,10 @@ int f2fs_issue_flush(struct f2fs_sb_info *sbi)
 		atomic_inc(&fcc->issing_flush);
 		ret = submit_flush_wait(sbi);
 		atomic_dec(&fcc->issing_flush);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED))
+			wake_up_all(&fcc->flush_wait_queue);
+#endif
 
 		atomic_inc(&fcc->issued_flush);
 		return ret;
@@ -598,6 +644,10 @@ int f2fs_issue_flush(struct f2fs_sb_info *sbi)
 	if (fcc->f2fs_issue_flush) {
 		wait_for_completion(&cmd.wait);
 		atomic_dec(&fcc->issing_flush);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED))
+			wake_up_all(&fcc->flush_wait_queue);
+#endif
 	} else {
 		llist_del_all(&fcc->issue_list);
 		atomic_set(&fcc->issing_flush, 0);
@@ -658,6 +708,38 @@ int create_flush_cmd_control(struct f2fs_sb_info *sbi)
 	fcc->f2fs_issue_flush = thread;
 	return 0;
 }
+
+#ifdef CONFIG_QUOTA
+int f2fs_prepare_flush_thread_locked(struct f2fs_sb_info *sbi)
+{
+	struct flush_cmd_control *fcc = SM_I(sbi)->fcc_info;
+	struct task_struct *task;
+	dev_t dev = sbi->sb->s_bdev->bd_dev;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (!f2fs_has_hidden_quota_identity(sbi) || !fcc ||
+	    fcc->f2fs_issue_flush || fcc->dispatch_list ||
+	    !llist_empty(&fcc->issue_list) || atomic_read(&fcc->issing_flush))
+		return -EINVAL;
+	task = kthread_create(issue_flush_thread, sbi,
+			     "f2fs_flush-%u:%u", MAJOR(dev), MINOR(dev));
+	if (IS_ERR(task))
+		return PTR_ERR(task);
+	fcc->f2fs_issue_flush = task;
+	return 0;
+}
+
+void f2fs_wake_flush_thread_locked(struct f2fs_sb_info *sbi)
+{
+	struct flush_cmd_control *fcc = SM_I(sbi)->fcc_info;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (test_opt(sbi, FLUSH_MERGE) && fcc && fcc->f2fs_issue_flush)
+		wake_up_process(fcc->f2fs_issue_flush);
+}
+#endif
 
 void destroy_flush_cmd_control(struct f2fs_sb_info *sbi, bool free)
 {
@@ -1264,25 +1346,145 @@ void f2fs_wait_discard_bios(struct f2fs_sb_info *sbi)
 	__wait_discard_cmd(sbi, false);
 }
 
+#ifdef CONFIG_QUOTA
+/* A future hidden mount must establish immutable identity before starting
+ * the discard worker. Ordinary identity-absent mounts keep the old path.
+ */
+static bool f2fs_discard_worker_can_issue(struct f2fs_sb_info *sbi,
+		struct discard_cmd_control *dcc)
+{
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	if (!f2fs_clean_mount_workers_ready(sbi))
+		return false;
+#endif
+	return !f2fs_has_hidden_quota_identity(sbi) ||
+		!ACCESS_ONCE(dcc->transition_paused);
+}
+
+/* The caller owns exclusive s_umount and the lifecycle writer. It must not
+ * hold cp_mutex, gc_mutex or cmd_lock when waiting for a worker iteration.
+ */
+int f2fs_pause_discard_worker_locked(struct f2fs_sb_info *sbi, bool *prior)
+{
+	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (!f2fs_has_hidden_quota_identity(sbi) || !dcc ||
+			!dcc->f2fs_issue_discard || !prior)
+		return -EINVAL;
+	mutex_lock(&dcc->transition_lock);
+	*prior = ACCESS_ONCE(dcc->transition_paused);
+	ACCESS_ONCE(dcc->transition_paused) = true;
+	mutex_unlock(&dcc->transition_lock);
+	wake_up(&dcc->discard_wait_queue);
+	return 0;
+}
+
+void f2fs_restore_discard_worker_locked(struct f2fs_sb_info *sbi, bool prior)
+{
+	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (!f2fs_has_hidden_quota_identity(sbi) || !dcc ||
+			!dcc->f2fs_issue_discard)
+		return;
+	mutex_lock(&dcc->transition_lock);
+	ACCESS_ONCE(dcc->transition_paused) = prior;
+	mutex_unlock(&dcc->transition_lock);
+	wake_up(&dcc->discard_wait_queue);
+}
+
+/* Snapshot actual outstanding work; never discard commands or reset counts
+ * to manufacture an idle result. Future owners must exclude all producers.
+ * Try the CP and command locks, so a busy owner cannot turn this check into
+ * an unbounded wait under the lifecycle writer.
+ */
+bool f2fs_discard_transition_idle(struct f2fs_sb_info *sbi)
+{
+	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
+	bool idle = false;
+	int i;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (!f2fs_has_hidden_quota_identity(sbi) || !dcc ||
+			!dcc->f2fs_issue_discard)
+		return false;
+	mutex_lock(&dcc->transition_lock);
+	if (!ACCESS_ONCE(dcc->transition_paused) ||
+			!mutex_trylock(&sbi->cp_mutex))
+		goto unlock_transition;
+	if (!mutex_trylock(&dcc->cmd_lock))
+		goto unlock_cp;
+	idle = list_empty(&dcc->entry_list) && !dcc->nr_discards &&
+		list_empty(&dcc->wait_list) && RB_EMPTY_ROOT(&dcc->root) &&
+		!dcc->undiscard_blks && !atomic_read(&dcc->discard_cmd_cnt) &&
+		!atomic_read(&dcc->issing_discard);
+	for (i = 0; i < MAX_PLIST_NUM && idle; i++)
+		idle = list_empty(&dcc->pend_list[i]);
+	mutex_unlock(&dcc->cmd_lock);
+unlock_cp:
+	mutex_unlock(&sbi->cp_mutex);
+unlock_transition:
+	mutex_unlock(&dcc->transition_lock);
+	return idle;
+}
+#endif
+
 static int issue_discard_thread(void *data)
 {
 	struct f2fs_sb_info *sbi = data;
 	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
 	wait_queue_head_t *q = &dcc->discard_wait_queue;
+#ifdef CONFIG_QUOTA
+	bool owned;
+#endif
 
 	set_freezable();
 
 	do {
 		wait_event_interruptible(*q, kthread_should_stop() ||
 					freezing(current) ||
-					atomic_read(&dcc->discard_cmd_cnt));
+					(atomic_read(&dcc->discard_cmd_cnt)
+#ifdef CONFIG_QUOTA
+					 && f2fs_discard_worker_can_issue(sbi, dcc)
+#endif
+					));
 		if (try_to_freeze())
 			continue;
 		if (kthread_should_stop())
 			return 0;
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		if (!f2fs_clean_mount_worker_tryget(sbi)) {
+			congestion_wait(BLK_RW_SYNC, HZ/50);
+			continue;
+		}
+#endif
 
+#ifdef CONFIG_QUOTA
+		owned = f2fs_has_hidden_quota_identity(sbi);
+		if (owned) {
+			mutex_lock(&dcc->transition_lock);
+			if (!f2fs_discard_worker_can_issue(sbi, dcc)) {
+				mutex_unlock(&dcc->transition_lock);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+				f2fs_clean_mount_worker_put(sbi);
+#endif
+				continue;
+			}
+		}
+#endif
 		__issue_discard_cmd(sbi, true);
 		__wait_discard_cmd(sbi, true);
+#ifdef CONFIG_QUOTA
+		if (owned)
+			mutex_unlock(&dcc->transition_lock);
+#endif
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+		f2fs_clean_mount_worker_put(sbi);
+#endif
 
 		congestion_wait(BLK_RW_SYNC, HZ/50);
 	} while (!kthread_should_stop());
@@ -1478,6 +1680,52 @@ void release_discard_addrs(struct f2fs_sb_info *sbi)
 	}
 }
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+
+/* Final checked owner, after real node/meta eviction and all completion
+ * owners. No allocation can take another discard ref. Initial RO has
+ * never produced a command; every original RW command is now either an
+ * actual prepared-list owner or an actual submitted wait-list owner. */
+void f2fs_drain_hidden_final_discards_locked(struct f2fs_sb_info *sbi)
+{
+	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
+	bool issue;
+	int i;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (!f2fs_hidden_mount_rw_owner(sbi))
+		return;
+
+	issue = !f2fs_readonly(sbi->sb) && !f2fs_cp_error(sbi) &&
+		!is_sbi_flag_set(sbi, SBI_QUOTA_TERMINAL_DETACH);
+	if (issue)
+		f2fs_wait_discard_bios(sbi);
+	else
+		/* Only already submitted requests can remain in the wait list.
+		 * Never issue pending commands on a dying/forced-RO owner. */
+		__wait_discard_cmd(sbi, false);
+
+	mutex_lock(&dcc->cmd_lock);
+	if (!issue) {
+		/* All remaining pending-list commands are actual D_PREP/ref0:
+		 * all allocation users and the discard task have been joined,
+		 * and submitted commands were consumed from the wait list. */
+		for (i = 0; i < MAX_PLIST_NUM; i++) {
+			struct discard_cmd *dc, *tmp;
+
+			list_for_each_entry_safe(dc, tmp, &dcc->pend_list[i], list)
+				__detach_discard_cmd(dcc, dc);
+		}
+	}
+	release_discard_addrs(sbi);
+	mutex_unlock(&dcc->cmd_lock);
+	/* nr_discards records uncommitted entry-cache work, not a live
+	 * command; do not zero it to manufacture an idle controller. */
+}
+
+#endif
+
 /*
  * Should call clear_prefree_segments after checkpoint is done.
  */
@@ -1583,7 +1831,11 @@ skip:
 	wake_up(&SM_I(sbi)->dcc_info->discard_wait_queue);
 }
 
+#ifdef CONFIG_QUOTA
+static int create_discard_cmd_control(struct f2fs_sb_info *sbi, bool defer_start)
+#else
 static int create_discard_cmd_control(struct f2fs_sb_info *sbi)
+#endif
 {
 	dev_t dev = sbi->sb->s_bdev->bd_dev;
 	struct discard_cmd_control *dcc;
@@ -1591,6 +1843,10 @@ static int create_discard_cmd_control(struct f2fs_sb_info *sbi)
 
 	if (SM_I(sbi)->dcc_info) {
 		dcc = SM_I(sbi)->dcc_info;
+#ifdef CONFIG_QUOTA
+		if (defer_start)
+			return -EBUSY;
+#endif
 		goto init_thread;
 	}
 
@@ -1603,6 +1859,9 @@ static int create_discard_cmd_control(struct f2fs_sb_info *sbi)
 		INIT_LIST_HEAD(&dcc->pend_list[i]);
 	INIT_LIST_HEAD(&dcc->wait_list);
 	mutex_init(&dcc->cmd_lock);
+#ifdef CONFIG_QUOTA
+	mutex_init(&dcc->transition_lock);
+#endif
 	atomic_set(&dcc->issued_discard, 0);
 	atomic_set(&dcc->issing_discard, 0);
 	atomic_set(&dcc->discard_cmd_cnt, 0);
@@ -1613,6 +1872,15 @@ static int create_discard_cmd_control(struct f2fs_sb_info *sbi)
 
 	init_waitqueue_head(&dcc->discard_wait_queue);
 	SM_I(sbi)->dcc_info = dcc;
+#ifdef CONFIG_QUOTA
+	if (defer_start) {
+		/* Future hidden mount: all allocation/queues are ready, but
+		 * no worker may run before immutable identity is established.
+		 */
+		ACCESS_ONCE(dcc->transition_paused) = true;
+		return 0;
+	}
+#endif
 init_thread:
 	dcc->f2fs_issue_discard = kthread_run(issue_discard_thread, sbi,
 				"f2fs_discard-%u:%u", MAJOR(dev), MINOR(dev));
@@ -1625,6 +1893,46 @@ init_thread:
 
 	return err;
 }
+
+#ifdef CONFIG_QUOTA
+/* Future initial hidden mount owns s_umount and the lifecycle writer.
+ * Keep the allocated controller on thread preparation failure. The manager
+ * owner, not thread creation, is responsible for its eventual destruction.
+ */
+int f2fs_prepare_discard_thread_locked(struct f2fs_sb_info *sbi)
+{
+	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
+	struct task_struct *task;
+	dev_t dev = sbi->sb->s_bdev->bd_dev;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (!f2fs_has_hidden_quota_identity(sbi) || !dcc ||
+			dcc->f2fs_issue_discard ||
+			!ACCESS_ONCE(dcc->transition_paused))
+		return -EINVAL;
+	task = kthread_create(issue_discard_thread, sbi,
+			"f2fs_discard-%u:%u", MAJOR(dev), MINOR(dev));
+	if (IS_ERR(task))
+		return PTR_ERR(task);
+	dcc->f2fs_issue_discard = task;
+	return 0;
+}
+
+/* Start only the prepared task, leaving its pause state controlled by
+ * the explicit hidden transition owner. A clean RO mount stays paused.
+ */
+void f2fs_wake_discard_thread_locked(struct f2fs_sb_info *sbi)
+{
+	struct discard_cmd_control *dcc = SM_I(sbi)->dcc_info;
+
+	lockdep_assert_held(&sbi->sb->s_umount);
+	lockdep_assert_held(&sbi->hidden_quota_lifecycle_sem);
+	if (f2fs_has_hidden_quota_identity(sbi) && dcc &&
+			dcc->f2fs_issue_discard)
+		wake_up_process(dcc->f2fs_issue_discard);
+}
+#endif
 
 static void destroy_discard_cmd_control(struct f2fs_sb_info *sbi)
 {
@@ -3434,7 +3742,12 @@ static void init_min_max_mtime(struct f2fs_sb_info *sbi)
 	mutex_unlock(&sit_i->sentry_lock);
 }
 
+#ifdef CONFIG_QUOTA
+static int build_segment_manager_common(struct f2fs_sb_info *sbi,
+					bool defer_discard)
+#else
 int build_segment_manager(struct f2fs_sb_info *sbi)
+#endif
 {
 	struct f2fs_super_block *raw_super = F2FS_RAW_SUPER(sbi);
 	struct f2fs_checkpoint *ckpt = F2FS_CKPT(sbi);
@@ -3469,13 +3782,25 @@ int build_segment_manager(struct f2fs_sb_info *sbi)
 
 	INIT_LIST_HEAD(&sm_info->sit_entry_set);
 
+#ifdef CONFIG_QUOTA
+	if (defer_discard) {
+		/* The unpublished owner needs direct flush, not a worker. */
+		err = f2fs_prepare_flush_cmd_control(sbi);
+		if (err)
+			return err;
+	} else
+#endif
 	if (!f2fs_readonly(sbi->sb)) {
 		err = create_flush_cmd_control(sbi);
 		if (err)
 			return err;
 	}
 
+#ifdef CONFIG_QUOTA
+	err = create_discard_cmd_control(sbi, defer_discard);
+#else
 	err = create_discard_cmd_control(sbi);
+#endif
 	if (err)
 		return err;
 
@@ -3500,6 +3825,21 @@ int build_segment_manager(struct f2fs_sb_info *sbi)
 	init_min_max_mtime(sbi);
 	return 0;
 }
+
+#ifdef CONFIG_QUOTA
+int build_segment_manager(struct f2fs_sb_info *sbi)
+{
+	return build_segment_manager_common(sbi, false);
+}
+
+/* No worker start or hidden admission: future clean initial mount must
+ * establish real ownership and prepare the task before publication.
+ */
+int f2fs_build_segment_manager_deferred_discard(struct f2fs_sb_info *sbi)
+{
+	return build_segment_manager_common(sbi, true);
+}
+#endif
 
 static void discard_dirty_segmap(struct f2fs_sb_info *sbi,
 		enum dirty_type dirty_type)

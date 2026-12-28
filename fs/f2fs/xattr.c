@@ -722,6 +722,11 @@ int f2fs_setxattr(struct inode *inode, int index, const char *name,
 	if (ipage)
 		return __f2fs_setxattr(inode, index, name, value,
 						size, ipage, flags);
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		err = f2fs_initialize_dquot(inode);
+		if (err)
+			return err;
+	}
 	f2fs_balance_fs(sbi, true);
 
 	f2fs_lock_op(sbi);
