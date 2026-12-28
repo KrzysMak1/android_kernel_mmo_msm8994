@@ -1198,12 +1198,13 @@ static int f2fs_mpage_readpages(struct address_space *mapping,
 	sector_t last_block_in_file;
 	sector_t block_nr;
 	struct f2fs_map_blocks map;
+	pgoff_t next_pgofs = 0;
 
 	map.m_pblk = 0;
 	map.m_lblk = 0;
 	map.m_len = 0;
 	map.m_flags = 0;
-	map.m_next_pgofs = NULL;
+	map.m_next_pgofs = &next_pgofs;
 
 	for (page_idx = 0; nr_pages; page_idx++, nr_pages--) {
 
@@ -1228,24 +1229,35 @@ static int f2fs_mpage_readpages(struct address_space *mapping,
 		/*
 		 * Map blocks using the previous result first.
 		 */
-		if ((map.m_flags & F2FS_MAP_MAPPED) &&
-				block_in_file > map.m_lblk &&
-				block_in_file < (map.m_lblk + map.m_len))
+		if (map.m_flags & F2FS_MAP_MAPPED) {
+			if (block_in_file > map.m_lblk &&
+					block_in_file < (map.m_lblk + map.m_len))
+				goto got_it;
+		} else if (block_in_file > map.m_lblk &&
+				block_in_file < next_pgofs) {
+			/* Reuse the confirmed hole within this read batch. */
 			goto got_it;
+		}
 
 		/*
 		 * Then do more f2fs_map_blocks() calls until we are
 		 * done with this page.
 		 */
 		map.m_flags = 0;
+		next_pgofs = 0;
 
 		if (block_in_file < last_block) {
 			map.m_lblk = block_in_file;
 			map.m_len = last_block - block_in_file;
 
 			if (f2fs_map_blocks(inode, &map, 0,
-						F2FS_GET_BLOCK_READ))
+						F2FS_GET_BLOCK_READ)) {
+				next_pgofs = 0;
 				goto set_error_page;
+			}
+			if (!(map.m_flags & F2FS_MAP_MAPPED) &&
+					next_pgofs > last_block)
+				next_pgofs = last_block;
 		}
 got_it:
 		if ((map.m_flags & F2FS_MAP_MAPPED)) {
