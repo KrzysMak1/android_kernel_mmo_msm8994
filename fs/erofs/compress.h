@@ -24,7 +24,10 @@ static inline bool z_erofs_compressed_packed(struct inode *inode)
 #ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
 	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
 
-	return erofs_whole_fragments(sbi) && !erofs_fragment_lz4_8k(sbi) &&
+	return erofs_whole_fragments(sbi) &&
+	       (!erofs_fragment_lz4_8k(sbi) ||
+		(IS_ENABLED(CONFIG_EROFS_FS_PARTIAL_FRAGMENTS_LZ4_8K_PACKED) &&
+		 EROFS_I(inode)->inode_isize == sizeof(struct erofs_inode_compact))) &&
 	       EROFS_I(inode)->nid == sbi->packed_nid &&
 	       EROFS_I(inode)->datalayout == EROFS_INODE_FLAT_COMPRESSION;
 #else
@@ -48,7 +51,8 @@ static inline bool z_erofs_partial_fragment(struct inode *inode)
 }
 /* The fragment owner uses separate physical inputs, never metadata input.
  * The selected wide profile permits a second LZ4 input page only; the
- * packed inode remains flat and the interlaced literal remains one page.
+ * packed inode has its own narrower physical limit; the interlaced
+ * literal remains one page.
  */
 static inline bool z_erofs_fragment_blocks_allowed(struct erofs_sb_info *sbi,
 						   u8 runtime,
@@ -60,6 +64,15 @@ static inline bool z_erofs_fragment_blocks_allowed(struct erofs_sb_info *sbi,
 		return false;
 	return blocks == 1 || (blocks == 2 && erofs_fragment_lz4_8k(sbi) &&
 			      erofs_lz4_multiblock_supported(sbi, 2 * PAGE_SIZE));
+}
+
+/* The wide ordinary file policy never widens the held packed owner. */
+static inline bool z_erofs_fragment_inode_blocks_allowed(struct inode *inode,
+							 u8 runtime,
+							 unsigned int blocks)
+{
+	return z_erofs_fragment_blocks_allowed(EROFS_I_SB(inode), runtime, blocks) &&
+	       (!z_erofs_compressed_packed(inode) || blocks == 1);
 }
 
 static inline bool z_erofs_compressed_fragment(struct inode *inode)

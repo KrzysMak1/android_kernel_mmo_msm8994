@@ -175,10 +175,10 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 		}
 
 		vi->z_logical_clusterbits = LOG_BLOCK_SIZE + (h->h_clusterbits & 7);
-		/* The separately checked fragment header owns its offset
-		 * and advice. Do not interpret its offset as reserved bytes.
+		/* The separately checked fragment/packed header owns the
+		 * exact advice. A partial fragment also owns its offset.
 		 */
-		if (!z_erofs_partial_fragment(inode) &&
+		if (!z_erofs_compressed_fragment(inode) &&
 		    (erofs_sb_has_big_pcluster(EROFS_SB(sb)) ||
 		     erofs_sb_has_ztailpacking(EROFS_SB(sb))) &&
 		    (h->h_reserved1 || h->h_algorithmtype || h->h_clusterbits ||
@@ -660,6 +660,9 @@ static int z_erofs_get_extent_compressedlen(struct z_erofs_maprecorder *m,
 		return -EFSCORRUPTED;
 	}
 out:
+	/* A wide ordinary profile never grants wide packed-cluster input. */
+	if (z_erofs_compressed_packed(m->inode) && m->compressedlcs != 1)
+		return -EOPNOTSUPP;
 	#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
 	if (erofs_mixed_config(m->inode->i_sb)) {
 		if (!z_erofs_mixed_physical_blocks_allowed(
