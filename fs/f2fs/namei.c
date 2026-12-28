@@ -30,11 +30,16 @@ static struct inode *f2fs_new_inode(struct inode *dir, umode_t mode)
 	nid_t ino;
 	struct inode *inode;
 	bool nid_free = false;
-	int err;
+	int err, extra;
 
+	extra = f2fs_extra_attr_profile_size(sbi,
+				le32_to_cpu(sbi->raw_super->feature));
+	if (extra < 0)
+		return ERR_PTR(extra);
 	inode = new_inode(dir->i_sb);
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
+	F2FS_I(inode)->i_extra_isize = extra;
 
 	f2fs_lock_op(sbi);
 	if (!alloc_nid(sbi, &ino)) {
@@ -45,10 +50,13 @@ static struct inode *f2fs_new_inode(struct inode *dir, umode_t mode)
 	f2fs_unlock_op(sbi);
 
 	nid_free = true;
+	inode->i_ino = ino;
 
 	inode_init_owner(inode, dir, mode);
+	err = f2fs_init_project_id(inode, dir);
+	if (err)
+		goto fail;
 
-	inode->i_ino = ino;
 	inode->i_blocks = 0;
 	inode->i_mtime = inode->i_atime = inode->i_ctime = current_time(inode);
 	inode->i_generation = sbi->s_next_generation++;
@@ -59,11 +67,18 @@ static struct inode *f2fs_new_inode(struct inode *dir, umode_t mode)
 		goto fail;
 	}
 
-	dquot_initialize(inode);
-
-	err = dquot_alloc_inode(inode);
+	err = f2fs_initialize_dquot(inode);
 	if (err)
 		goto fail_drop;
+
+	/* Legacy mode reserves here; hidden accounting follows the actual
+	 * inode node allocation and removal.
+	 */
+	if (!f2fs_use_hidden_quota_accounting(inode)) {
+		err = dquot_alloc_inode(inode);
+		if (err)
+			goto fail_drop;
+	}
 
 	/* If the directory encrypted, then we should encrypt the inode. */
 	if (f2fs_encrypted_inode(dir) && f2fs_may_encrypt(inode))
@@ -155,7 +170,9 @@ static int f2fs_create(struct inode *dir, struct dentry *dentry, umode_t mode,
 	nid_t ino = 0;
 	int err;
 
-	dquot_initialize(dir);
+	err = f2fs_initialize_dquot(dir);
+	if (err)
+		return err;
 
 	inode = f2fs_new_inode(dir, mode);
 	if (IS_ERR(inode))
@@ -190,7 +207,39 @@ out:
 	return err;
 }
 
+#ifdef CONFIG_QUOTA
+/*
+ * VFS already owns the destination parent and link source (or rename
+ * parent(s) and victim). In particular, old VFS rename does NOT lock the
+ * source inode. Serialize project changes without acquiring another inode
+ * mutex, and keep the reader through the existing namespace mutation.
+ */
+static bool f2fs_project_namespace_owned(struct f2fs_sb_info *sbi)
+{
+	return is_sbi_flag_set(sbi, SBI_EXTRA_ATTR_PROJECT_8B_SELECTED) ||
+		sbi->sb->dq_op == &f2fs_hidden_project_quota_operations;
+}
+
+static int f2fs_project_namespace_check(struct inode *dir, struct inode *inode)
+{
+	struct f2fs_inode_info *di = F2FS_I(dir), *fi = F2FS_I(inode);
+
+	if (!f2fs_project_ops_selected(F2FS_I_SB(dir)) ||
+	    di->i_extra_isize != F2FS_EXTRA_ATTR_PROJECT_8B_SIZE ||
+	    fi->i_extra_isize != F2FS_EXTRA_ATTR_PROJECT_8B_SIZE ||
+	    !f2fs_valid_project_id(di->i_projid) ||
+	    !f2fs_valid_project_id(fi->i_projid))
+		return -EIO;
+	if ((di->i_flags & F2FS_PROJINHERIT_FL) &&
+	    !projid_eq(di->i_projid, fi->i_projid))
+		return -EXDEV;
+	return 0;
+}
+
+static int f2fs_link_common(struct dentry *old_dentry, struct inode *dir,
+#else
 static int f2fs_link(struct dentry *old_dentry, struct inode *dir,
+#endif
 		struct dentry *dentry)
 {
 	struct inode *inode = d_inode(old_dentry);
@@ -201,7 +250,9 @@ static int f2fs_link(struct dentry *old_dentry, struct inode *dir,
 			!fscrypt_has_permitted_context(dir, inode))
 		return -EPERM;
 
-	dquot_initialize(dir);
+	err = f2fs_initialize_dquot(dir);
+	if (err)
+		return err;
 
 	f2fs_balance_fs(sbi, true);
 
@@ -227,7 +278,30 @@ out:
 	return err;
 }
 
+#ifdef CONFIG_QUOTA
+static int f2fs_link(struct dentry *old_dentry, struct inode *dir,
+		struct dentry *dentry)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(dir);
+	int err;
+
+	if (!f2fs_project_namespace_owned(sbi))
+		return f2fs_link_common(old_dentry, dir, dentry);
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return -EAGAIN;
+	down_read(&sbi->project_namespace_sem);
+	err = f2fs_project_namespace_check(dir, d_inode(old_dentry));
+	if (!err)
+		err = f2fs_link_common(old_dentry, dir, dentry);
+	up_read(&sbi->project_namespace_sem);
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return err;
+}
+
+static struct dentry *f2fs_get_parent_common(struct dentry *child)
+#else
 struct dentry *f2fs_get_parent(struct dentry *child)
+#endif
 {
 	struct qstr dotdot = QSTR_INIT("..", 2);
 	struct page *page;
@@ -237,8 +311,22 @@ struct dentry *f2fs_get_parent(struct dentry *child)
 			return ERR_CAST(page);
 		return ERR_PTR(-ENOENT);
 	}
-	return d_obtain_alias(f2fs_iget(child->d_sb, ino));
+	return d_obtain_alias(f2fs_iget_public(child->d_sb, ino));
 }
+
+#ifdef CONFIG_QUOTA
+struct dentry *f2fs_get_parent(struct dentry *child)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(child->d_sb);
+	struct dentry *parent;
+
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return ERR_PTR(-EAGAIN);
+	parent = f2fs_get_parent_common(child);
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return parent;
+}
+#endif
 
 static int __recover_dot_dentries(struct inode *dir, nid_t pino)
 {
@@ -256,6 +344,11 @@ static int __recover_dot_dentries(struct inode *dir, nid_t pino)
 		return 0;
 	}
 
+	if (f2fs_use_hidden_quota_accounting(dir)) {
+		err = f2fs_initialize_dquot(dir);
+		if (err)
+			return err;
+	}
 	f2fs_balance_fs(sbi, true);
 
 	f2fs_lock_op(sbi);
@@ -290,8 +383,13 @@ out:
 	return err;
 }
 
+#ifdef CONFIG_QUOTA
+static struct dentry *f2fs_lookup_common(struct inode *dir, struct dentry *dentry,
+		unsigned int flags)
+#else
 static struct dentry *f2fs_lookup(struct inode *dir, struct dentry *dentry,
 		unsigned int flags)
+#endif
 {
 	struct inode *inode = NULL;
 	struct f2fs_dir_entry *de;
@@ -329,7 +427,7 @@ static struct dentry *f2fs_lookup(struct inode *dir, struct dentry *dentry,
 	f2fs_dentry_kunmap(dir, page);
 	f2fs_put_page(page, 0);
 
-	inode = f2fs_iget(dir->i_sb, ino);
+	inode = f2fs_iget_public(dir->i_sb, ino);
 	if (IS_ERR(inode))
 		return ERR_CAST(inode);
 
@@ -360,6 +458,22 @@ err_out:
 	return ERR_PTR(err);
 }
 
+#ifdef CONFIG_QUOTA
+/* Includes inline dot recovery, not just the initial iget. */
+static struct dentry *f2fs_lookup(struct inode *dir, struct dentry *dentry,
+		unsigned int flags)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(dir);
+	struct dentry *result;
+
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return ERR_PTR(-EAGAIN);
+	result = f2fs_lookup_common(dir, dentry, flags);
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return result;
+}
+#endif
+
 static int f2fs_unlink(struct inode *dir, struct dentry *dentry)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(dir);
@@ -370,7 +484,13 @@ static int f2fs_unlink(struct inode *dir, struct dentry *dentry)
 
 	trace_f2fs_unlink_enter(dir, dentry);
 
-	dquot_initialize(dir);
+	err = f2fs_initialize_dquot(dir);
+	if (err)
+		goto fail;
+	err = f2fs_initialize_dquot(inode);
+	if (err)
+		goto fail;
+	err = -ENOENT;
 
 	de = f2fs_find_entry(dir, &dentry->d_name, &page);
 	if (!de) {
@@ -446,7 +566,9 @@ static int f2fs_symlink(struct inode *dir, struct dentry *dentry,
 	if (disk_link.len > dir->i_sb->s_blocksize)
 		return -ENAMETOOLONG;
 
-	dquot_initialize(dir);
+	err = f2fs_initialize_dquot(dir);
+	if (err)
+		return err;
 
 	inode = f2fs_new_inode(dir, S_IFLNK | S_IRWXUGO);
 	if (IS_ERR(inode))
@@ -535,7 +657,9 @@ static int f2fs_mkdir(struct inode *dir, struct dentry *dentry, umode_t mode)
 	struct inode *inode;
 	int err;
 
-	dquot_initialize(dir);
+	err = f2fs_initialize_dquot(dir);
+	if (err)
+		return err;
 
 	inode = f2fs_new_inode(dir, S_IFDIR | mode);
 	if (IS_ERR(inode))
@@ -588,7 +712,9 @@ static int f2fs_mknod(struct inode *dir, struct dentry *dentry,
 	if (!new_valid_dev(rdev))
 		return -EINVAL;
 
-	dquot_initialize(dir);
+	err = f2fs_initialize_dquot(dir);
+	if (err)
+		return err;
 
 	inode = f2fs_new_inode(dir, mode);
 	if (IS_ERR(inode))
@@ -626,7 +752,9 @@ static int __f2fs_tmpfile(struct inode *dir, struct dentry *dentry,
 	struct inode *inode;
 	int err;
 
-	dquot_initialize(dir);
+	err = f2fs_initialize_dquot(dir);
+	if (err)
+		return err;
 
 	inode = f2fs_new_inode(dir, mode);
 	if (IS_ERR(inode))
@@ -694,7 +822,11 @@ static int f2fs_create_whiteout(struct inode *dir, struct inode **whiteout)
 }
 #endif
 
+#ifdef CONFIG_QUOTA
+static int f2fs_rename_common(struct inode *old_dir, struct dentry *old_dentry,
+#else
 static int f2fs_rename(struct inode *old_dir, struct dentry *old_dentry,
+#endif
 			struct inode *new_dir, struct dentry *new_dentry)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(old_dir);
@@ -720,9 +852,18 @@ static int f2fs_rename(struct inode *old_dir, struct dentry *old_dentry,
 		goto out;
 	}
 
-	dquot_initialize(old_dir);
-
-	dquot_initialize(new_dir);
+	err = f2fs_initialize_dquot(old_dir);
+	if (err)
+		goto out;
+	err = f2fs_initialize_dquot(new_dir);
+	if (err)
+		goto out;
+	if (new_inode) {
+		err = f2fs_initialize_dquot(new_inode);
+		if (err)
+			goto out;
+	}
+	err = -ENOENT;
 
 	old_entry = f2fs_find_entry(old_dir, &old_dentry->d_name, &old_page);
 	if (!old_entry) {
@@ -858,6 +999,27 @@ out:
 	return err;
 }
 
+#ifdef CONFIG_QUOTA
+static int f2fs_rename(struct inode *old_dir, struct dentry *old_dentry,
+			struct inode *new_dir, struct dentry *new_dentry)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(old_dir);
+	int err;
+
+	if (!f2fs_project_namespace_owned(sbi))
+		return f2fs_rename_common(old_dir, old_dentry, new_dir, new_dentry);
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return -EAGAIN;
+	down_read(&sbi->project_namespace_sem);
+	err = f2fs_project_namespace_check(new_dir, d_inode(old_dentry));
+	if (!err)
+		err = f2fs_rename_common(old_dir, old_dentry, new_dir, new_dentry);
+	up_read(&sbi->project_namespace_sem);
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return err;
+}
+#endif
+
 #if 0
 static int f2fs_cross_rename(struct inode *old_dir, struct dentry *old_dentry,
 			     struct inode *new_dir, struct dentry *new_dentry)
@@ -884,9 +1046,13 @@ static int f2fs_cross_rename(struct inode *old_dir, struct dentry *old_dentry,
 			 !fscrypt_has_permitted_context(old_dir, new_inode)))
 		return -EPERM;
 
-	dquot_initialize(old_dir);
-
-	dquot_initialize(new_dir);
+	err = f2fs_initialize_dquot(old_dir);
+	if (err)
+		goto out;
+	err = f2fs_initialize_dquot(new_dir);
+	if (err)
+		goto out;
+	err = -ENOENT;
 
 	old_entry = f2fs_find_entry(old_dir, &old_dentry->d_name, &old_page);
 	if (!old_entry) {

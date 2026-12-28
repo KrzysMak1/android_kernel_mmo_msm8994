@@ -16,6 +16,15 @@ config F2FS_FS
 
 	  If unsure, say N.
 
+config F2FS_FS_EXTRA_ATTR_4B
+	bool "F2FS four-byte extra inode attribute layout"
+	depends on F2FS_FS && !F2FS_FS_ENCRYPTION
+	default n
+	help
+	  Admit the standard EXTRA_ATTR-only feature profile and its four-byte
+	  extra inode area. This does not enable project quota, quota inodes,
+	  encryption, verity or other extended inode formats.
+
 config F2FS_STAT_FS
 	bool "F2FS Status Information"
 	depends on F2FS_FS && DEBUG_FS
@@ -84,6 +93,28 @@ config F2FS_FS_ENCRYPTION
 	  feature is similar to ecryptfs, but it is more memory
 	  efficient since it avoids caching the encrypted and
 	  decrypted pages in the page cache.
+
+config F2FS_HIDDEN_QUOTA_CLEAN
+	bool "F2FS clean hidden UID/GID quota profile"
+	depends on F2FS_FS=y && F2FS_FS_EXTRA_ATTR_4B && QUOTA && QFMT_V2=y
+	depends on !F2FS_FS_ENCRYPTION
+	default n
+	help
+	  Experimental clean-mount owner for the exact standard 0x88
+	  four-byte EXTRA_ATTR and hidden UID/GID quota inode profile.
+	  Requires two agreeing immutable superblock copies and clean
+	  checkpoint ownership. Does not select project quota, encryption,
+	  verity, dirty replay or live remount support.
+
+config F2FS_HIDDEN_QUOTA_PROJECT_CLEAN
+	bool "F2FS clean hidden UID/GID/project quota profile"
+	depends on F2FS_HIDDEN_QUOTA_CLEAN
+	default n
+	help
+	  Experimental clean-mount owner for the exact standard 0x98
+	  eight-byte EXTRA_ATTR, project ID and hidden UID/GID/project
+	  quota inode profile. This does not select encryption, verity,
+	  dirty replay or live remount support.
 
 config F2FS_IO_TRACE
 	bool "F2FS IO tracer"

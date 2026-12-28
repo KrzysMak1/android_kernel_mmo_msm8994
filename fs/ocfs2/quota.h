@@ -38,7 +38,7 @@ struct ocfs2_recovery_chunk {
 };
 
 struct ocfs2_quota_recovery {
-	struct list_head r_list[MAXQUOTAS];	/* List of chunks to recover */
+	struct list_head r_list[VFS_UGQUOTAS];	/* List of chunks to recover */
 };
 
 /* In-memory structure with quota header information */

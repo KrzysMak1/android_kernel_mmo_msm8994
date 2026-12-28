@@ -50,11 +50,18 @@
 
 #undef USRQUOTA
 #undef GRPQUOTA
+#undef PRJQUOTA
 enum quota_type {
 	USRQUOTA = 0,		/* element used for user quotas */
 	GRPQUOTA = 1,		/* element used for group quotas */
 	PRJQUOTA = 2,		/* element used for project quotas */
 };
+
+/* Type masks are capabilities; generic storage can hold all three slots. */
+#define QTYPE_MASK_USR (1U << USRQUOTA)
+#define QTYPE_MASK_GRP (1U << GRPQUOTA)
+#define QTYPE_MASK_PRJ (1U << PRJQUOTA)
+#define VFS_UGQUOTAS (GRPQUOTA + 1)
 
 typedef __kernel_uid32_t qid_t; /* Type in which we store ids in memory */
 typedef long long qsize_t;	/* Type in which we store sizes */
@@ -312,6 +319,7 @@ struct dquot_operations {
 	/* get reserved quota for delayed alloc, value returned is managed by
 	 * quota code only */
 	qsize_t *(*get_reserved_space) (struct inode *);
+	int (*get_projid) (struct inode *, kprojid_t *);/* Get project ID */
 };
 
 struct path;
@@ -328,6 +336,8 @@ struct quotactl_ops {
 	int (*set_dqblk)(struct super_block *, struct kqid, struct fs_disk_quota *);
 	int (*get_xstate)(struct super_block *, struct fs_quota_stat *);
 	int (*set_xstate)(struct super_block *, unsigned int, int);
+	/* Optional filesystem-owned sync; global Q_SYNC reports its errors. */
+	int (*quota_sync_checked)(struct super_block *, int);
 };
 
 struct quota_format_type {

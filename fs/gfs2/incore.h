@@ -273,8 +273,8 @@ struct gfs2_blkreserv {
 	u64 rs_inum;                  /* Inode number for reservation */
 
 	/* ancillary quota stuff */
-	struct gfs2_quota_data *rs_qa_qd[2 * MAXQUOTAS];
-	struct gfs2_holder rs_qa_qd_ghs[2 * MAXQUOTAS];
+	struct gfs2_quota_data *rs_qa_qd[2 * VFS_UGQUOTAS];
+	struct gfs2_holder rs_qa_qd_ghs[2 * VFS_UGQUOTAS];
 	unsigned int rs_qa_qd_num;
 };
 

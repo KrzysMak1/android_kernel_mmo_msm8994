@@ -44,6 +44,8 @@ void inode_sub_rsv_space(struct inode *inode, qsize_t number);
 void inode_reclaim_rsv_space(struct inode *inode, qsize_t number);
 
 void dquot_initialize(struct inode *inode);
+int dquot_initialize_checked(struct inode *inode);
+bool dquot_initialize_needed(struct inode *inode);
 void dquot_drop(struct inode *inode);
 struct dquot *dqget(struct super_block *sb, struct kqid qid);
 void dqput(struct dquot *dquot);
@@ -80,12 +82,15 @@ int dquot_file_open(struct inode *inode, struct file *file);
 
 int dquot_enable(struct inode *inode, int type, int format_id,
 	unsigned int flags);
+int dquot_enable_sysfile_checked(struct inode *inode, int type, int format_id,
+	unsigned int flags);
 int dquot_quota_on(struct super_block *sb, int type, int format_id,
  	struct path *path);
 int dquot_quota_on_mount(struct super_block *sb, char *qf_name,
  	int format_id, int type);
 int dquot_quota_off(struct super_block *sb, int type);
 int dquot_writeback_dquots(struct super_block *sb, int type);
+int dquot_writeback_dquots_checked(struct super_block *sb, int type);
 int dquot_quota_sync(struct super_block *sb, int type);
 int dquot_get_dqinfo(struct super_block *sb, int type, struct if_dqinfo *ii);
 int dquot_set_dqinfo(struct super_block *sb, int type, struct if_dqinfo *ii);
@@ -93,9 +98,23 @@ int dquot_get_dqblk(struct super_block *sb, struct kqid id,
 		struct fs_disk_quota *di);
 int dquot_set_dqblk(struct super_block *sb, struct kqid id,
 		struct fs_disk_quota *di);
+int dquot_get_dqblk_checked(struct super_block *sb, struct kqid id,
+			   struct fs_disk_quota *di);
+int dquot_set_dqblk_checked(struct super_block *sb, struct kqid id,
+			   struct fs_disk_quota *di);
+int dquot_set_dqinfo_checked(struct super_block *sb, int type,
+			     struct if_dqinfo *ii);
 
 int __dquot_transfer(struct inode *inode, struct dquot **transfer_to);
 int dquot_transfer(struct inode *inode, struct iattr *iattr);
+int dquot_transfer_checked(struct inode *inode, struct iattr *iattr);
+struct dquot *dquot_prepare_project_transfer(struct inode *inode, kprojid_t projid);
+int dquot_transfer_project_prepared(struct inode *inode, kprojid_t old,
+				    kprojid_t new, struct dquot **prepared);
+int dquot_prepare_owner_transfer(struct inode *inode, struct iattr *attr,
+				 struct dquot **prepared, unsigned int *mask);
+int dquot_transfer_owner_prepared(struct inode *inode, struct iattr *attr,
+				  struct dquot **prepared, unsigned int mask);
 
 static inline struct mem_dqinfo *sb_dqinfo(struct super_block *sb, int type)
 {
@@ -199,6 +218,11 @@ static inline int sb_has_quota_active(struct super_block *sb, int type)
 
 static inline void dquot_initialize(struct inode *inode)
 {
+}
+
+static inline bool dquot_initialize_needed(struct inode *inode)
+{
+	return false;
 }
 
 static inline void dquot_drop(struct inode *inode)

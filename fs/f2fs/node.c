@@ -19,6 +19,9 @@
 #include "f2fs.h"
 #include "node.h"
 #include "segment.h"
+#ifdef CONFIG_QUOTA
+#include "xattr.h"
+#endif
 #include "trace.h"
 #include <trace/events/f2fs.h>
 
@@ -664,7 +667,7 @@ int get_dnode_of_data(struct dnode_of_data *dn, pgoff_t index, int mode)
 	dn->nid = nids[level];
 	dn->ofs_in_node = offset[level];
 	dn->node_page = npage[level];
-	dn->data_blkaddr = datablock_addr(dn->node_page, dn->ofs_in_node);
+	dn->data_blkaddr = datablock_addr(dn->inode, dn->node_page, dn->ofs_in_node);
 	return 0;
 
 release_pages:
@@ -1362,7 +1365,7 @@ static int __write_node_page(struct page *page, bool atomic, bool *submitted,
 
 	if (unlikely(is_sbi_flag_set(sbi, SBI_POR_DOING)))
 		goto redirty_out;
-	if (unlikely(f2fs_cp_error(sbi)))
+	if (unlikely(f2fs_cp_error(sbi) || f2fs_hidden_selected_no_write(sbi)))
 		goto redirty_out;
 
 	/* get old block addr of this node page */
@@ -1376,6 +1379,11 @@ static int __write_node_page(struct page *page, bool atomic, bool *submitted,
 		down_read(&sbi->node_write);
 	}
 
+	if (!f2fs_hidden_terminal_write_begin(sbi, wbc->for_reclaim)) {
+		up_read(&sbi->node_write);
+		goto redirty_out;
+	}
+
 	get_node_info(sbi, nid, &ni);
 
 	/* This page is already truncated */
@@ -1384,6 +1392,7 @@ static int __write_node_page(struct page *page, bool atomic, bool *submitted,
 		dec_page_count(sbi, F2FS_DIRTY_NODES);
 		up_read(&sbi->node_write);
 		unlock_page(page);
+		f2fs_hidden_terminal_write_end(sbi);
 		return 0;
 	}
 
@@ -1412,6 +1421,7 @@ static int __write_node_page(struct page *page, bool atomic, bool *submitted,
 	if (submitted)
 		*submitted = fio.submitted;
 
+	f2fs_hidden_terminal_write_end(sbi);
 	return 0;
 
 redirty_out:
@@ -1702,7 +1712,8 @@ static int f2fs_write_node_pages(struct address_space *mapping,
 	struct blk_plug plug;
 	long diff;
 
-	if (unlikely(is_sbi_flag_set(sbi, SBI_POR_DOING)))
+	if (unlikely(is_sbi_flag_set(sbi, SBI_POR_DOING) ||
+			f2fs_hidden_selected_no_write(sbi)))
 		goto skip_write;
 
 	/* balancing f2fs's metadata in background */
@@ -2226,6 +2237,31 @@ int recover_xattr_data(struct inode *inode, struct page *page, block_t blkaddr)
 	set_node_addr(sbi, &ni, NULL_ADDR, false);
 
 recover_xnid:
+#ifdef CONFIG_QUOTA
+	/*
+	 * Mature replay allocates a fresh xattr node and uses the ordinary
+	 * charged node-page transaction. Do not ignore quota/space errors or
+	 * copy the old footer over that newly allocated node.
+	 */
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		struct dnode_of_data dn;
+
+		if (!alloc_nid(sbi, &new_xnid))
+			return -ENOSPC;
+		set_new_dnode(&dn, inode, NULL, NULL, new_xnid);
+		xpage = new_node_page(&dn, XATTR_NODE_OFFSET, NULL);
+		if (IS_ERR(xpage)) {
+			alloc_nid_failed(sbi, new_xnid);
+			return PTR_ERR(xpage);
+		}
+		alloc_nid_done(sbi, new_xnid);
+		update_inode_page(inode);
+		memcpy(F2FS_NODE(xpage), F2FS_NODE(page), VALID_XATTR_BLOCK_SIZE);
+		set_page_dirty(xpage);
+		f2fs_put_page(xpage, 1);
+		return 0;
+	}
+#endif
 	/* 2: update xattr nid in inode */
 	remove_free_nid(sbi, new_xnid);
 	f2fs_i_xnid_write(inode, new_xnid);
@@ -2255,7 +2291,16 @@ int recover_inode_page(struct f2fs_sb_info *sbi, struct page *page)
 	nid_t ino = ino_of_node(page);
 	struct node_info old_ni, new_ni;
 	struct page *ipage;
+	int extra;
+#ifdef CONFIG_QUOTA
+	bool hidden = f2fs_hidden_quota_cp_enabled(sbi);
+#endif
 
+	src = F2FS_INODE(page);
+	extra = f2fs_raw_extra_isize(src, f2fs_extra_attr_profile_size(sbi,
+					le32_to_cpu(sbi->raw_super->feature)));
+	if (extra < 0)
+		return extra;
 	get_node_info(sbi, ino, &old_ni);
 
 	if (unlikely(old_ni.blk_addr != NULL_ADDR))
@@ -2267,6 +2312,16 @@ retry:
 		goto retry;
 	}
 
+#ifdef CONFIG_QUOTA
+	if (hidden) {
+		int err = inc_valid_node_count(sbi, NULL, true);
+
+		if (err) {
+			f2fs_put_page(ipage, 1);
+			return err;
+		}
+	}
+#endif
 	/* Should not use this inode from free nid list */
 	remove_free_nid(sbi, ino);
 
@@ -2274,7 +2329,6 @@ retry:
 		SetPageUptodate(ipage);
 	fill_node_footer(ipage, ino, ino, 0, true);
 
-	src = F2FS_INODE(page);
 	dst = F2FS_INODE(ipage);
 
 	memcpy(dst, src, (unsigned long)&src->i_ext - (unsigned long)src);
@@ -2282,13 +2336,16 @@ retry:
 	dst->i_blocks = cpu_to_le64(1);
 	dst->i_links = cpu_to_le32(1);
 	dst->i_xattr_nid = 0;
-	dst->i_inline = src->i_inline & F2FS_INLINE_XATTR;
+	f2fs_recover_new_extra_geometry(dst, src, extra);
 
 	new_ni = old_ni;
 	new_ni.ino = ino;
 
-	if (unlikely(inc_valid_node_count(sbi, NULL, true)))
-		WARN_ON(1);
+#ifdef CONFIG_QUOTA
+	if (!hidden)
+#endif
+		if (unlikely(inc_valid_node_count(sbi, NULL, true)))
+			WARN_ON(1);
 	set_node_addr(sbi, &new_ni, NEW_ADDR, false);
 	inc_valid_inode_count(sbi);
 	set_page_dirty(ipage);
