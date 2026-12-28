@@ -664,7 +664,7 @@ int get_dnode_of_data(struct dnode_of_data *dn, pgoff_t index, int mode)
 	dn->nid = nids[level];
 	dn->ofs_in_node = offset[level];
 	dn->node_page = npage[level];
-	dn->data_blkaddr = datablock_addr(dn->node_page, dn->ofs_in_node);
+	dn->data_blkaddr = datablock_addr(dn->inode, dn->node_page, dn->ofs_in_node);
 	return 0;
 
 release_pages:
@@ -2255,7 +2255,13 @@ int recover_inode_page(struct f2fs_sb_info *sbi, struct page *page)
 	nid_t ino = ino_of_node(page);
 	struct node_info old_ni, new_ni;
 	struct page *ipage;
+	int extra;
 
+	src = F2FS_INODE(page);
+	extra = f2fs_raw_extra_isize(src, f2fs_extra_attr_profile_size(sbi,
+					le32_to_cpu(sbi->raw_super->feature)));
+	if (extra < 0)
+		return extra;
 	get_node_info(sbi, ino, &old_ni);
 
 	if (unlikely(old_ni.blk_addr != NULL_ADDR))
@@ -2274,7 +2280,6 @@ retry:
 		SetPageUptodate(ipage);
 	fill_node_footer(ipage, ino, ino, 0, true);
 
-	src = F2FS_INODE(page);
 	dst = F2FS_INODE(ipage);
 
 	memcpy(dst, src, (unsigned long)&src->i_ext - (unsigned long)src);
@@ -2282,7 +2287,7 @@ retry:
 	dst->i_blocks = cpu_to_le64(1);
 	dst->i_links = cpu_to_le32(1);
 	dst->i_xattr_nid = 0;
-	dst->i_inline = src->i_inline & F2FS_INLINE_XATTR;
+	f2fs_recover_new_extra_geometry(dst, src, extra);
 
 	new_ni = old_ni;
 	new_ni.ino = ino;

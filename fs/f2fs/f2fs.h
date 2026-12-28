@@ -114,6 +114,7 @@ struct f2fs_mount_info {
 
 #define F2FS_FEATURE_ENCRYPT	0x0001
 #define F2FS_FEATURE_BLKZONED	0x0002
+#define F2FS_FEATURE_EXTRA_ATTR	0x0008
 
 #define F2FS_HAS_FEATURE(sb, mask)					\
 	((F2FS_SB(sb)->raw_super->feature & cpu_to_le32(mask)) != 0)
@@ -440,16 +441,34 @@ struct f2fs_flush_device {
 	u32 segments;		/* # of segments to flush */
 };
 
+/* for inline stuff */
+#define DEF_INLINE_RESERVED_SIZE	1
+static inline int get_extra_isize(struct inode *inode);
+static inline size_t f2fs_max_inline_data(struct inode *inode);
+#define MAX_INLINE_DATA(inode)	f2fs_max_inline_data(inode)
+
+/* for inline dir */
+#define NR_INLINE_DENTRY(inode)	(MAX_INLINE_DATA(inode) * BITS_PER_BYTE / \
+				((SIZE_OF_DIR_ENTRY + F2FS_SLOT_LEN) * \
+				BITS_PER_BYTE + 1))
+#define INLINE_DENTRY_BITMAP_SIZE(inode)	((NR_INLINE_DENTRY(inode) + \
+					BITS_PER_BYTE - 1) / BITS_PER_BYTE)
+#define INLINE_RESERVED_SIZE(inode)	(MAX_INLINE_DATA(inode) - \
+				((SIZE_OF_DIR_ENTRY + F2FS_SLOT_LEN) * \
+				NR_INLINE_DENTRY(inode) + \
+				INLINE_DENTRY_BITMAP_SIZE(inode)))
+
 /*
  * For INODE and NODE manager
  */
 /* for directory operations */
 struct f2fs_dentry_ptr {
 	struct inode *inode;
-	const void *bitmap;
+	void *bitmap;
 	struct f2fs_dir_entry *dentry;
 	__u8 (*filename)[F2FS_SLOT_LEN];
 	int max;
+	int nr_bitmap;
 };
 
 static inline void make_dentry_ptr_block(struct inode *inode,
@@ -457,19 +476,26 @@ static inline void make_dentry_ptr_block(struct inode *inode,
 {
 	d->inode = inode;
 	d->max = NR_DENTRY_IN_BLOCK;
+	d->nr_bitmap = SIZE_OF_DENTRY_BITMAP;
 	d->bitmap = &t->dentry_bitmap;
 	d->dentry = t->dentry;
 	d->filename = t->filename;
 }
 
 static inline void make_dentry_ptr_inline(struct inode *inode,
-		struct f2fs_dentry_ptr *d, struct f2fs_inline_dentry *t)
+					struct f2fs_dentry_ptr *d, void *t)
 {
+	int entry_cnt = NR_INLINE_DENTRY(inode);
+	int bitmap_size = INLINE_DENTRY_BITMAP_SIZE(inode);
+	int reserved_size = INLINE_RESERVED_SIZE(inode);
+
 	d->inode = inode;
-	d->max = NR_INLINE_DENTRY;
-	d->bitmap = &t->dentry_bitmap;
-	d->dentry = t->dentry;
-	d->filename = t->filename;
+	d->max = entry_cnt;
+	d->nr_bitmap = bitmap_size;
+	d->bitmap = t;
+	d->dentry = t + bitmap_size + reserved_size;
+	d->filename = t + bitmap_size + reserved_size +
+					SIZE_OF_DIR_ENTRY * entry_cnt;
 }
 
 /*
@@ -620,6 +646,8 @@ struct f2fs_inode_info {
 	struct extent_tree *extent_tree;	/* cached extent_tree entry */
 	struct rw_semaphore dio_rwsem[2];/* avoid racing between dio and gc */
 	struct rw_semaphore i_mmap_sem;
+
+	int i_extra_isize;		/* size of extra space located in i_addr */
 };
 
 static inline void get_extent_info(struct extent_info *ext,
@@ -974,6 +1002,7 @@ enum {
 	SBI_POR_DOING,				/* recovery is doing or not */
 	SBI_NEED_SB_WRITE,			/* need to recover superblock */
 	SBI_NEED_CP,				/* need to checkpoint */
+	SBI_EXTRA_ATTR_4B_SELECTED,	/* immutable mount geometry */
 };
 
 enum {
@@ -1869,19 +1898,27 @@ static inline bool IS_INODE(struct page *page)
 	return RAW_IS_INODE(p);
 }
 
-static inline __le32 *blkaddr_in_node(struct f2fs_node *node)
+static inline __le32 *blkaddr_in_node(struct inode *inode,
+		struct f2fs_node *node)
 {
-	return RAW_IS_INODE(node) ? node->i.i_addr : node->dn.addr;
+	if (!RAW_IS_INODE(node))
+		return node->dn.addr;
+
+	/* Only the inode owner supplies a qualified in-memory layout.
+	 * Raw GC has no inode owner and remains legacy until its on-disk
+	 * descriptor is validated separately. No feature admission here.
+	 */
+	return node->i.i_addr + (inode ? get_extra_isize(inode) : 0);
 }
 
-static inline block_t datablock_addr(struct page *node_page,
-		unsigned int offset)
+static inline block_t datablock_addr(struct inode *inode,
+		struct page *node_page, unsigned int offset)
 {
 	struct f2fs_node *raw_node;
 	__le32 *addr_array;
 
 	raw_node = F2FS_NODE(node_page);
-	addr_array = blkaddr_in_node(raw_node);
+	addr_array = blkaddr_in_node(inode, raw_node);
 	return le32_to_cpu(addr_array[offset]);
 }
 
@@ -2077,6 +2114,109 @@ static inline void f2fs_i_pino_write(struct inode *inode, nid_t pino)
 	f2fs_mark_inode_dirty_sync(inode, true);
 }
 
+#define F2FS_EXTRA_ATTR_4B_SIZE \
+	(offsetof(struct f2fs_inode, i_projid) - \
+	 offsetof(struct f2fs_inode, i_extra_isize))
+
+/* Validate feature admission before choosing an on-disk superblock. */
+static inline bool f2fs_extra_attr_supported(u32 feature)
+{
+	if (!(feature & F2FS_FEATURE_EXTRA_ATTR))
+		return true;
+#ifdef CONFIG_F2FS_FS_EXTRA_ATTR_4B
+	return feature == F2FS_FEATURE_EXTRA_ATTR;
+#else
+	return false;
+#endif
+}
+
+/* The selected geometry is immutable after raw superblock ownership. */
+static inline int f2fs_extra_attr_profile_size(struct f2fs_sb_info *sbi,
+					       u32 feature)
+{
+	BUILD_BUG_ON(SBI_EXTRA_ATTR_4B_SELECTED >= BITS_PER_LONG);
+	if (!(feature & F2FS_FEATURE_EXTRA_ATTR))
+		return is_sbi_flag_set(sbi, SBI_EXTRA_ATTR_4B_SELECTED) ? -EINVAL : 0;
+	if (!is_sbi_flag_set(sbi, SBI_EXTRA_ATTR_4B_SELECTED) ||
+	    !f2fs_extra_attr_supported(feature))
+		return -EOPNOTSUPP;
+	return F2FS_EXTRA_ATTR_4B_SIZE;
+}
+
+/*
+ * The selected modern non-flexible layout recovers the unused xattr tail
+ * only for inline regular/symlink data. Keep directory-inline storage
+ * fixed even without an xattr flag; directory conversion uses the final
+ * external address capacity already (addrs_per_inode is unchanged).
+ * All legacy inline layouts retain their historical reserved tail.
+ */
+static inline size_t f2fs_inline_data_bytes(int extra, umode_t mode,
+					   bool inline_xattr)
+{
+	unsigned int tail = F2FS_INLINE_XATTR_ADDRS;
+
+	if (extra == F2FS_EXTRA_ATTR_4B_SIZE && !inline_xattr &&
+	    (S_ISREG(mode) || S_ISLNK(mode)))
+		tail = 0;
+	return sizeof(__le32) * (DEF_ADDRS_PER_INODE - extra / sizeof(__le32) -
+				  DEF_INLINE_RESERVED_SIZE - tail);
+}
+
+/* Disk units are bytes; existing address helpers consume whole words. */
+static inline int f2fs_raw_extra_isize(const struct f2fs_inode *ri,
+				      int expected)
+{
+	if (expected < 0)
+		return expected;
+	if (!expected)
+		return 0;
+	if (expected != F2FS_EXTRA_ATTR_4B_SIZE ||
+	    !(ri->i_inline & F2FS_EXTRA_ATTR) ||
+	    le16_to_cpu(ri->i_extra_isize) != expected ||
+	    le16_to_cpu(ri->i_inline_xattr_size) ||
+	    (ri->i_inline & ~(F2FS_INLINE_XATTR | F2FS_INLINE_DATA |
+			      F2FS_INLINE_DENTRY | F2FS_DATA_EXIST |
+			      F2FS_INLINE_DOTS | F2FS_EXTRA_ATTR)))
+		return -EINVAL;
+	if ((ri->i_inline & (F2FS_INLINE_DATA | F2FS_INLINE_DENTRY)) &&
+	    le64_to_cpu(ri->i_size) > f2fs_inline_data_bytes(expected,
+			le16_to_cpu(ri->i_mode), ri->i_inline & F2FS_INLINE_XATTR))
+		return -EINVAL;
+	return expected;
+}
+
+/* A logged inode must use the same immutable direct-address geometry. */
+static inline int f2fs_recover_extra_geometry(struct inode *inode,
+					      const struct f2fs_inode *ri)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	int extra = f2fs_raw_extra_isize(ri, f2fs_extra_attr_profile_size(sbi,
+					le32_to_cpu(sbi->raw_super->feature)));
+
+	if (extra < 0)
+		return extra;
+	if (extra != F2FS_I(inode)->i_extra_isize ||
+	    (extra && ((le16_to_cpu(ri->i_mode) & S_IFMT) !=
+		       (inode->i_mode & S_IFMT) ||
+		       !!(ri->i_inline & F2FS_INLINE_XATTR) !=
+		       !!is_inode_flag_set(inode, FI_INLINE_XATTR))))
+		return -EINVAL;
+	return 0;
+}
+
+/* The replay destination is zeroed and not yet a published inode owner. */
+static inline void f2fs_recover_new_extra_geometry(struct f2fs_inode *dst,
+						 const struct f2fs_inode *src,
+						 int extra)
+{
+	dst->i_inline = src->i_inline & F2FS_INLINE_XATTR;
+	if (extra == F2FS_EXTRA_ATTR_4B_SIZE) {
+		dst->i_inline |= F2FS_EXTRA_ATTR;
+		dst->i_extra_isize = cpu_to_le16(extra);
+		dst->i_inline_xattr_size = 0;
+	}
+}
+
 static inline void get_inline_info(struct inode *inode, struct f2fs_inode *ri)
 {
 	struct f2fs_inode_info *fi = F2FS_I(inode);
@@ -2096,6 +2236,11 @@ static inline void get_inline_info(struct inode *inode, struct f2fs_inode *ri)
 static inline void set_raw_inline(struct inode *inode, struct f2fs_inode *ri)
 {
 	ri->i_inline = 0;
+	if (F2FS_I(inode)->i_extra_isize == F2FS_EXTRA_ATTR_4B_SIZE) {
+		ri->i_inline |= F2FS_EXTRA_ATTR;
+		ri->i_extra_isize = cpu_to_le16(F2FS_EXTRA_ATTR_4B_SIZE);
+		ri->i_inline_xattr_size = 0;
+	}
 
 	if (is_inode_flag_set(inode, FI_INLINE_XATTR))
 		ri->i_inline |= F2FS_INLINE_XATTR;
@@ -2114,11 +2259,17 @@ static inline int f2fs_has_inline_xattr(struct inode *inode)
 	return is_inode_flag_set(inode, FI_INLINE_XATTR);
 }
 
+static inline size_t f2fs_max_inline_data(struct inode *inode)
+{
+	return f2fs_inline_data_bytes(F2FS_I(inode)->i_extra_isize,
+				      inode->i_mode, f2fs_has_inline_xattr(inode));
+}
+
 static inline unsigned int addrs_per_inode(struct inode *inode)
 {
 	if (f2fs_has_inline_xattr(inode))
-		return DEF_ADDRS_PER_INODE - F2FS_INLINE_XATTR_ADDRS;
-	return DEF_ADDRS_PER_INODE;
+		return CUR_ADDRS_PER_INODE(inode) - F2FS_INLINE_XATTR_ADDRS;
+	return CUR_ADDRS_PER_INODE(inode);
 }
 
 static inline void *inline_xattr_addr(struct page *page)
@@ -2177,11 +2328,12 @@ static inline bool f2fs_is_drop_cache(struct inode *inode)
 	return is_inode_flag_set(inode, FI_DROP_CACHE);
 }
 
-static inline void *inline_data_addr(struct page *page)
+static inline void *inline_data_addr(struct inode *inode, struct page *page)
 {
 	struct f2fs_inode *ri = F2FS_INODE(page);
+	int extra_size = get_extra_isize(inode);
 
-	return (void *)&(ri->i_addr[1]);
+	return (void *)&(ri->i_addr[extra_size + DEF_INLINE_RESERVED_SIZE]);
 }
 
 static inline int f2fs_has_inline_dentry(struct inode *inode)
@@ -2298,6 +2450,11 @@ static inline void f2fs_kvfree(void *ptr)
 		vfree(ptr);
 	else
 		kfree(ptr);
+}
+
+static inline int get_extra_isize(struct inode *inode)
+{
+	return F2FS_I(inode)->i_extra_isize / sizeof(__le32);
 }
 
 #define get_inode_mode(i) \

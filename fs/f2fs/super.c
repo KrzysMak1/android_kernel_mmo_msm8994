@@ -434,6 +434,9 @@ static struct inode *f2fs_alloc_inode(struct super_block *sb)
 #endif
 	/* Will be used by directory only */
 	fi->i_dir_level = F2FS_SB(sb)->dir_level;
+
+	fi->i_extra_isize = 0;
+
 	return &fi->vfs_inode;
 }
 
@@ -1291,10 +1294,13 @@ static const struct export_operations f2fs_export_ops = {
 	.get_parent = f2fs_get_parent,
 };
 
-static loff_t max_file_blocks(void)
+static loff_t max_file_blocks(struct f2fs_sb_info *sbi)
 {
 	loff_t result = (DEF_ADDRS_PER_INODE - F2FS_INLINE_XATTR_ADDRS);
 	loff_t leaf_count = ADDRS_PER_BLOCK;
+
+	if (is_sbi_flag_set(sbi, SBI_EXTRA_ATTR_4B_SELECTED))
+		result -= F2FS_EXTRA_ATTR_4B_SIZE / sizeof(__le32);
 
 	/* two direct node blocks */
 	result += (leaf_count * 2);
@@ -1438,6 +1444,11 @@ static int sanity_check_raw_super(struct f2fs_sb_info *sbi,
 		f2fs_msg(sb, KERN_INFO,
 			"Magic Mismatch, valid(0x%x) - read(0x%x)",
 			F2FS_SUPER_MAGIC, le32_to_cpu(raw_super->magic));
+		return 1;
+	}
+
+	if (!f2fs_extra_attr_supported(le32_to_cpu(raw_super->feature))) {
+		f2fs_msg(sb, KERN_INFO, "EXTRA_ATTR geometry not supported");
 		return 1;
 	}
 
@@ -1914,6 +1925,8 @@ try_onemore:
 
 	sb->s_fs_info = sbi;
 	sbi->raw_super = raw_super;
+	if (le32_to_cpu(raw_super->feature) == F2FS_FEATURE_EXTRA_ATTR)
+		set_sbi_flag(sbi, SBI_EXTRA_ATTR_4B_SELECTED);
 
 	/*
 	 * The BLKZONED feature indicates that the drive was formatted with
@@ -1940,7 +1953,7 @@ try_onemore:
 	if (err)
 		goto free_options;
 
-	sbi->max_file_blocks = max_file_blocks();
+	sbi->max_file_blocks = max_file_blocks(sbi);
 	sb->s_maxbytes = sbi->max_file_blocks <<
 				le32_to_cpu(raw_super->log_blocksize);
 	sb->s_max_links = F2FS_LINK_MAX;

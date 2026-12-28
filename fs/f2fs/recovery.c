@@ -256,6 +256,14 @@ static int find_fsync_dnodes(struct f2fs_sb_info *sbi, struct list_head *head,
 		if (!is_fsync_dnode(page))
 			goto next;
 
+		if (IS_INODE(page)) {
+			err = f2fs_raw_extra_isize(F2FS_INODE(page),
+				f2fs_extra_attr_profile_size(sbi,
+					le32_to_cpu(sbi->raw_super->feature)));
+			if (err < 0)
+				break;
+			err = 0;
+		}
 		entry = get_fsync_inode(head, ino_of_node(page));
 		if (!entry) {
 			if (!check_only &&
@@ -397,7 +405,7 @@ out:
 	return err == -ENOENT ? 0 : err;
 
 truncate_out:
-	if (datablock_addr(tdn.node_page, tdn.ofs_in_node) == blkaddr)
+	if (datablock_addr(tdn.inode, tdn.node_page, tdn.ofs_in_node) == blkaddr)
 		truncate_data_blocks_range(&tdn, 1);
 	if (dn->inode->i_ino == nid && !dn->inode_page_locked)
 		unlock_page(dn->inode_page);
@@ -414,6 +422,9 @@ static int do_recover_data(struct f2fs_sb_info *sbi, struct inode *inode,
 
 	/* step 1: recover xattr */
 	if (IS_INODE(page)) {
+		err = f2fs_recover_extra_geometry(inode, F2FS_INODE(page));
+		if (err)
+			goto out;
 		recover_inline_xattr(inode, page);
 	} else if (f2fs_has_xattr_block(ofs_of_node(page))) {
 		err = recover_xattr_data(inode, page, blkaddr);
@@ -450,8 +461,8 @@ retry_dn:
 	for (; start < end; start++, dn.ofs_in_node++) {
 		block_t src, dest;
 
-		src = datablock_addr(dn.node_page, dn.ofs_in_node);
-		dest = datablock_addr(page, dn.ofs_in_node);
+		src = datablock_addr(dn.inode, dn.node_page, dn.ofs_in_node);
+		dest = datablock_addr(dn.inode, page, dn.ofs_in_node);
 
 		/* skip recovering if dest is the same as src */
 		if (src == dest)
@@ -564,8 +575,15 @@ static int recover_data(struct f2fs_sb_info *sbi, struct list_head *inode_list,
 		 * In this case, we can lose the latest inode(x).
 		 * So, call recover_inode for the inode update.
 		 */
-		if (IS_INODE(page))
+		if (IS_INODE(page)) {
+			err = f2fs_recover_extra_geometry(entry->inode,
+							F2FS_INODE(page));
+			if (err) {
+				f2fs_put_page(page, 1);
+				break;
+			}
 			recover_inode(entry->inode, page);
+		}
 		if (entry->last_dentry == blkaddr) {
 			err = recover_dentry(entry->inode, page, dir_list);
 			if (err) {
