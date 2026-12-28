@@ -397,6 +397,10 @@ static int erofs_fill_inode(struct inode *inode, int isdir)
 	case S_IFREG:
 		inode->i_op = &erofs_generic_iops;
 		inode->i_fop = &generic_ro_fops;
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+		if (vi->datalayout == EROFS_INODE_CHUNK_BASED)
+			inode->i_fop = &erofs_chunk_ro_fops;
+#endif
 		break;
 	case S_IFDIR:
 		inode->i_op = &erofs_dir_iops;

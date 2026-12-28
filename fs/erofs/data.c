@@ -186,6 +186,51 @@ out:
 	put_page(page);
 	return err;
 }
+
+/* Seek across the existing immutable chunk map, not the physical device.
+ * The raw mapper normalizes its length to the requested byte offset and
+ * releases its metadata page before returning. Commit f_pos only when
+ * an ordinary seek result is known, via the existing VFS implementation.
+ */
+static loff_t erofs_chunk_llseek(struct file *file, loff_t offset, int whence)
+{
+	struct inode *inode = file->f_mapping->host;
+	const loff_t size = i_size_read(inode);
+	const bool seekdata = whence == SEEK_DATA;
+
+	if (whence != SEEK_DATA && whence != SEEK_HOLE)
+		return generic_file_llseek(file, offset, whence);
+	if (offset < 0)
+		return -EINVAL;
+	if (offset >= size)
+		return -ENXIO;
+
+	while (offset < size) {
+		struct erofs_map_blocks map = { .m_la = offset };
+		int err = erofs_map_chunk(inode, &map);
+
+		if (err)
+			return err;
+		if (!map.m_llen)
+			return -EIO;
+		if (!!(map.m_flags & EROFS_MAP_MAPPED) == seekdata)
+			break;
+
+		offset += min_t(u64, map.m_llen, size - offset);
+		cond_resched();
+	}
+	if (offset == size && seekdata)
+		return -ENXIO;
+	return generic_file_llseek(file, offset, SEEK_SET);
+}
+
+const struct file_operations erofs_chunk_ro_fops = {
+	.llseek		= erofs_chunk_llseek,
+	.read		= do_sync_read,
+	.aio_read	= generic_file_aio_read,
+	.mmap		= generic_file_readonly_mmap,
+	.splice_read	= generic_file_splice_read,
+};
 #endif
 
 static int erofs_map_raw(struct inode *inode, struct erofs_map_blocks *map,
