@@ -577,7 +577,7 @@ static int z_erofs_attach_mapped_page(struct inode *inode,
 		unsigned int i;
 
 		if (pcl->metadata_input ||
-		    !z_erofs_fragment_blocks_allowed(EROFS_I_SB(inode),
+		    !z_erofs_fragment_inode_blocks_allowed(inode,
 				pcl->algorithmformat, pcl->pclusterpages))
 			return -EOPNOTSUPP;
 		for (i = 0; i < pcl->pclusterpages; ++i)
@@ -1012,8 +1012,8 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 
 	if (z_erofs_compressed_fragment(inode)) {
 		if ((map->m_flags & EROFS_MAP_META) || !PAGE_ALIGNED(map->m_plen) ||
-		    !z_erofs_fragment_blocks_allowed(sbi, map->m_algorithmformat,
-						    map->m_plen >> PAGE_SHIFT))
+		    !z_erofs_fragment_inode_blocks_allowed(inode,
+				map->m_algorithmformat, map->m_plen >> PAGE_SHIFT))
 			return -EOPNOTSUPP;
 		return z_erofs_map_index_contract(inode, map, page, pos, index,
 			map->m_flags & EROFS_MAP_ZIPPED ? Z_EROFS_COMPRESSION_LZ4 :

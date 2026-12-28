@@ -207,8 +207,20 @@ config EROFS_FS_PARTIAL_FRAGMENTS_LZ4_8K
 	  literal inputs, a flat packed inode and disabled managed cache.
 	  The immutable compression record must declare exactly two blocks.
 	  Existing one-page fragment images are unchanged. Compressed packed
-	  inodes in this combined profile and other dedupe formats remain
-	  unsupported.
+	  inodes in this combined profile need the separate option below.
+	  Other dedupe formats remain unsupported.
+
+config EROFS_FS_PARTIAL_FRAGMENTS_LZ4_8K_PACKED
+	bool "EROFS bounded compressed packed inode with 8 KiB ordinary clusters"
+	depends on EROFS_FS_PARTIAL_FRAGMENTS_LZ4_8K
+	default n
+	help
+	  Allow the checked compact compressed packed inode with exact
+	  large-pcluster index advice but only one physical input page
+	  per packed extent. The ordinary partial-fragment file can still
+	  use two-page LZ4 input. Keep the existing held packed inode,
+	  foreground decoding and disabled managed cache. Larger packed
+	  physical inputs and other dedupe formats remain unsupported.
 
 config EROFS_FS_CHUNKED_FILE
 	bool "EROFS single-device chunk-based files"
