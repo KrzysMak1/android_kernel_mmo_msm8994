@@ -383,6 +383,9 @@ struct erofs_inode {
 	};
 #ifdef CONFIG_EROFS_FS_WHOLE_FRAGMENTS
 	erofs_off_t fragment_offset; /* immutable after inode publication */
+#ifdef CONFIG_EROFS_FS_PARTIAL_FRAGMENTS
+	erofs_off_t fragment_tail_la; /* exact logical start from EOF mapping */
+#endif
 #endif
 	/* the corresponding vfs inode */
 	struct inode vfs_inode;
@@ -498,6 +501,7 @@ extern const struct address_space_operations z_erofs_aops;
 enum {
 	BH_Zipped = BH_PrivateStart,
 	BH_FullMapped,
+	BH_Fragment,
 };
 
 /* Has a disk mapping */
@@ -508,6 +512,8 @@ enum {
 #define EROFS_MAP_ZIPPED	(1 << BH_Zipped)
 /* The length of extent is full */
 #define EROFS_MAP_FULL_MAPPED	(1 << BH_FullMapped)
+/* Logical bytes in the held packed inode, with no physical pcluster. */
+#define EROFS_MAP_FRAGMENT	(1 << BH_Fragment)
 
 struct erofs_map_blocks {
 	erofs_off_t m_pa, m_la;
@@ -619,6 +625,8 @@ int erofs_fragment_super(struct super_block *sb,
 			 const struct erofs_super_block *dsb);
 int erofs_fragment_get_packed(struct super_block *sb);
 int erofs_fragment_fill_inode(struct inode *inode);
+int erofs_fragment_copy(struct inode *inode, struct page *page,
+			unsigned int dstofs, unsigned int len, u64 packedpos);
 #endif
 int z_erofs_load_lz4_config(struct super_block *sb,
 			    struct erofs_super_block *dsb,

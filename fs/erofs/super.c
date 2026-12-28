@@ -557,7 +557,9 @@ static int erofs_build_cache_strategy(struct super_block *sb,
 		err = -EOPNOTSUPP;
 #endif
 #ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
-	if (!err && sbi->packed_inode && z_erofs_compressed_packed(sbi->packed_inode) &&
+	if (!err && ((IS_ENABLED(CONFIG_EROFS_FS_PARTIAL_FRAGMENTS) &&
+		      erofs_whole_fragments(sbi)) ||
+		     (sbi->packed_inode && z_erofs_compressed_packed(sbi->packed_inode))) &&
 	    strategy != EROFS_ZIP_CACHE_DISABLED)
 		err = -EOPNOTSUPP;
 #endif

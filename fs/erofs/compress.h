@@ -34,6 +34,25 @@ static inline bool z_erofs_compressed_packed(struct inode *inode)
 #ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
 int z_erofs_validate_packed_inode(struct inode *inode);
 #endif
+static inline bool z_erofs_partial_fragment(struct inode *inode)
+{
+#ifdef CONFIG_EROFS_FS_PARTIAL_FRAGMENTS
+	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
+
+	return erofs_whole_fragments(sbi) &&
+	       EROFS_I(inode)->nid != sbi->packed_nid &&
+	       EROFS_I(inode)->datalayout == EROFS_INODE_FLAT_COMPRESSION;
+#else
+	return false;
+#endif
+}
+static inline bool z_erofs_compressed_fragment(struct inode *inode)
+{
+	return z_erofs_compressed_packed(inode) || z_erofs_partial_fragment(inode);
+}
+#ifdef CONFIG_EROFS_FS_PARTIAL_FRAGMENTS
+int z_erofs_fill_partial_inode(struct inode *inode);
+#endif
 /*
  * The existing pure superblock codec policy. The mapper passes its
  * validated inode LZ4 identity; the collector still requires LZ4 for

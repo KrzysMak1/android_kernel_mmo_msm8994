@@ -446,6 +446,10 @@ static int erofs_fill_inode(struct inode *inode, int isdir)
 			/* The aligned header can be in this same locked page. */
 			unlock_page(page);
 			put_page(page);
+#ifdef CONFIG_EROFS_FS_PARTIAL_FRAGMENTS
+			if (z_erofs_partial_fragment(inode))
+				return z_erofs_fill_partial_inode(inode);
+#endif
 			return erofs_fragment_fill_inode(inode);
 		}
 #endif
