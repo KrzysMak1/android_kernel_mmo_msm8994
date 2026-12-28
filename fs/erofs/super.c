@@ -135,8 +135,9 @@ static bool check_layout_compatibility(struct super_block *sb,
 	}
 	if (feature & EROFS_FEATURE_INCOMPAT_FRAGMENTS) {
 		if (!IS_ENABLED(CONFIG_EROFS_FS_WHOLE_FRAGMENTS) ||
-		    feature != (EROFS_FEATURE_INCOMPAT_FRAGMENTS |
-				EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) ||
+		    (feature != (EROFS_FEATURE_INCOMPAT_FRAGMENTS |
+				 EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) &&
+		     !erofs_fragment_lz4_8k(EROFS_SB(sb))) ||
 		    !(sb->s_flags & MS_RDONLY))
 			return false;
 	}
@@ -375,6 +376,10 @@ static int erofs_load_compr_cfgs(struct super_block *sb,
 		return -EOPNOTSUPP;
 	memcpy(&cfg, record + sizeof(len), sizeof(cfg));
 	if (memchr_inv(cfg.reserved, 0, sizeof(cfg.reserved)))
+		return -EOPNOTSUPP;
+	if (erofs_fragment_lz4_8k(sbi) &&
+	    (le16_to_cpu(cfg.max_pclusterblks) != 2 ||
+	     le16_to_cpu(cfg.max_distance) != 65535))
 		return -EOPNOTSUPP;
 	sbi->available_compr_algs = 1 << Z_EROFS_COMPRESSION_LZ4;
 	return z_erofs_load_lz4_config(sb, dsb, &cfg, sizeof(cfg));

@@ -57,6 +57,9 @@ static int z_erofs_check_fragment_header(struct inode *inode,
 
 	if (partial)
 		advise |= Z_EROFS_ADVISE_FRAGMENT_PCLUSTER;
+	if (erofs_fragment_lz4_8k(sbi))
+		advise |= Z_EROFS_ADVISE_BIG_PCLUSTER_1 |
+			  Z_EROFS_ADVISE_BIG_PCLUSTER_2;
 	if (!count || count > U32_MAX || h->h_algorithmtype || h->h_clusterbits ||
 	    le16_to_cpu(h->h_advise) != advise ||
 	    (!partial && (h->h_reserved1 || h->h_idata_size)))
@@ -172,7 +175,11 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 		}
 
 		vi->z_logical_clusterbits = LOG_BLOCK_SIZE + (h->h_clusterbits & 7);
-		if ((erofs_sb_has_big_pcluster(EROFS_SB(sb)) ||
+		/* The separately checked fragment header owns its offset
+		 * and advice. Do not interpret its offset as reserved bytes.
+		 */
+		if (!z_erofs_partial_fragment(inode) &&
+		    (erofs_sb_has_big_pcluster(EROFS_SB(sb)) ||
 		     erofs_sb_has_ztailpacking(EROFS_SB(sb))) &&
 		    (h->h_reserved1 || h->h_algorithmtype || h->h_clusterbits ||
 		     (vi->z_advise & ~(Z_EROFS_ADVISE_COMPACTED_2B |
@@ -208,7 +215,8 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 		}
 		/* Copy the declared span before releasing the metadata mapping. */
 		vi->z_idata_size = le16_to_cpu(h->h_idata_size);
-	} else if ((erofs_sb_has_big_pcluster(EROFS_SB(sb)) ||
+	} else if (!z_erofs_partial_fragment(inode) &&
+		   (erofs_sb_has_big_pcluster(EROFS_SB(sb)) ||
 		    erofs_sb_has_ztailpacking(EROFS_SB(sb))) && h->h_idata_size) {
 		err = -EOPNOTSUPP;
 	}

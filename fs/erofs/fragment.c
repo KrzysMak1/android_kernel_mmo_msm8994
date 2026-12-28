@@ -15,10 +15,10 @@ int erofs_fragment_super(struct super_block *sb,
 
 	BUILD_BUG_ON(EROFS_PACKED_NID_RESERVED + sizeof(__le64) >
 		     sizeof(dsb->reserved2));
-	/* The producer uses the existing legacy LZ4 superblock record and
-	 * no other incompatible features. The shared DEDUPE bit does not
-	 * admit any ordinary compressed extent; inode admission below
-	 * accepts only the entire-file fragment marker.
+	/* The selected narrow fragment profiles use either the existing
+	 * legacy LZ4 record or the separately checked two-block LZ4 record.
+	 * The shared DEDUPE bit does not admit arbitrary compressed extents;
+	 * the existing inode and compact fragment-header owners apply.
 	 */
 	if (sbi->feature_compat != (EROFS_FEATURE_COMPAT_SB_CHKSUM |
 				    EROFS_FEATURE_COMPAT_MTIME) ||

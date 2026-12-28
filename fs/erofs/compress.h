@@ -24,7 +24,7 @@ static inline bool z_erofs_compressed_packed(struct inode *inode)
 #ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
 	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
 
-	return erofs_whole_fragments(sbi) &&
+	return erofs_whole_fragments(sbi) && !erofs_fragment_lz4_8k(sbi) &&
 	       EROFS_I(inode)->nid == sbi->packed_nid &&
 	       EROFS_I(inode)->datalayout == EROFS_INODE_FLAT_COMPRESSION;
 #else
@@ -46,6 +46,22 @@ static inline bool z_erofs_partial_fragment(struct inode *inode)
 	return false;
 #endif
 }
+/* The fragment owner uses separate physical inputs, never metadata input.
+ * The selected wide profile permits a second LZ4 input page only; the
+ * packed inode remains flat and the interlaced literal remains one page.
+ */
+static inline bool z_erofs_fragment_blocks_allowed(struct erofs_sb_info *sbi,
+						   u8 runtime,
+						   unsigned int blocks)
+{
+	if (runtime == Z_EROFS_COMPRESSION_INTERLACED_RUNTIME)
+		return blocks == 1;
+	if (runtime != Z_EROFS_COMPRESSION_LZ4)
+		return false;
+	return blocks == 1 || (blocks == 2 && erofs_fragment_lz4_8k(sbi) &&
+			      erofs_lz4_multiblock_supported(sbi, 2 * PAGE_SIZE));
+}
+
 static inline bool z_erofs_compressed_fragment(struct inode *inode)
 {
 	return z_erofs_compressed_packed(inode) || z_erofs_partial_fragment(inode);

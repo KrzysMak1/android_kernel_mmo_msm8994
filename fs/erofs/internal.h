@@ -304,6 +304,13 @@ static inline bool erofs_whole_fragments(struct erofs_sb_info *sbi)
 	return IS_ENABLED(CONFIG_EROFS_FS_WHOLE_FRAGMENTS) &&
 	       (sbi->feature_incompat & EROFS_FEATURE_INCOMPAT_FRAGMENTS);
 }
+static inline bool erofs_fragment_lz4_8k(struct erofs_sb_info *sbi)
+{
+	return IS_ENABLED(CONFIG_EROFS_FS_PARTIAL_FRAGMENTS_LZ4_8K) &&
+	       sbi->feature_incompat == (EROFS_FEATURE_INCOMPAT_FRAGMENTS |
+					EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+					EROFS_FEATURE_INCOMPAT_LZ4_0PADDING);
+}
 EROFS_FEATURE_FUNCS(sb_chksum, compat, COMPAT_SB_CHKSUM)
 
 #ifdef CONFIG_EROFS_FS_ZIP
