@@ -5,6 +5,7 @@
  */
 #include "internal.h"
 #include <linux/prefetch.h>
+#include <linux/fiemap.h>
 #ifdef CONFIG_EROFS_FS_DIO
 #include <linux/aio.h>
 #include <linux/buffer_head.h>
@@ -231,6 +232,66 @@ const struct file_operations erofs_chunk_ro_fops = {
 	.mmap		= generic_file_readonly_mmap,
 	.splice_read	= generic_file_splice_read,
 };
+#endif
+
+#ifdef CONFIG_EROFS_FS_CHUNKED_FILE
+/*
+ * Report whole allocated chunk extents intersecting the requested range.
+ * The existing mapper owns and releases the metadata page.  A pending
+ * mapped extent permits EOF-LAST reporting without exposing holes.
+ */
+static int erofs_chunk_fiemap_emit(struct fiemap_extent_info *info,
+				 const struct erofs_map_blocks *map, u32 flags)
+{
+	if (!info->fi_extents_max && info->fi_extents_mapped == UINT_MAX)
+		return -EOVERFLOW;
+	return fiemap_fill_next_extent(info, map->m_la, map->m_pa,
+				       map->m_llen, flags);
+}
+
+int erofs_chunk_fiemap(struct inode *inode, struct fiemap_extent_info *info,
+		      u64 start, u64 len)
+{
+	const u64 size = i_size_read(inode);
+	const u64 chunklen = 1ULL << EROFS_I(inode)->chunkbits;
+	struct erofs_map_blocks pending = {};
+	u64 pos, end;
+	int err;
+
+	err = fiemap_check_flags(info, FIEMAP_FLAG_SYNC);
+	if (err)
+		return err;
+	if (start >= size || !len)
+		return 0;
+
+	end = start + min_t(u64, len, size - start);
+	pos = start & ~(chunklen - 1);
+	while (pos < end) {
+		struct erofs_map_blocks map = { .m_la = pos };
+
+		err = erofs_map_chunk(inode, &map);
+		if (err)
+			return err;
+		if (!map.m_llen || map.m_llen > chunklen ||
+		    map.m_la != pos)
+			return -EFSCORRUPTED;
+		if (map.m_flags & EROFS_MAP_MAPPED) {
+			if (pending.m_llen) {
+				err = erofs_chunk_fiemap_emit(info, &pending, 0);
+				if (err)
+					return err < 0 ? err : 0;
+			}
+			pending = map;
+		}
+		pos += map.m_llen;
+		cond_resched();
+	}
+	if (!pending.m_llen)
+		return 0;
+	err = erofs_chunk_fiemap_emit(info, &pending,
+				     pos >= size ? FIEMAP_EXTENT_LAST : 0);
+	return err < 0 ? err : 0;
+}
 #endif
 
 static int erofs_map_raw(struct inode *inode, struct erofs_map_blocks *map,
