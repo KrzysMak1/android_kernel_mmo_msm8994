@@ -124,16 +124,22 @@ static void erofs_destroy_inode(struct inode *inode)
  */
 static bool erofs_dedupe_disk_profile(const struct erofs_super_block *dsb)
 {
-	return IS_ENABLED(CONFIG_EROFS_FS_EXTENT_DEDUPE) &&
-	       le32_to_cpu(dsb->feature_incompat) ==
-			(EROFS_FEATURE_INCOMPAT_FRAGMENTS |
-			 EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) &&
-	       le32_to_cpu(dsb->feature_compat) ==
-			(EROFS_FEATURE_COMPAT_SB_CHKSUM |
-			 EROFS_FEATURE_COMPAT_MTIME) &&
-	       !dsb->sb_extslots &&
-	       le16_to_cpu(dsb->u1.lz4_max_distance) == 65535 &&
-	       !memchr_inv(dsb->reserved2, 0, sizeof(dsb->reserved2));
+	const u32 feature = le32_to_cpu(dsb->feature_incompat);
+	const u32 base = EROFS_FEATURE_INCOMPAT_FRAGMENTS |
+			 EROFS_FEATURE_INCOMPAT_LZ4_0PADDING;
+
+	if (!IS_ENABLED(CONFIG_EROFS_FS_EXTENT_DEDUPE) ||
+	    le32_to_cpu(dsb->feature_compat) !=
+		(EROFS_FEATURE_COMPAT_SB_CHKSUM | EROFS_FEATURE_COMPAT_MTIME) ||
+	    dsb->sb_extslots ||
+	    memchr_inv(dsb->reserved2, 0, sizeof(dsb->reserved2)))
+		return false;
+	if (feature == base)
+		return le16_to_cpu(dsb->u1.lz4_max_distance) == 65535;
+	return IS_ENABLED(CONFIG_EROFS_FS_EXTENT_DEDUPE_LZ4_8K) &&
+	       feature == (base | EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER) &&
+	       le16_to_cpu(dsb->u1.available_compr_algs) ==
+				(1U << Z_EROFS_COMPRESSION_LZ4);
 }
 
 static bool check_layout_compatibility(struct super_block *sb,
@@ -395,7 +401,7 @@ static int erofs_load_compr_cfgs(struct super_block *sb,
 	memcpy(&cfg, record + sizeof(len), sizeof(cfg));
 	if (memchr_inv(cfg.reserved, 0, sizeof(cfg.reserved)))
 		return -EOPNOTSUPP;
-	if (erofs_fragment_lz4_8k(sbi) &&
+	if ((erofs_fragment_lz4_8k(sbi) || erofs_extent_dedupe_lz4_8k(sbi)) &&
 	    (le16_to_cpu(cfg.max_pclusterblks) != 2 ||
 	     le16_to_cpu(cfg.max_distance) != 65535))
 		return -EOPNOTSUPP;
