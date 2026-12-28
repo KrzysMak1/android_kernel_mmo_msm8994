@@ -1478,6 +1478,25 @@ static inline bool f2fs_has_xattr_block(unsigned int ofs)
 	return ofs == XATTR_NODE_OFFSET;
 }
 
+/* Checked references for ordinary F2FS operations before transaction locks. */
+static inline int f2fs_initialize_dquot(struct inode *inode)
+{
+#ifdef CONFIG_QUOTA
+	return dquot_initialize_checked(inode);
+#else
+	return 0;
+#endif
+}
+
+static inline int f2fs_transfer_dquot(struct inode *inode, struct iattr *attr)
+{
+#ifdef CONFIG_QUOTA
+	return dquot_transfer_checked(inode, attr);
+#else
+	return dquot_transfer(inode, attr);
+#endif
+}
+
 static inline void f2fs_i_blocks_write(struct inode *, block_t, bool, bool);
 static inline int inc_valid_block_count(struct f2fs_sb_info *sbi,
 				 struct inode *inode, blkcnt_t *count)

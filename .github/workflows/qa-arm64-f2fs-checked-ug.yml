@@ -1,0 +1,152 @@
+name: Talkman19 checked ordinary U/G quota ARM64 QA
+on:
+  push:
+    branches:
+      - qa/talkman19-f2fs-checked-ug-20261228
+permissions:
+  contents: read
+jobs:
+  kernel:
+    if: github.repository == 'KrzysMak1/android_kernel_mmo_msm8994' && github.ref == 'refs/heads/qa/talkman19-f2fs-checked-ug-20261228'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [stock, f2fs-noquota, f2fs-ug]
+    env:
+      LC_ALL: C
+      PROFILE: ${{ matrix.profile }}
+      OWNER_BASE: "59f4bb24d7f1da5ea7d4c564b63daf9c077eab1f"
+      KBUILD_BUILD_TIMESTAMP: "Mon Dec 28 00:00:00 UTC 2026"
+      KBUILD_BUILD_USER: qa
+      KBUILD_BUILD_HOST: github-standard-runner
+      KBUILD_BUILD_VERSION: "1"
+    steps:
+      - name: Checkout exact branch event source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: kernel
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Bind exact reviewed source
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$OWNER_BASE"
+          test "$(git rev-parse "$OWNER_BASE^{tree}")" = 152aad54ee4cf4af9599b9a2afbdf851fa8ad6fe
+          test "$(git rev-parse HEAD:fs)" = 93de6249f2293f18fa1c9bb5184116fcf9565b32
+          test "$(git rev-parse HEAD:include)" = 20e25b664d5f5611e0a645b676d5602be4144061
+          test "$(git rev-parse HEAD:fs/f2fs/f2fs.h)" = 920c20f2b73f3fd53a9588331feff21841d687f5
+          test "$(git rev-parse HEAD:fs/f2fs/file.c)" = 6c80b670c5187a59393ff36a534c27fda53e55a1
+          test "$(git rev-parse HEAD:fs/f2fs/namei.c)" = cea0fcc7d5b3de3d99a276e3b001bf4d23b559e8
+          test "$(git rev-parse HEAD:fs/quota/dquot.c)" = e3e3e9350e8d55fbe350e21e6abaa03bee2a62d8
+          test "$(git rev-parse HEAD:include/linux/quotaops.h)" = 83e3c627481185327ecc5cb21df6e4eaa6991e53
+          test "$(git rev-parse HEAD:arch/arm64/configs/mmo_defconfig)" = 5b87a441642794d90b89734613a88b12742e949c
+          diff -u <(printf '%s\n' .github/workflows/qa-arm64-f2fs-checked-ug.yml fs/f2fs/f2fs.h fs/f2fs/file.c fs/f2fs/namei.c fs/quota/dquot.c include/linux/quotaops.h | sort) <(git diff --name-only "$OWNER_BASE" HEAD | sort)
+      - name: Checkout pinned LineageOS ARM64 GCC
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9
+          ref: 5e030eafe024784a73cdf47e6936ac0dbfc763dc
+          path: tc-aarch64
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned LineageOS ARM32 GCC
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9
+          ref: 111258a10e017f067b27e6cfcea7619d753f3309
+          path: tc-arm
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install ordinary host build prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential bc bison flex libssl-dev libelf-dev libncurses-dev zlib1g-dev python3 perl gzip cpio ca-certificates
+          gcc --version
+          make --version
+          python3 --version
+          bc --version
+
+      - name: Check compiler identity and adapt only Python shebangs
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_toolchain() {
+            local dir="$1" prefix="$2" commit="$3" tree="$4" real_hash="$5" wrapper
+            test "$(git -C "$dir" rev-parse HEAD)" = "$commit"
+            test "$(git -C "$dir" rev-parse HEAD^{tree})" = "$tree"
+            test -z "$(git -C "$dir" status --porcelain --untracked-files=all)"
+            printf '%s  %s\n' "$real_hash" "$dir/bin/real-$prefix-gcc" | sha256sum -c
+            for wrapper in "$dir/bin/$prefix-gcc" "$dir/bin/$prefix-g++"; do
+              printf '%s  %s\n' d6feb5d499457af0e4ed41d45e008e61dc69a6b644940686703f2e8386461049 "$wrapper" | sha256sum -c
+              sed -i '1s|^#!/usr/bin/python$|#!/usr/bin/python3|' "$wrapper"
+              printf '%s  %s\n' 78a50fd89b4927046a0aa8e90f695f3cf7fc24367d5dc5de74c8e4a49823f008 "$wrapper" | sha256sum -c
+            done
+            diff -u <(printf '%s\n' "bin/$prefix-g++" "bin/$prefix-gcc" | LC_ALL=C sort) <(git -C "$dir" diff --name-only | LC_ALL=C sort)
+            "$dir/bin/$prefix-gcc" --version
+          }
+          check_toolchain tc-aarch64 aarch64-linux-android 5e030eafe024784a73cdf47e6936ac0dbfc763dc e7490667e01ac0301c96915927902e3e654437d0 d0778e4c07ba17c6d56859d74317c810a32497c31a72de630766f2bff727c867
+          check_toolchain tc-arm arm-linux-androideabi 111258a10e017f067b27e6cfcea7619d753f3309 e21ca99fc9d742dd0e44b1713360c60bee35d434 f723c62a4ea233c25914b0216ca9ae917fe99d3a7b67a780910a65e66143ff9b
+          df -h "$RUNNER_TEMP"
+          available=$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1)
+          test "$available" -ge 2147483648
+
+      - name: Build exact ordinary ARM64 profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          kernel="$GITHUB_WORKSPACE/kernel"
+          out="$RUNNER_TEMP/talkman19-$PROFILE"
+          mkdir "$out"
+          export ARCH=arm64
+          export CROSS_COMPILE="$GITHUB_WORKSPACE/tc-aarch64/bin/aarch64-linux-android-"
+          export CROSS_COMPILE_ARM32="$GITHUB_WORKSPACE/tc-arm/bin/arm-linux-androideabi-"
+          make -C "$kernel" O="$out" mmo_defconfig
+          if test "$PROFILE" != stock; then
+            for flag in F2FS_FS F2FS_STAT_FS F2FS_FS_XATTR F2FS_FS_POSIX_ACL F2FS_FS_SECURITY; do
+              "$kernel/scripts/config" --file "$out/.config" --enable "$flag"
+            done
+            if test "$PROFILE" = f2fs-ug; then
+              "$kernel/scripts/config" --file "$out/.config" --enable QUOTA --enable QFMT_V2
+            else
+              "$kernel/scripts/config" --file "$out/.config" --disable QUOTA --disable QFMT_V2
+            fi
+            make -C "$kernel" O="$out" olddefconfig
+            grep -Fx CONFIG_F2FS_FS=y "$out/.config"
+            if test "$PROFILE" = f2fs-ug; then
+              grep -Fx CONFIG_QUOTA=y "$out/.config"
+              grep -Fx CONFIG_QFMT_V2=y "$out/.config"
+            else
+              grep -Fx '# CONFIG_QUOTA is not set' "$out/.config"
+            fi
+          fi
+          cp "$out/.config" "$out/qa-config"
+          make -C "$kernel" O="$out" -j4 TALKMAN_COMPAT_DTBS=0 TALKMAN_HILL_FLASH=0 TALKMAN_FM=0 TALKMAN_USBC=0 TALKMAN_GLANCE=0 Image.gz-dtb
+          cmp "$out/qa-config" "$out/.config"
+          test -z "$(git -C "$kernel" status --porcelain --untracked-files=all)"
+          boot="$out/arch/arm64/boot"
+          for file in "$out/vmlinux" "$out/System.map" "$boot/Image.gz-dtb" "$boot/dts/msm8992-mmo-talkman.dtb" "$boot/dts/msm8994-mmo-cityman.dtb"; do test -s "$file"; done
+          "${CROSS_COMPILE}readelf" -h "$out/vmlinux" | grep -E 'Machine:.*AArch64'
+          "${CROSS_COMPILE}nm" --defined-only "$out/vmlinux" > "$out/qa-symbols"
+          for symbol in ext4_fs_type verity_ctr selinux_init; do
+            grep -E "[[:space:]]$symbol$" "$out/qa-symbols"
+          done
+          if test "$PROFILE" != stock; then
+            grep -E '[[:space:]]f2fs_fs_type$' "$out/qa-symbols"
+          fi
+          if test "$PROFILE" = f2fs-ug; then
+            for symbol in dquot_initialize_checked dquot_transfer_checked f2fs_quota_on f2fs_quota_off; do
+              grep -E "[[:space:]]$symbol$" "$out/qa-symbols"
+            done
+          fi
+          sha256sum "$out/.config" "$out/vmlinux" "$boot/Image.gz-dtb" "$boot/dts/msm8992-mmo-talkman.dtb" "$boot/dts/msm8994-mmo-cityman.dtb"
+          printf '%s\n' 'FULL ARM64 BOARD BUILD ONLY; no mount or device qualification'

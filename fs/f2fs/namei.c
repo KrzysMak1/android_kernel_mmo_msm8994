@@ -59,7 +59,9 @@ static struct inode *f2fs_new_inode(struct inode *dir, umode_t mode)
 		goto fail;
 	}
 
-	dquot_initialize(inode);
+	err = f2fs_initialize_dquot(inode);
+	if (err)
+		goto fail_drop;
 
 	err = dquot_alloc_inode(inode);
 	if (err)
@@ -155,7 +157,9 @@ static int f2fs_create(struct inode *dir, struct dentry *dentry, umode_t mode,
 	nid_t ino = 0;
 	int err;
 
-	dquot_initialize(dir);
+	err = f2fs_initialize_dquot(dir);
+	if (err)
+		return err;
 
 	inode = f2fs_new_inode(dir, mode);
 	if (IS_ERR(inode))
@@ -201,7 +205,9 @@ static int f2fs_link(struct dentry *old_dentry, struct inode *dir,
 			!fscrypt_has_permitted_context(dir, inode))
 		return -EPERM;
 
-	dquot_initialize(dir);
+	err = f2fs_initialize_dquot(dir);
+	if (err)
+		return err;
 
 	f2fs_balance_fs(sbi, true);
 
@@ -370,7 +376,13 @@ static int f2fs_unlink(struct inode *dir, struct dentry *dentry)
 
 	trace_f2fs_unlink_enter(dir, dentry);
 
-	dquot_initialize(dir);
+	err = f2fs_initialize_dquot(dir);
+	if (err)
+		goto fail;
+	err = f2fs_initialize_dquot(inode);
+	if (err)
+		goto fail;
+	err = -ENOENT;
 
 	de = f2fs_find_entry(dir, &dentry->d_name, &page);
 	if (!de) {
@@ -446,7 +458,9 @@ static int f2fs_symlink(struct inode *dir, struct dentry *dentry,
 	if (disk_link.len > dir->i_sb->s_blocksize)
 		return -ENAMETOOLONG;
 
-	dquot_initialize(dir);
+	err = f2fs_initialize_dquot(dir);
+	if (err)
+		return err;
 
 	inode = f2fs_new_inode(dir, S_IFLNK | S_IRWXUGO);
 	if (IS_ERR(inode))
@@ -535,7 +549,9 @@ static int f2fs_mkdir(struct inode *dir, struct dentry *dentry, umode_t mode)
 	struct inode *inode;
 	int err;
 
-	dquot_initialize(dir);
+	err = f2fs_initialize_dquot(dir);
+	if (err)
+		return err;
 
 	inode = f2fs_new_inode(dir, S_IFDIR | mode);
 	if (IS_ERR(inode))
@@ -588,7 +604,9 @@ static int f2fs_mknod(struct inode *dir, struct dentry *dentry,
 	if (!new_valid_dev(rdev))
 		return -EINVAL;
 
-	dquot_initialize(dir);
+	err = f2fs_initialize_dquot(dir);
+	if (err)
+		return err;
 
 	inode = f2fs_new_inode(dir, mode);
 	if (IS_ERR(inode))
@@ -720,9 +738,18 @@ static int f2fs_rename(struct inode *old_dir, struct dentry *old_dentry,
 		goto out;
 	}
 
-	dquot_initialize(old_dir);
-
-	dquot_initialize(new_dir);
+	err = f2fs_initialize_dquot(old_dir);
+	if (err)
+		goto out;
+	err = f2fs_initialize_dquot(new_dir);
+	if (err)
+		goto out;
+	if (new_inode) {
+		err = f2fs_initialize_dquot(new_inode);
+		if (err)
+			goto out;
+	}
+	err = -ENOENT;
 
 	old_entry = f2fs_find_entry(old_dir, &old_dentry->d_name, &old_page);
 	if (!old_entry) {

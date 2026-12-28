@@ -468,6 +468,7 @@ static int f2fs_file_mmap(struct file *file, struct vm_area_struct *vma)
 static int f2fs_file_open(struct inode *inode, struct file *filp)
 {
 	struct dentry *dir;
+	int err;
 
 	if (f2fs_encrypted_inode(inode)) {
 		int ret = fscrypt_get_encryption_info(inode);
@@ -483,7 +484,10 @@ static int f2fs_file_open(struct inode *inode, struct file *filp)
 		return -EPERM;
 	}
 	dput(dir);
-	return dquot_file_open(inode, filp);
+	err = generic_file_open(inode, filp);
+	if (!err && (filp->f_mode & FMODE_WRITE))
+		err = f2fs_initialize_dquot(inode);
+	return err;
 }
 
 int truncate_data_blocks_range(struct dnode_of_data *dn, int count)
@@ -720,13 +724,16 @@ int f2fs_setattr(struct dentry *dentry, struct iattr *attr)
 	if (err)
 		return err;
 
-	if (is_quota_modification(inode, attr))
-		dquot_initialize(inode);
+	if (is_quota_modification(inode, attr)) {
+		err = f2fs_initialize_dquot(inode);
+		if (err)
+			return err;
+	}
 	if ((attr->ia_valid & ATTR_UID &&
 		!uid_eq(attr->ia_uid, inode->i_uid)) ||
 		(attr->ia_valid & ATTR_GID &&
 		!gid_eq(attr->ia_gid, inode->i_gid))) {
-		err = dquot_transfer(inode, attr);
+		err = f2fs_transfer_dquot(inode, attr);
 		if (err)
 			return err;
 	}
