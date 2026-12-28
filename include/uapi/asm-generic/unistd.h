@@ -708,8 +708,12 @@ __SYSCALL(__NR_getrandom, sys_getrandom)
 #define __NR_memfd_create 279
 __SYSCALL(__NR_memfd_create, sys_memfd_create)
 
+/* 280--290 remain unimplemented; keep the canonical statx number. */
+#define __NR_statx 291
+__SYSCALL(__NR_statx, sys_statx)
+
 #undef __NR_syscalls
-#define __NR_syscalls 280
+#define __NR_syscalls 292
 
 /*
  * All syscalls below here should go away really,
