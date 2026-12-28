@@ -572,6 +572,16 @@ static int z_erofs_attach_mapped_page(struct inode *inode,
 	if (cfg)
 		return z_erofs_mixed_attach_page(cfg, clt, page, type, pvec_safereuse);
 #endif
+	if (z_erofs_compressed_packed(inode)) {
+		struct z_erofs_pcluster *pcl = clt->pcl;
+
+		if (pcl->metadata_input || pcl->pclusterpages != 1 ||
+		    (pcl->algorithmformat != Z_EROFS_COMPRESSION_LZ4 &&
+		     pcl->algorithmformat != Z_EROFS_COMPRESSION_INTERLACED_RUNTIME) ||
+		    READ_ONCE(pcl->compressed_pages[0]) == page)
+			return -EOPNOTSUPP;
+		return z_erofs_attach_pagevec(clt, page, type, pvec_safereuse);
+	}
 	if (z_erofs_pure_stream_8k(EROFS_I_SB(inode))) {
 		struct z_erofs_pcluster *pcl = clt->pcl;
 		unsigned int i;
@@ -963,7 +973,8 @@ static int z_erofs_map_index_contract(struct inode *inode,
 		     !erofs_lz4_multiblock_supported(EROFS_I_SB(inode), map->m_plen)))) {
 		erofs_err(inode->i_sb, "compressed mapping outside bounded profile");
 		return -EOPNOTSUPP;
-	} else if (erofs_sb_has_big_pcluster(EROFS_I_SB(inode))) {
+	} else if (erofs_sb_has_big_pcluster(EROFS_I_SB(inode)) ||
+		   z_erofs_compressed_packed(inode)) {
 		const u64 devicebytes = blknr_to_addr((u64)EROFS_I_SB(inode)->blocks);
 
 		if (!PAGE_ALIGNED(map->m_pa) || map->m_pa >= devicebytes ||
@@ -996,6 +1007,10 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 {
 	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
 
+	if (z_erofs_compressed_packed(inode))
+		return z_erofs_map_index_contract(inode, map, page, pos, index,
+			map->m_flags & EROFS_MAP_ZIPPED ? Z_EROFS_COMPRESSION_LZ4 :
+			Z_EROFS_COMPRESSION_INTERLACED_RUNTIME, true, false);
 	if (z_erofs_pure_stream_8k(sbi)) {
 		if ((map->m_flags & EROFS_MAP_META) || !PAGE_ALIGNED(map->m_plen) ||
 		    !z_erofs_pure_stream_8k_blocks(sbi, map->m_algorithmformat,
@@ -1917,7 +1932,8 @@ static void z_erofs_runqueue(struct super_block *sb,
 	if (erofs_mixed_config(sb))
 		force_fg = true;
 #endif
-	if (z_erofs_pure_stream_8k(EROFS_SB(sb)))
+	if (z_erofs_pure_stream_8k(EROFS_SB(sb)) ||
+	    z_erofs_compressed_packed(f->inode))
 		force_fg = true;
 	z_erofs_submit_queue(sb, f, pagepool, io, &force_fg);
 

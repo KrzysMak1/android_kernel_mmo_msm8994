@@ -11,6 +11,7 @@
 enum {
 	Z_EROFS_COMPRESSION_SHIFTED = Z_EROFS_COMPRESSION_MAX,
 	/* Private runtime identity, not an on-disk algorithm value. */
+	Z_EROFS_COMPRESSION_INTERLACED_RUNTIME = 0xfb,
 	Z_EROFS_COMPRESSION_ZSTD_RUNTIME = 0xfc,
 	Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME = 0xfd,
 	Z_EROFS_COMPRESSION_DEFLATE_RUNTIME = 0xfe,
@@ -18,6 +19,21 @@ enum {
 };
 
 #ifdef CONFIG_EROFS_FS_ZIP
+static inline bool z_erofs_compressed_packed(struct inode *inode)
+{
+#ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
+	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
+
+	return erofs_whole_fragments(sbi) &&
+	       EROFS_I(inode)->nid == sbi->packed_nid &&
+	       EROFS_I(inode)->datalayout == EROFS_INODE_FLAT_COMPRESSION;
+#else
+	return false;
+#endif
+}
+#ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
+int z_erofs_validate_packed_inode(struct inode *inode);
+#endif
 /*
  * The existing pure superblock codec policy. The mapper passes its
  * validated inode LZ4 identity; the collector still requires LZ4 for

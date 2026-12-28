@@ -166,8 +166,22 @@ config EROFS_FS_WHOLE_FRAGMENTS
 	  produced by the ordinary all-fragments option, with each compressed
 	  file represented entirely by an offset into a flat packed inode.
 	  The packed file uses ordinary buffered reads; partial fragments,
-	  compressed packed inodes and other dedupe formats remain unsupported.
+	  other dedupe formats remain unsupported. Compressed packed inodes
+	  require the separate option below.
 	  Existing default mounts and all other profiles are unchanged.
+
+config EROFS_FS_COMPRESSED_PACKED
+	bool "EROFS whole fragments with a compressed packed inode"
+	depends on EROFS_FS_WHOLE_FRAGMENTS
+	default n
+	help
+	  Extend the selected whole-file fragments profile to an ordinary
+	  single-page padded LZ4 packed inode with compact indexes and
+	  interlaced literal extents. Validate its complete index span,
+	  use the existing reserved buffered pcluster path, and decode
+	  literal data without input/output aliasing. Disable managed
+	  decompression cache for the selected compressed packed inode.
+	  Partial fragments and other dedupe formats remain unsupported.
 
 config EROFS_FS_CHUNKED_FILE
 	bool "EROFS single-device chunk-based files"

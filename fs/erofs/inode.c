@@ -441,7 +441,8 @@ static int erofs_fill_inode(struct inode *inode, int isdir)
 
 	if (erofs_inode_is_data_compressed(vi->datalayout)) {
 #ifdef CONFIG_EROFS_FS_WHOLE_FRAGMENTS
-		if (erofs_whole_fragments(EROFS_I_SB(inode))) {
+		if (erofs_whole_fragments(EROFS_I_SB(inode)) &&
+		    !z_erofs_compressed_packed(inode)) {
 			/* The aligned header can be in this same locked page. */
 			unlock_page(page);
 			put_page(page);

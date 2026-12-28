@@ -427,6 +427,47 @@ static int z_erofs_shifted_transform(const struct z_erofs_decompress_req *rq,
 	return 0;
 }
 
+#ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
+/* One ordinary literal physical page is interlaced at the logical extent's
+ * starting page offset: the first part at that offset, wrap at page zero.
+ * The selected packed collector always owns a separate input page.
+ */
+static int z_erofs_packed_interlaced(struct z_erofs_decompress_req *rq)
+{
+	unsigned int first, second;
+	u8 *src, *dst;
+
+	if (!erofs_whole_fragments(EROFS_SB(rq->sb)) ||
+	    rq->metadata_input || rq->inplace_io || rq->pageofs_in ||
+	    rq->inputsize != PAGE_SIZE || !rq->outputsize ||
+	    rq->outputsize > PAGE_SIZE || rq->pageofs_out >= PAGE_SIZE ||
+	    !rq->in || !*rq->in || !rq->out)
+		return -EOPNOTSUPP;
+
+	first = min_t(unsigned int, rq->outputsize,
+		      PAGE_SIZE - rq->pageofs_out);
+	second = rq->outputsize - first;
+	if (rq->out[0] == *rq->in || (second && rq->out[1] == *rq->in))
+		return -EOPNOTSUPP;
+
+	src = kmap_atomic(*rq->in);
+	if (rq->out[0]) {
+		dst = kmap_atomic(rq->out[0]);
+		memcpy(dst + rq->pageofs_out, src + rq->pageofs_out, first);
+		kunmap_atomic(dst);
+		flush_dcache_page(rq->out[0]);
+	}
+	if (second && rq->out[1]) {
+		dst = kmap_atomic(rq->out[1]);
+		memcpy(dst, src, second);
+		kunmap_atomic(dst);
+		flush_dcache_page(rq->out[1]);
+	}
+	kunmap_atomic(src);
+	return 0;
+}
+#endif
+
 int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 		       struct list_head *pagepool,
 		       struct z_erofs_deflate_ctx *ctx,
@@ -495,6 +536,10 @@ int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 	    (rq->alg != Z_EROFS_COMPRESSION_LZ4 || rq->inplace_io ||
 	     !erofs_lz4_multiblock_supported(EROFS_SB(rq->sb), rq->inputsize)))
 		return -EOPNOTSUPP;
+#ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
+	if (rq->alg == Z_EROFS_COMPRESSION_INTERLACED_RUNTIME)
+		return z_erofs_packed_interlaced(rq);
+#endif
 	if (rq->alg == Z_EROFS_COMPRESSION_SHIFTED)
 		return z_erofs_shifted_transform(rq, pagepool);
 #ifdef CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE
