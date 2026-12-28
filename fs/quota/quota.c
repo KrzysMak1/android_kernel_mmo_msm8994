@@ -44,21 +44,39 @@ static int check_quotactl_permission(struct super_block *sb, int type, int cmd,
 	return security_quotactl(cmd, type, id, sb);
 }
 
+struct quota_sync_args {
+	int type;
+	int checked_error;
+};
+
 static void quota_sync_one(struct super_block *sb, void *arg)
 {
-	if (sb->s_qcop && sb->s_qcop->quota_sync)
-		sb->s_qcop->quota_sync(sb, *(int *)arg);
+	struct quota_sync_args *args = arg;
+
+	if (!sb->s_qcop)
+		return;
+	if (sb->s_qcop->quota_sync_checked) {
+		int ret = sb->s_qcop->quota_sync_checked(sb, args->type);
+
+		if (ret && !args->checked_error)
+			args->checked_error = ret;
+	} else if (sb->s_qcop->quota_sync) {
+		sb->s_qcop->quota_sync(sb, args->type);
+	}
 }
 
 static int quota_sync_all(int type)
 {
 	int ret;
+	struct quota_sync_args args = { .type = type };
 
 	if (type >= MAXQUOTAS)
 		return -EINVAL;
 	ret = security_quotactl(Q_SYNC, type, 0, NULL);
-	if (!ret)
-		iterate_supers(quota_sync_one, &type);
+	if (!ret) {
+		iterate_supers(quota_sync_one, &args);
+		ret = args.checked_error;
+	}
 	return ret;
 }
 
@@ -284,6 +302,8 @@ static int do_quotactl(struct super_block *sb, int type, int cmd, qid_t id,
 	case Q_SETQUOTA:
 		return quota_setquota(sb, type, id, addr);
 	case Q_SYNC:
+		if (sb->s_qcop->quota_sync_checked)
+			return sb->s_qcop->quota_sync_checked(sb, type);
 		if (!sb->s_qcop->quota_sync)
 			return -ENOSYS;
 		return sb->s_qcop->quota_sync(sb, type);
@@ -326,6 +346,12 @@ static int quotactl_cmd_write(int cmd)
 
 #endif /* CONFIG_BLOCK */
 
+static bool quotactl_cmd_onoff(int cmd)
+{
+	return cmd == Q_QUOTAON || cmd == Q_QUOTAOFF ||
+	       cmd == Q_XQUOTAON || cmd == Q_XQUOTAOFF;
+}
+
 /*
  * look up a superblock on which quota ops will be performed
  * - use the name of a block device to find the superblock thereon
@@ -343,7 +369,9 @@ static struct super_block *quotactl_block(const char __user *special, int cmd)
 	putname(tmp);
 	if (IS_ERR(bdev))
 		return ERR_CAST(bdev);
-	if (quotactl_cmd_write(cmd))
+	if (quotactl_cmd_onoff(cmd))
+		sb = get_super_exclusive_thawed(bdev);
+	else if (quotactl_cmd_write(cmd))
 		sb = get_super_thawed(bdev);
 	else
 		sb = get_super(bdev);
@@ -406,7 +434,10 @@ SYSCALL_DEFINE4(quotactl, unsigned int, cmd, const char __user *, special,
 
 	ret = do_quotactl(sb, type, cmds, id, addr, pathp);
 
-	drop_super(sb);
+	if (!quotactl_cmd_onoff(cmds))
+		drop_super(sb);
+	else
+		drop_super_exclusive(sb);
 out:
 	if (pathp && !IS_ERR(pathp))
 		path_put(pathp);

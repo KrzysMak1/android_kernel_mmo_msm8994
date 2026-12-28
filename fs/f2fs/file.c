@@ -301,7 +301,19 @@ out:
 
 int f2fs_sync_file(struct file *file, loff_t start, loff_t end, int datasync)
 {
+#ifdef CONFIG_QUOTA
+	struct f2fs_sb_info *sbi = F2FS_I_SB(file->f_mapping->host);
+	int ret;
+
+	/* fsync on a read-only fd holds no mount writer reference. */
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return -EAGAIN;
+	ret = f2fs_do_sync_file(file, start, end, datasync, false);
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return ret;
+#else
 	return f2fs_do_sync_file(file, start, end, datasync, false);
+#endif
 }
 
 static pgoff_t __get_first_dirty_index(struct address_space *mapping,
@@ -407,7 +419,7 @@ static loff_t f2fs_seek_block(struct file *file, loff_t offset, int whence)
 				dn.ofs_in_node++, pgofs++,
 				data_ofs = (loff_t)pgofs << PAGE_SHIFT) {
 			block_t blkaddr;
-			blkaddr = datablock_addr(dn.node_page, dn.ofs_in_node);
+			blkaddr = datablock_addr(dn.inode, dn.node_page, dn.ofs_in_node);
 
 			if (__found_offset(blkaddr, dirty, pgofs, whence)) {
 				f2fs_put_dnode(&dn);
@@ -450,11 +462,34 @@ static loff_t f2fs_llseek(struct file *file, loff_t offset, int whence)
 	return -EINVAL;
 }
 
+#ifdef CONFIG_QUOTA
+static int f2fs_file_mmap_common(struct file *file, struct vm_area_struct *vma)
+#else
 static int f2fs_file_mmap(struct file *file, struct vm_area_struct *vma)
+#endif
 {
 	struct inode *inode = file_inode(file);
 	int err;
 
+	/* A read-only mapping can still allocate during inline conversion. */
+	if (f2fs_use_hidden_quota_accounting(inode) &&
+			f2fs_has_inline_data(inode)) {
+#ifdef CONFIG_QUOTA
+		/* readpage handles inline data; private COW cannot write the
+		 * backing file. A shared writable mapping still requires
+		 * the existing conversion and accounting.
+		 */
+		if (f2fs_hidden_quota_ro_inactive(F2FS_I_SB(inode)) &&
+			!(vma->vm_flags & VM_SHARED && vma->vm_flags & VM_MAYWRITE)) {
+			file_accessed(file);
+			vma->vm_ops = &f2fs_file_vm_ops;
+			return 0;
+		}
+#endif
+		err = f2fs_initialize_dquot(inode);
+		if (err)
+			return err;
+	}
 	/* we don't need to use inline_data strictly */
 	err = f2fs_convert_inline_inode(inode);
 	if (err)
@@ -465,9 +500,25 @@ static int f2fs_file_mmap(struct file *file, struct vm_area_struct *vma)
 	return 0;
 }
 
+#ifdef CONFIG_QUOTA
+/* Inline conversion can allocate even for an ordinary read-only mmap. */
+static int f2fs_file_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(file_inode(file));
+	int ret;
+
+	if (!f2fs_hidden_quota_lifecycle_tryget(sbi))
+		return -EAGAIN;
+	ret = f2fs_file_mmap_common(file, vma);
+	f2fs_hidden_quota_lifecycle_put(sbi);
+	return ret;
+}
+#endif
+
 static int f2fs_file_open(struct inode *inode, struct file *filp)
 {
 	struct dentry *dir;
+	int err;
 
 	if (f2fs_encrypted_inode(inode)) {
 		int ret = fscrypt_get_encryption_info(inode);
@@ -483,7 +534,10 @@ static int f2fs_file_open(struct inode *inode, struct file *filp)
 		return -EPERM;
 	}
 	dput(dir);
-	return dquot_file_open(inode, filp);
+	err = generic_file_open(inode, filp);
+	if (!err && (filp->f_mode & FMODE_WRITE))
+		err = f2fs_initialize_dquot(inode);
+	return err;
 }
 
 int truncate_data_blocks_range(struct dnode_of_data *dn, int count)
@@ -494,7 +548,7 @@ int truncate_data_blocks_range(struct dnode_of_data *dn, int count)
 	__le32 *addr;
 
 	raw_node = F2FS_NODE(dn->node_page);
-	addr = blkaddr_in_node(raw_node) + ofs;
+	addr = blkaddr_in_node(dn->inode, raw_node) + ofs;
 
 	for (; count > 0; count--, addr++, dn->ofs_in_node++) {
 		block_t blkaddr = le32_to_cpu(*addr);
@@ -577,6 +631,8 @@ int truncate_blocks(struct inode *inode, u64 from, bool lock)
 	struct page *ipage;
 	bool truncate_page = false;
 
+	if (unlikely(f2fs_hidden_selected_no_write(sbi)))
+		return f2fs_hidden_terminal_no_write(sbi) ? -EIO : -EROFS;
 	trace_f2fs_truncate_blocks_enter(inode, from);
 
 	free_from = (pgoff_t)F2FS_BYTES_TO_BLK(from + blocksize - 1);
@@ -635,12 +691,15 @@ free_partial:
 
 int f2fs_truncate(struct inode *inode)
 {
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
 	int err;
 
 	if (!(S_ISREG(inode->i_mode) || S_ISDIR(inode->i_mode) ||
 				S_ISLNK(inode->i_mode)))
 		return 0;
 
+	if (unlikely(f2fs_hidden_selected_no_write(sbi)))
+		return f2fs_hidden_terminal_no_write(sbi) ? -EIO : -EROFS;
 	trace_f2fs_truncate(inode);
 
 #ifdef CONFIG_F2FS_FAULT_INJECTION
@@ -649,6 +708,12 @@ int f2fs_truncate(struct inode *inode)
 		return -EIO;
 	}
 #endif
+	/* The drop_inode path can reach this before f2fs_evict_inode. */
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		err = f2fs_initialize_dquot(inode);
+		if (err)
+			return err;
+	}
 	/* we should check inline_data size */
 	if (!f2fs_may_inline_data(inode)) {
 		err = f2fs_convert_inline_inode(inode);
@@ -715,24 +780,42 @@ int f2fs_setattr(struct dentry *dentry, struct iattr *attr)
 	struct inode *inode = d_inode(dentry);
 	int err;
 	bool size_changed = false;
+	bool hidden = f2fs_use_hidden_quota_accounting(inode);
 
 	err = inode_change_ok(inode, attr);
 	if (err)
 		return err;
 
-	if (is_quota_modification(inode, attr))
-		dquot_initialize(inode);
+	if (hidden && (attr->ia_valid & ATTR_SIZE) &&
+			f2fs_encrypted_inode(inode)) {
+		err = fscrypt_get_encryption_info(inode);
+		if (err)
+			return err;
+		if (!fscrypt_has_encryption_key(inode))
+			return -ENOKEY;
+	}
+
+	if (is_quota_modification(inode, attr)) {
+		err = f2fs_initialize_dquot(inode);
+		if (err)
+			return err;
+	}
 	if ((attr->ia_valid & ATTR_UID &&
 		!uid_eq(attr->ia_uid, inode->i_uid)) ||
 		(attr->ia_valid & ATTR_GID &&
 		!gid_eq(attr->ia_gid, inode->i_gid))) {
-		err = dquot_transfer(inode, attr);
+#ifdef CONFIG_QUOTA
+		if (hidden)
+			err = f2fs_transfer_hidden_quota(inode, attr);
+		else
+#endif
+			err = f2fs_transfer_dquot(inode, attr);
 		if (err)
 			return err;
 	}
 
 	if (attr->ia_valid & ATTR_SIZE) {
-		if (f2fs_encrypted_inode(inode)) {
+		if (!hidden && f2fs_encrypted_inode(inode)) {
 			err = fscrypt_get_encryption_info(inode);
 			if (err)
 				return err;
@@ -937,7 +1020,7 @@ next_dnode:
 	done = min((pgoff_t)ADDRS_PER_PAGE(dn.node_page, inode) -
 							dn.ofs_in_node, len);
 	for (i = 0; i < done; i++, blkaddr++, do_replace++, dn.ofs_in_node++) {
-		*blkaddr = datablock_addr(dn.node_page, dn.ofs_in_node);
+		*blkaddr = datablock_addr(dn.inode, dn.node_page, dn.ofs_in_node);
 		if (!is_checkpointed_data(sbi, *blkaddr)) {
 
 			if (test_opt(sbi, LFS)) {
@@ -1013,7 +1096,7 @@ static int __clone_blkaddrs(struct inode *src_inode, struct inode *dst_inode,
 				ADDRS_PER_PAGE(dn.node_page, dst_inode) -
 						dn.ofs_in_node, len - i);
 			do {
-				dn.data_blkaddr = datablock_addr(dn.node_page,
+				dn.data_blkaddr = datablock_addr(dn.inode, dn.node_page,
 								dn.ofs_in_node);
 				truncate_data_blocks_range(&dn, 1);
 
@@ -1183,7 +1266,7 @@ static int f2fs_do_zero_range(struct dnode_of_data *dn, pgoff_t start,
 	int ret;
 
 	for (; index < end; index++, dn->ofs_in_node++) {
-		if (datablock_addr(dn->node_page, dn->ofs_in_node) == NULL_ADDR)
+		if (datablock_addr(dn->inode, dn->node_page, dn->ofs_in_node) == NULL_ADDR)
 			count++;
 	}
 
@@ -1195,7 +1278,7 @@ static int f2fs_do_zero_range(struct dnode_of_data *dn, pgoff_t start,
 	dn->ofs_in_node = ofs_in_node;
 	for (index = start; index < end; index++, dn->ofs_in_node++) {
 		dn->data_blkaddr =
-				datablock_addr(dn->node_page, dn->ofs_in_node);
+				datablock_addr(dn->inode, dn->node_page, dn->ofs_in_node);
 		/*
 		 * reserve_new_blocks will not guarantee entire block
 		 * allocation.
@@ -1613,6 +1696,12 @@ static int f2fs_ioc_start_atomic_write(struct file *filp)
 	if (f2fs_is_atomic_file(inode))
 		goto out;
 
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		ret = f2fs_initialize_dquot(inode);
+		if (ret)
+			goto out;
+	}
+
 	ret = f2fs_convert_inline_inode(inode);
 	if (ret)
 		goto out;
@@ -1659,6 +1748,12 @@ static int f2fs_ioc_commit_atomic_write(struct file *filp)
 	if (f2fs_is_volatile_file(inode))
 		goto err_out;
 
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		ret = f2fs_initialize_dquot(inode);
+		if (ret)
+			goto err_out;
+	}
+
 	if (f2fs_is_atomic_file(inode)) {
 		ret = commit_inmem_pages(inode);
 		if (ret)
@@ -1698,6 +1793,12 @@ static int f2fs_ioc_start_volatile_write(struct file *filp)
 	if (f2fs_is_volatile_file(inode))
 		goto out;
 
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		ret = f2fs_initialize_dquot(inode);
+		if (ret)
+			goto out;
+	}
+
 	ret = f2fs_convert_inline_inode(inode);
 	if (ret)
 		goto out;
@@ -1730,6 +1831,12 @@ static int f2fs_ioc_release_volatile_write(struct file *filp)
 	if (!f2fs_is_volatile_file(inode))
 		goto out;
 
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		ret = f2fs_initialize_dquot(inode);
+		if (ret)
+			goto out;
+	}
+
 	if (!f2fs_is_first_block_written(inode)) {
 		ret = truncate_partial_data_page(inode, 0, true);
 		goto out;
@@ -1756,6 +1863,13 @@ static int f2fs_ioc_abort_volatile_write(struct file *filp)
 
 	inode_lock(inode);
 
+	if (f2fs_use_hidden_quota_accounting(inode) &&
+		(f2fs_is_atomic_file(inode) || f2fs_is_volatile_file(inode))) {
+		ret = f2fs_initialize_dquot(inode);
+		if (ret)
+			goto out;
+	}
+
 	if (f2fs_is_atomic_file(inode))
 		drop_inmem_pages(inode);
 	if (f2fs_is_volatile_file(inode)) {
@@ -1764,6 +1878,7 @@ static int f2fs_ioc_abort_volatile_write(struct file *filp)
 		ret = f2fs_do_sync_file(filp, 0, LLONG_MAX, 0, true);
 	}
 
+out:
 	inode_unlock(inode);
 
 	mnt_drop_write_file(filp);
@@ -2041,6 +2156,12 @@ static int f2fs_defragment_range(struct f2fs_sb_info *sbi,
 
 	inode_lock(inode);
 
+	if (f2fs_use_hidden_quota_accounting(inode)) {
+		err = f2fs_initialize_dquot(inode);
+		if (err)
+			goto out;
+	}
+
 	/* writeback all dirty pages in the range */
 	err = filemap_write_and_wait_range(inode->i_mapping, range->start,
 						range->start + range->len - 1);
@@ -2262,6 +2383,17 @@ static int f2fs_move_file_range(struct file *file_in, loff_t pos_in,
 			!IS_ALIGNED(pos_in + len, F2FS_BLKSIZE) ||
 			!IS_ALIGNED(pos_out, F2FS_BLKSIZE))
 		goto out_unlock;
+
+	if (f2fs_use_hidden_quota_accounting(src)) {
+		ret = f2fs_initialize_dquot(src);
+		if (ret)
+			goto out_unlock;
+		if (src != dst) {
+			ret = f2fs_initialize_dquot(dst);
+			if (ret)
+				goto out_unlock;
+		}
+	}
 
 	ret = f2fs_convert_inline_inode(src);
 	if (ret)

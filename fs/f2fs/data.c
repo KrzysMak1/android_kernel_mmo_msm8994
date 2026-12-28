@@ -47,8 +47,72 @@ static bool __is_cp_guaranteed(struct page *page)
 			S_ISDIR(inode->i_mode) ||
 			is_cold_data(page))
 		return true;
+#ifdef CONFIG_QUOTA
+	if (f2fs_is_hidden_quota_file(inode))
+		return true;
+#endif
 	return false;
 }
+
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+void f2fs_init_bio_lifetime(struct f2fs_sb_info *sbi)
+{
+	spin_lock_init(&sbi->bio_lifetime_lock);
+	init_waitqueue_head(&sbi->bio_lifetime_wait);
+}
+
+static bool f2fs_bio_lifetime_selected(struct f2fs_sb_info *sbi)
+{
+	return sbi && is_sbi_flag_set(sbi, SBI_HIDDEN_QUOTA_CLEAN_SELECTED);
+}
+
+static void f2fs_bio_lifetime_get(struct f2fs_sb_info *sbi)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&sbi->bio_lifetime_lock, flags);
+	sbi->bio_lifetime_count++;
+	spin_unlock_irqrestore(&sbi->bio_lifetime_lock, flags);
+}
+
+static void f2fs_bio_lifetime_put(struct f2fs_sb_info *sbi)
+{
+	unsigned long flags;
+
+	if (!f2fs_bio_lifetime_selected(sbi))
+		return;
+	spin_lock_irqsave(&sbi->bio_lifetime_lock, flags);
+	if (!--sbi->bio_lifetime_count)
+		wake_up_all(&sbi->bio_lifetime_wait);
+	/* The waiter must take this lock before observing zero. This is the
+	 * final access to sbi by the callback, including on the last put. */
+	spin_unlock_irqrestore(&sbi->bio_lifetime_lock, flags);
+}
+
+static bool f2fs_bio_lifetime_idle(struct f2fs_sb_info *sbi)
+{
+	unsigned long flags;
+	bool idle;
+
+	spin_lock_irqsave(&sbi->bio_lifetime_lock, flags);
+	idle = !sbi->bio_lifetime_count;
+	spin_unlock_irqrestore(&sbi->bio_lifetime_lock, flags);
+	return idle;
+}
+
+/* The mount owner has stopped independent submitters and flushed merged
+ * writes. Deferred verification may still issue a nested read while its
+ * outer BIO reference is held. Zero therefore means no completion owner
+ * can still use the mount. This is not a producer-stop operation. */
+void f2fs_wait_bio_lifetime(struct f2fs_sb_info *sbi)
+{
+	if (f2fs_bio_lifetime_selected(sbi))
+		wait_event(sbi->bio_lifetime_wait, f2fs_bio_lifetime_idle(sbi));
+}
+#else
+static inline void f2fs_bio_lifetime_put(struct f2fs_sb_info *sbi) { }
+#endif
+
 
 static void f2fs_read_end_io(struct bio *bio, int err)
 {
@@ -86,6 +150,19 @@ static void f2fs_read_end_io(struct bio *bio, int err)
 	bio_put(bio);
 }
 
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+/* Selected 0x88 requires the plain I/O configuration. The submitted BIO
+ * directly carries the retained mount owner, not a page or bdev guess. */
+static void f2fs_read_owned_end_io(struct bio *bio, int err)
+{
+	struct f2fs_sb_info *owner = bio->bi_private;
+
+	bio->bi_private = NULL;
+	f2fs_read_end_io(bio, err);
+	f2fs_bio_lifetime_put(owner);
+}
+#endif
+
 static void f2fs_write_end_io(struct bio *bio, int err)
 {
 	struct f2fs_sb_info *sbi = bio->bi_private;
@@ -122,6 +199,7 @@ static void f2fs_write_end_io(struct bio *bio, int err)
 		wake_up(&sbi->cp_wait);
 
 	bio_put(bio);
+	f2fs_bio_lifetime_put(sbi);
 }
 
 /*
@@ -225,6 +303,17 @@ submit_io:
 		trace_f2fs_submit_read_bio(sbi->sb, type, bio);
 	else
 		trace_f2fs_submit_write_bio(sbi->sb, type, bio);
+#ifdef CONFIG_F2FS_HIDDEN_QUOTA_CLEAN
+	if (f2fs_bio_lifetime_selected(sbi)) {
+		if (is_read_io(bio_op(bio))) {
+			/* The selected profile excludes fscrypt. */
+			bio->bi_private = sbi;
+			bio->bi_end_io = f2fs_read_owned_end_io;
+		}
+		/* Acquire only for an actual submit, after all preparation. */
+		f2fs_bio_lifetime_get(sbi);
+	}
+#endif
 	submit_bio(bio_op(bio), bio);
 }
 
@@ -461,7 +550,7 @@ static void __set_data_blkaddr(struct dnode_of_data *dn)
 	__le32 *addr_array;
 
 	/* Get physical address of data block */
-	addr_array = blkaddr_in_node(rn);
+	addr_array = blkaddr_in_node(dn->inode, rn);
 	addr_array[dn->ofs_in_node] = cpu_to_le32(dn->data_blkaddr);
 }
 
@@ -507,7 +596,7 @@ int reserve_new_blocks(struct dnode_of_data *dn, blkcnt_t count)
 
 	for (; count > 0; dn->ofs_in_node++) {
 		block_t blkaddr =
-			datablock_addr(dn->node_page, dn->ofs_in_node);
+			datablock_addr(dn->inode, dn->node_page, dn->ofs_in_node);
 		if (blkaddr == NULL_ADDR) {
 			dn->data_blkaddr = NEW_ADDR;
 			__set_data_blkaddr(dn);
@@ -754,7 +843,7 @@ static int __allocate_data_block(struct dnode_of_data *dn)
 	if (unlikely(is_inode_flag_set(dn->inode, FI_NO_ALLOC)))
 		return -EPERM;
 
-	dn->data_blkaddr = datablock_addr(dn->node_page, dn->ofs_in_node);
+	dn->data_blkaddr = datablock_addr(dn->inode, dn->node_page, dn->ofs_in_node);
 	if (dn->data_blkaddr == NEW_ADDR)
 		goto alloc;
 
@@ -809,7 +898,7 @@ int f2fs_preallocate_blocks(struct inode *inode, loff_t pos,
 				F2FS_GET_BLOCK_PRE_AIO :
 				F2FS_GET_BLOCK_PRE_DIO);
 	}
-	if (pos + count > MAX_INLINE_DATA) {
+	if (pos + count > MAX_INLINE_DATA(inode)) {
 		err = f2fs_convert_inline_inode(inode);
 		if (err)
 			return err;
@@ -898,7 +987,7 @@ next_dnode:
 	end_offset = ADDRS_PER_PAGE(dn.node_page, inode);
 
 next_block:
-	blkaddr = datablock_addr(dn.node_page, dn.ofs_in_node);
+	blkaddr = datablock_addr(dn.inode, dn.node_page, dn.ofs_in_node);
 
 	if (blkaddr == NEW_ADDR || blkaddr == NULL_ADDR) {
 		if (create) {
@@ -1367,6 +1456,10 @@ static inline bool need_inplace_update(struct f2fs_io_info *fio)
 		return false;
 	if (IS_ATOMIC_WRITTEN_PAGE(fio->page))
 		return false;
+#ifdef CONFIG_QUOTA
+	if (f2fs_is_hidden_quota_file(inode))
+		return false;
+#endif
 
 	return need_inplace_update_policy(inode, fio);
 }
@@ -1404,6 +1497,17 @@ int do_write_data_page(struct f2fs_io_info *fio)
 	/* Deadlock due to between page->lock and f2fs_lock_op */
 	if (fio->need_lock == LOCK_REQ && !f2fs_trylock_op(fio->sbi))
 		return -EAGAIN;
+#ifdef CONFIG_QUOTA
+	/* Hidden quota OPU submission owns cp_rwsem. The terminal owner
+	 * publishes this one-way boundary while holding its writer. */
+	if (f2fs_is_hidden_quota_io(inode) &&
+	    (is_sbi_flag_set(fio->sbi, SBI_QUOTA_TERMINAL_DETACH) ||
+	     f2fs_hidden_selected_no_write(fio->sbi))) {
+		err = is_sbi_flag_set(fio->sbi, SBI_QUOTA_TERMINAL_DETACH) ?
+			-EIO : -EROFS;
+		goto out;
+	}
+#endif
 
 	err = get_dnode_of_data(&dn, page->index, LOOKUP_NODE);
 	if (err)
@@ -1444,6 +1548,10 @@ got_it:
 		fio->need_lock = LOCK_REQ;
 	}
 
+#ifdef CONFIG_QUOTA
+	if (f2fs_is_hidden_quota_io(inode))
+		lockdep_assert_held(&fio->sbi->cp_rwsem);
+#endif
 	err = encrypt_one_page(fio);
 	if (err)
 		goto out_writepage;
@@ -1464,6 +1572,23 @@ out:
 	return err;
 }
 
+#ifdef CONFIG_QUOTA
+/* Quota pages are data pages: take the normal per-page checkpoint lock. */
+static int f2fs_write_hidden_quota_page(struct f2fs_io_info *fio,
+					struct writeback_control *wbc)
+{
+	int ret;
+
+	fio->need_lock = LOCK_REQ;
+	ret = do_write_data_page(fio);
+	if (ret == -EAGAIN && wbc->for_reclaim)
+		return AOP_WRITEPAGE_ACTIVATE;
+	if (ret < 0 && ret != -EAGAIN)
+		f2fs_hidden_quota_mark_repair(fio->sbi);
+	return ret;
+}
+#endif
+
 static int __write_data_page(struct page *page, bool *submitted,
 				struct writeback_control *wbc)
 {
@@ -1475,6 +1600,9 @@ static int __write_data_page(struct page *page, bool *submitted,
 	loff_t psize = (page->index + 1) << PAGE_SHIFT;
 	unsigned offset = 0;
 	bool need_balance_fs = false;
+#ifdef CONFIG_QUOTA
+	bool hidden_quota = f2fs_is_hidden_quota_io(inode);
+#endif
 	int err = 0;
 	struct f2fs_io_info fio = {
 		.sbi = sbi,
@@ -1492,6 +1620,20 @@ static int __write_data_page(struct page *page, bool *submitted,
 
 	if (unlikely(is_sbi_flag_set(sbi, SBI_POR_DOING)))
 		goto redirty_out;
+
+	/* Prior dirty regular data remains charged until actual eviction.
+	 * No new selected writeback admission after observing RO/terminal. */
+	if (unlikely(f2fs_hidden_selected_no_write(sbi))) {
+		err = (f2fs_cp_error(sbi) || f2fs_hidden_terminal_no_write(sbi)) ?
+			-EIO : -EROFS;
+		if (f2fs_cp_error(sbi))
+			mapping_set_error(page->mapping, -EIO);
+#ifdef CONFIG_QUOTA
+		if (hidden_quota)
+			f2fs_hidden_quota_mark_repair(sbi);
+#endif
+		goto redirty_out;
+	}
 
 	if (page->index < end_index)
 		goto write;
@@ -1517,8 +1659,30 @@ write:
 	/* we should bypass data pages to proceed the kworkder jobs */
 	if (unlikely(f2fs_cp_error(sbi))) {
 		mapping_set_error(page->mapping, -EIO);
+#ifdef CONFIG_QUOTA
+		if (hidden_quota) {
+			f2fs_hidden_quota_mark_repair(sbi);
+			err = -EIO;
+			goto redirty_out;
+		}
+#endif
 		goto out;
 	}
+
+#ifdef CONFIG_QUOTA
+	if (hidden_quota) {
+		err = f2fs_write_hidden_quota_page(&fio, wbc);
+		if (err == AOP_WRITEPAGE_ACTIVATE) {
+			err = 0;
+			goto redirty_out;
+		}
+		if (err)
+			goto redirty_out;
+		if (F2FS_I(inode)->last_disk_size < psize)
+			F2FS_I(inode)->last_disk_size = psize;
+		goto done;
+	}
+#endif
 
 	/* Dentry blocks are controlled by checkpoint */
 	if (S_ISDIR(inode->i_mode)) {
@@ -1568,7 +1732,11 @@ out:
 	}
 
 	unlock_page(page);
-	if (!S_ISDIR(inode->i_mode))
+	if (!S_ISDIR(inode->i_mode)
+#ifdef CONFIG_QUOTA
+			&& !hidden_quota
+#endif
+		)
 		f2fs_balance_fs(sbi, need_balance_fs);
 
 	if (unlikely(f2fs_cp_error(sbi))) {
@@ -1770,7 +1938,8 @@ static int f2fs_write_data_pages(struct address_space *mapping,
 		return 0;
 
 	/* during POR, we don't need to trigger writepage at all. */
-	if (unlikely(is_sbi_flag_set(sbi, SBI_POR_DOING)))
+	if (unlikely(is_sbi_flag_set(sbi, SBI_POR_DOING) ||
+			f2fs_hidden_selected_no_write(sbi)))
 		goto skip_write;
 
 	if (S_ISDIR(inode->i_mode) && wbc->sync_mode == WB_SYNC_NONE &&
@@ -1815,6 +1984,13 @@ static void f2fs_write_failed(struct address_space *mapping, loff_t to)
 	struct inode *inode = mapping->host;
 	loff_t i_size = i_size_read(inode);
 
+#ifdef CONFIG_QUOTA
+	/* The hidden quota write may already hold cp_rwsem for reading. */
+	if (f2fs_is_hidden_quota_io(inode)) {
+		f2fs_hidden_quota_mark_repair(F2FS_I_SB(inode));
+		return;
+	}
+#endif
 	if (to > i_size) {
 		down_write(&F2FS_I(inode)->i_mmap_sem);
 		truncate_pagecache(inode, 0, i_size);
@@ -1858,7 +2034,7 @@ restart:
 	set_new_dnode(&dn, inode, ipage, ipage, 0);
 
 	if (f2fs_has_inline_data(inode)) {
-		if (pos + len <= MAX_INLINE_DATA) {
+		if (pos + len <= MAX_INLINE_DATA(inode)) {
 			read_inline_data(page, ipage);
 			set_inode_flag(inode, FI_DATA_EXIST);
 			if (inode->i_nlink)
@@ -1912,6 +2088,8 @@ static int f2fs_write_begin(struct file *file, struct address_space *mapping,
 	int err = 0;
 
 	trace_f2fs_write_begin(inode, pos, len, flags);
+	if (unlikely(f2fs_hidden_selected_no_write(sbi)))
+		return f2fs_hidden_terminal_no_write(sbi) ? -EIO : -EROFS;
 
 	/*
 	 * We should check this at this moment to avoid deadlock on inode page
@@ -1941,7 +2119,11 @@ repeat:
 	if (err)
 		goto fail;
 
-	if (need_balance && has_not_enough_free_secs(sbi, 0, 0)) {
+	if (need_balance &&
+#ifdef CONFIG_QUOTA
+			!f2fs_is_hidden_quota_io(inode) &&
+#endif
+			has_not_enough_free_secs(sbi, 0, 0)) {
 		unlock_page(page);
 		f2fs_balance_fs(sbi, true);
 		lock_page(page);

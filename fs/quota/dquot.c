@@ -251,6 +251,8 @@ EXPORT_SYMBOL(dqstats);
 
 static qsize_t inode_get_rsv_space(struct inode *inode);
 static void __dquot_initialize(struct inode *inode, int type);
+static int __dquot_initialize_common(struct inode *inode, int type,
+					bool checked);
 
 static inline unsigned int
 hashfn(const struct super_block *sb, struct kqid qid)
@@ -414,6 +416,8 @@ int dquot_acquire(struct dquot *dquot)
 		ret = dqopt->ops[dquot->dq_id.type]->read_dqblk(dquot);
 	if (ret < 0)
 		goto out_iolock;
+	/* Make sure flags update is visible after dquot has been filled */
+	smp_mb__before_atomic();
 	set_bit(DQ_READ_B, &dquot->dq_flags);
 	/* Instantiate dquot if needed */
 	if (!test_bit(DQ_ACTIVE_B, &dquot->dq_flags) && !dquot->dq_off) {
@@ -430,6 +434,11 @@ int dquot_acquire(struct dquot *dquot)
 			goto out_iolock;
 		}
 	}
+	/*
+	 * Make sure flags update is visible after on-disk struct has been
+	 * allocated. Paired with smp_rmb() in dqget().
+	 */
+	smp_mb__before_atomic();
 	set_bit(DQ_ACTIVE_B, &dquot->dq_flags);
 out_iolock:
 	mutex_unlock(&dqopt->dqio_mutex);
@@ -605,7 +614,8 @@ out:
 EXPORT_SYMBOL(dquot_scan_active);
 
 /* Write all dquot structures to quota files */
-int dquot_writeback_dquots(struct super_block *sb, int type)
+static int dquot_writeback_dquots_common(struct super_block *sb, int type,
+					bool checked)
 {
 	struct list_head *dirty;
 	struct dquot *dquot;
@@ -646,14 +656,33 @@ int dquot_writeback_dquots(struct super_block *sb, int type)
 
 	for (cnt = 0; cnt < MAXQUOTAS; cnt++)
 		if ((cnt == type || type == -1) && sb_has_quota_active(sb, cnt)
-		    && info_dirty(&dqopt->info[cnt]))
-			sb->dq_op->write_info(sb, cnt);
+		    && info_dirty(&dqopt->info[cnt])) {
+			err = sb->dq_op->write_info(sb, cnt);
+			if (checked && !ret && err)
+				ret = err;
+		}
 	dqstats_inc(DQST_SYNCS);
 	mutex_unlock(&dqopt->dqonoff_mutex);
 
 	return ret;
 }
+
+int dquot_writeback_dquots(struct super_block *sb, int type)
+{
+	return dquot_writeback_dquots_common(sb, type, false);
+}
 EXPORT_SYMBOL(dquot_writeback_dquots);
+
+/*
+ * Like dquot_writeback_dquots(), but also report quota info write failures.
+ * This only writes the quota structures; the caller owns filesystem sync.
+ * Like the original helper, this takes dqonoff_mutex itself.
+ */
+int dquot_writeback_dquots_checked(struct super_block *sb, int type)
+{
+	return dquot_writeback_dquots_common(sb, type, true);
+}
+EXPORT_SYMBOL(dquot_writeback_dquots_checked);
 
 /* Write all dquot structures to disk and make them visible from userspace */
 int dquot_quota_sync(struct super_block *sb, int type)
@@ -839,19 +868,20 @@ static struct dquot *get_empty_dquot(struct super_block *sb, int type)
  *   a) checking for quota flags under dq_list_lock and
  *   b) getting a reference to dquot before we release dq_list_lock
  */
-struct dquot *dqget(struct super_block *sb, struct kqid qid)
+static struct dquot *__dqget(struct super_block *sb, struct kqid qid)
 {
 	unsigned int hashent = hashfn(sb, qid);
-	struct dquot *dquot = NULL, *empty = NULL;
+	struct dquot *dquot, *empty = NULL;
 
         if (!sb_has_quota_active(sb, qid.type))
-		return NULL;
+		return ERR_PTR(-ESRCH);
 we_slept:
 	spin_lock(&dq_list_lock);
 	spin_lock(&dq_state_lock);
 	if (!sb_has_quota_active(sb, qid.type)) {
 		spin_unlock(&dq_state_lock);
 		spin_unlock(&dq_list_lock);
+		dquot = ERR_PTR(-ESRCH);
 		goto out;
 	}
 	spin_unlock(&dq_state_lock);
@@ -886,12 +916,21 @@ we_slept:
 	 * already finished or it will be canceled due to dq_count > 1 test */
 	wait_on_dquot(dquot);
 	/* Read the dquot / allocate space in quota file */
-	if (!test_bit(DQ_ACTIVE_B, &dquot->dq_flags) &&
-	    sb->dq_op->acquire_dquot(dquot) < 0) {
-		dqput(dquot);
-		dquot = NULL;
-		goto out;
+	if (!test_bit(DQ_ACTIVE_B, &dquot->dq_flags)) {
+		int err;
+
+		err = sb->dq_op->acquire_dquot(dquot);
+		if (err < 0) {
+			dqput(dquot);
+			dquot = ERR_PTR(err);
+			goto out;
+		}
 	}
+	/*
+	 * Make sure following reads see filled structure - paired with
+	 * smp_mb__before_atomic() in dquot_acquire().
+	 */
+	smp_rmb();
 #ifdef CONFIG_QUOTA_DEBUG
 	BUG_ON(!dquot->dq_sb);	/* Has somebody invalidated entry under us? */
 #endif
@@ -901,7 +940,24 @@ out:
 
 	return dquot;
 }
+
+/* Keep the existing exported NULL-on-error contract for legacy callers. */
+struct dquot *dqget(struct super_block *sb, struct kqid qid)
+{
+	struct dquot *dquot = __dqget(sb, qid);
+
+	return IS_ERR(dquot) ? NULL : dquot;
+}
 EXPORT_SYMBOL(dqget);
+
+/* Old quota disk and hash identities use the initial user namespace. */
+static struct dquot *dqget_checked(struct super_block *sb, struct kqid qid)
+{
+	if ((qid.type != USRQUOTA && qid.type != GRPQUOTA) ||
+	    from_kqid(&init_user_ns, qid) == (qid_t)-1)
+		return ERR_PTR(-EINVAL);
+	return __dqget(sb, qid);
+}
 
 static int dqinit_needed(struct inode *inode, int type)
 {
@@ -918,12 +974,14 @@ static int dqinit_needed(struct inode *inode, int type)
 }
 
 /* This routine is guarded by dqonoff_mutex mutex */
-static void add_dquot_ref(struct super_block *sb, int type)
+static int add_dquot_ref_common(struct super_block *sb, int type,
+				bool checked)
 {
 	struct inode *inode, *old_inode = NULL;
 #ifdef CONFIG_QUOTA_DEBUG
 	int reserved = 0;
 #endif
+	int err = 0;
 
 	spin_lock(&inode_sb_list_lock);
 	list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
@@ -943,7 +1001,15 @@ static void add_dquot_ref(struct super_block *sb, int type)
 			reserved = 1;
 #endif
 		iput(old_inode);
-		__dquot_initialize(inode, type);
+		if (checked) {
+			err = __dquot_initialize_common(inode, type, true);
+			if (err) {
+				iput(inode);
+				goto out;
+			}
+		} else {
+			__dquot_initialize(inode, type);
+		}
 
 		/*
 		 * We hold a reference to 'inode' so it couldn't have been
@@ -958,7 +1024,7 @@ static void add_dquot_ref(struct super_block *sb, int type)
 	}
 	spin_unlock(&inode_sb_list_lock);
 	iput(old_inode);
-
+out:
 #ifdef CONFIG_QUOTA_DEBUG
 	if (reserved) {
 		quota_error(sb, "Writes happened before quota was turned on "
@@ -966,6 +1032,12 @@ static void add_dquot_ref(struct super_block *sb, int type)
 			"Please run quotacheck(8)");
 	}
 #endif
+	return err;
+}
+
+static void add_dquot_ref(struct super_block *sb, int type)
+{
+	add_dquot_ref_common(sb, type, false);
 }
 
 /*
@@ -1406,24 +1478,30 @@ static int dquot_active(const struct inode *inode)
  * It is better to call this function outside of any transaction as it
  * might need a lot of space in journal for dquot structure allocation.
  */
-static void __dquot_initialize(struct inode *inode, int type)
+static int __dquot_initialize_common(struct inode *inode, int type,
+					bool checked)
 {
 	int cnt;
-	struct dquot *got[MAXQUOTAS];
+	struct dquot *got[MAXQUOTAS] = {};
 	struct super_block *sb = inode->i_sb;
 	qsize_t rsv;
+	int ret = 0;
+	bool init_needed = false;
 
 	/* First test before acquiring mutex - solves deadlocks when we
          * re-enter the quota code and are already holding the mutex */
 	if (!dquot_active(inode))
-		return;
+		return 0;
 
 	/* First get references to structures we might need. */
 	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
 		struct kqid qid;
-		got[cnt] = NULL;
 		if (type != -1 && cnt != type)
 			continue;
+		if (checked && (inode->i_dquot[cnt] ||
+				!sb_has_quota_active(sb, cnt)))
+			continue;
+		init_needed = true;
 		switch (cnt) {
 		case USRQUOTA:
 			qid = make_kqid_uid(inode->i_uid);
@@ -1432,8 +1510,25 @@ static void __dquot_initialize(struct inode *inode, int type)
 			qid = make_kqid_gid(inode->i_gid);
 			break;
 		}
-		got[cnt] = dqget(sb, qid);
+		if (checked) {
+			struct dquot *dquot = dqget_checked(sb, qid);
+
+			if (IS_ERR(dquot)) {
+				/* Quota may have been turned off during lookup. */
+				if (PTR_ERR(dquot) != -ESRCH) {
+					ret = PTR_ERR(dquot);
+					goto out_put;
+				}
+				dquot = NULL;
+			}
+			got[cnt] = dquot;
+		} else {
+			got[cnt] = dqget(sb, qid);
+		}
 	}
+
+	if (checked && !init_needed)
+		return 0;
 
 	down_write(&sb_dqopt(sb)->dqptr_sem);
 	if (IS_NOQUOTA(inode))
@@ -1464,8 +1559,15 @@ static void __dquot_initialize(struct inode *inode, int type)
 	}
 out_err:
 	up_write(&sb_dqopt(sb)->dqptr_sem);
+out_put:
 	/* Drop unused references */
 	dqput_all(got);
+	return ret;
+}
+
+static void __dquot_initialize(struct inode *inode, int type)
+{
+	__dquot_initialize_common(inode, type, false);
 }
 
 void dquot_initialize(struct inode *inode)
@@ -1473,6 +1575,30 @@ void dquot_initialize(struct inode *inode)
 	__dquot_initialize(inode, -1);
 }
 EXPORT_SYMBOL(dquot_initialize);
+
+/* Callers must hold the inode live and use the normal quota state lifetime. */
+int dquot_initialize_checked(struct inode *inode)
+{
+	return __dquot_initialize_common(inode, -1, true);
+}
+EXPORT_SYMBOL(dquot_initialize_checked);
+
+bool dquot_initialize_needed(struct inode *inode)
+{
+	struct dquot **dquots;
+	int i;
+
+	if (!dquot_active(inode))
+		return false;
+
+	dquots = inode->i_dquot;
+	for (i = 0; i < MAXQUOTAS; i++)
+		if (!dquots[i] && sb_has_quota_active(inode->i_sb, i))
+			return true;
+	return false;
+}
+EXPORT_SYMBOL(dquot_initialize_needed);
+
 
 /*
  * 	Release all quotas referenced by inode
@@ -1844,7 +1970,9 @@ EXPORT_SYMBOL(dquot_free_inode);
  * A transaction must be started when entering this function.
  *
  */
-int __dquot_transfer(struct inode *inode, struct dquot **transfer_to)
+static int __dquot_transfer_common(struct inode *inode, struct dquot **transfer_to,
+			const struct kqid *expected_from, const struct kqid *expected_to,
+			unsigned int checked_mask)
 {
 	qsize_t space, cur_space;
 	qsize_t rsv_space = 0;
@@ -1858,7 +1986,7 @@ int __dquot_transfer(struct inode *inode, struct dquot **transfer_to)
 	/* First test before acquiring mutex - solves deadlocks when we
          * re-enter the quota code and are already holding the mutex */
 	if (IS_NOQUOTA(inode))
-		return 0;
+		return checked_mask ? -EINVAL : 0;
 	/* Initialize the arrays */
 	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
 		warn_to[cnt].w_type = QUOTA_NL_NOWARN;
@@ -1868,7 +1996,28 @@ int __dquot_transfer(struct inode *inode, struct dquot **transfer_to)
 	down_write(&sb_dqopt(inode->i_sb)->dqptr_sem);
 	if (IS_NOQUOTA(inode)) {	/* File without quota accounting? */
 		up_write(&sb_dqopt(inode->i_sb)->dqptr_sem);
-		return 0;
+		return checked_mask ? -EINVAL : 0;
+	}
+	if (checked_mask) {
+		struct super_block *sb = inode->i_sb;
+
+		/* Prepared ordinary UID/GID refs retain their owner identities. */
+		for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+			struct dquot *from = inode->i_dquot[cnt];
+			struct dquot *to = transfer_to[cnt];
+
+			if (!(checked_mask & (1U << cnt))) {
+				if (!to)
+					continue;
+				goto invalid_prepared;
+			}
+			if (!sb_has_quota_active(sb, cnt) ||
+			    !from || !to || from == to ||
+			    from->dq_sb != sb || to->dq_sb != sb ||
+			    !qid_eq(from->dq_id, expected_from[cnt]) ||
+			    !qid_eq(to->dq_id, expected_to[cnt]))
+				goto invalid_prepared;
+		}
 	}
 	spin_lock(&dq_data_lock);
 	cur_space = inode_get_bytes(inode);
@@ -1936,11 +2085,18 @@ int __dquot_transfer(struct inode *inode, struct dquot **transfer_to)
 		if (is_valid[cnt])
 			transfer_to[cnt] = transfer_from[cnt];
 	return 0;
+invalid_prepared:
+	up_write(&sb_dqopt(inode->i_sb)->dqptr_sem);
+	return -EINVAL;
 over_quota:
 	spin_unlock(&dq_data_lock);
 	up_write(&sb_dqopt(inode->i_sb)->dqptr_sem);
 	flush_warnings(warn_to);
 	return ret;
+}
+int __dquot_transfer(struct inode *inode, struct dquot **transfer_to)
+{
+	return __dquot_transfer_common(inode, transfer_to, NULL, NULL, 0);
 }
 EXPORT_SYMBOL(__dquot_transfer);
 
@@ -1966,6 +2122,116 @@ int dquot_transfer(struct inode *inode, struct iattr *iattr)
 	return ret;
 }
 EXPORT_SYMBOL(dquot_transfer);
+
+/*
+ * Checked ownership transfer for callers that initialized the inode's dquots
+ * successfully and preserve the inode and quota-state lifetime.
+ */
+int dquot_transfer_checked(struct inode *inode, struct iattr *iattr)
+{
+	struct dquot *transfer_to[MAXQUOTAS] = {};
+	struct dquot *dquot;
+	struct super_block *sb = inode->i_sb;
+	int ret;
+
+	if (!dquot_active(inode))
+		return 0;
+
+	if (iattr->ia_valid & ATTR_UID && !uid_eq(iattr->ia_uid, inode->i_uid)) {
+		dquot = dqget_checked(sb, make_kqid_uid(iattr->ia_uid));
+		if (IS_ERR(dquot)) {
+			if (PTR_ERR(dquot) != -ESRCH) {
+				ret = PTR_ERR(dquot);
+				goto out_put;
+			}
+			dquot = NULL;
+		}
+		transfer_to[USRQUOTA] = dquot;
+	}
+	if (iattr->ia_valid & ATTR_GID && !gid_eq(iattr->ia_gid, inode->i_gid)) {
+		dquot = dqget_checked(sb, make_kqid_gid(iattr->ia_gid));
+		if (IS_ERR(dquot)) {
+			if (PTR_ERR(dquot) != -ESRCH) {
+				ret = PTR_ERR(dquot);
+				goto out_put;
+			}
+			dquot = NULL;
+		}
+		transfer_to[GRPQUOTA] = dquot;
+	}
+	ret = __dquot_transfer(inode, transfer_to);
+out_put:
+	dqput_all(transfer_to);
+	return ret;
+}
+EXPORT_SYMBOL(dquot_transfer_checked);
+
+/* Stable inode/lifecycle owner; obtain changed UID/GID refs before CP. */
+int dquot_prepare_owner_transfer(struct inode *inode, struct iattr *attr,
+				 struct dquot **prepared, unsigned int *mask)
+{
+	struct super_block *sb = inode->i_sb;
+	int ret = 0, type;
+
+	if (!prepared || !mask || IS_NOQUOTA(inode))
+		return -EINVAL;
+	*mask = 0;
+	for (type = 0; type < MAXQUOTAS; type++)
+		if (prepared[type])
+			return -EINVAL;
+	if ((attr->ia_valid & ATTR_UID) && !uid_eq(attr->ia_uid, inode->i_uid)) {
+		prepared[USRQUOTA] = dqget_checked(sb, make_kqid_uid(attr->ia_uid));
+		if (IS_ERR(prepared[USRQUOTA])) {
+			ret = PTR_ERR(prepared[USRQUOTA]);
+			prepared[USRQUOTA] = NULL;
+			goto out;
+		}
+		*mask |= 1U << USRQUOTA;
+	}
+	if ((attr->ia_valid & ATTR_GID) && !gid_eq(attr->ia_gid, inode->i_gid)) {
+		prepared[GRPQUOTA] = dqget_checked(sb, make_kqid_gid(attr->ia_gid));
+		if (IS_ERR(prepared[GRPQUOTA])) {
+			ret = PTR_ERR(prepared[GRPQUOTA]);
+			prepared[GRPQUOTA] = NULL;
+			goto out;
+		}
+		*mask |= 1U << GRPQUOTA;
+	}
+	return 0;
+out:
+	for (type = 0; type < MAXQUOTAS; type++) {
+		if (prepared[type])
+			dqput(prepared[type]);
+		prepared[type] = NULL;
+	}
+	*mask = 0;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dquot_prepare_owner_transfer);
+
+int dquot_transfer_owner_prepared(struct inode *inode, struct iattr *attr,
+				  struct dquot **prepared, unsigned int mask)
+{
+	struct kqid from[MAXQUOTAS] = {}, to[MAXQUOTAS] = {};
+	unsigned int expected = 0;
+
+	if (!prepared)
+		return -EINVAL;
+	if ((attr->ia_valid & ATTR_UID) && !uid_eq(attr->ia_uid, inode->i_uid)) {
+		expected |= 1U << USRQUOTA;
+		from[USRQUOTA] = make_kqid_uid(inode->i_uid);
+		to[USRQUOTA] = make_kqid_uid(attr->ia_uid);
+	}
+	if ((attr->ia_valid & ATTR_GID) && !gid_eq(attr->ia_gid, inode->i_gid)) {
+		expected |= 1U << GRPQUOTA;
+		from[GRPQUOTA] = make_kqid_gid(inode->i_gid);
+		to[GRPQUOTA] = make_kqid_gid(attr->ia_gid);
+	}
+	if (!expected || mask != expected)
+		return -EINVAL;
+	return __dquot_transfer_common(inode, prepared, from, to, mask);
+}
+EXPORT_SYMBOL_GPL(dquot_transfer_owner_prepared);
 
 /*
  * Write info of quota file to disk
@@ -2011,23 +2277,15 @@ int dquot_file_open(struct inode *inode, struct file *file)
 EXPORT_SYMBOL(dquot_file_open);
 
 /*
- * Turn quota off on a device. type == -1 ==> quotaoff for all types (umount)
+ * Perform quota-off with dqonoff_mutex already held and valid flags.
+ * This function consumes the mutex: all return paths release it.
  */
-int dquot_disable(struct super_block *sb, int type, unsigned int flags)
+static int __dquot_disable_locked(struct super_block *sb, int type,
+				  unsigned int flags)
 {
 	int cnt, ret = 0;
 	struct quota_info *dqopt = sb_dqopt(sb);
 	struct inode *toputinode[MAXQUOTAS];
-
-	/* Cannot turn off usage accounting without turning off limits, or
-	 * suspend quotas and simultaneously turn quotas off. */
-	if ((flags & DQUOT_USAGE_ENABLED && !(flags & DQUOT_LIMITS_ENABLED))
-	    || (flags & DQUOT_SUSPENDED && flags & (DQUOT_LIMITS_ENABLED |
-	    DQUOT_USAGE_ENABLED)))
-		return -EINVAL;
-
-	/* We need to serialize quota_off() for device */
-	mutex_lock(&dqopt->dqonoff_mutex);
 
 	/*
 	 * Skip everything if there's nothing to do. We have to do this because
@@ -2142,6 +2400,30 @@ put_inodes:
 		}
 	return ret;
 }
+
+/*
+ * Turn quota off on a device. type == -1 ==> quotaoff for all types (umount)
+ */
+int dquot_disable(struct super_block *sb, int type, unsigned int flags)
+{
+	struct quota_info *dqopt = sb_dqopt(sb);
+
+	/* s_umount should be held in exclusive mode */
+	if (WARN_ON_ONCE(down_read_trylock(&sb->s_umount)))
+		up_read(&sb->s_umount);
+
+	/* Cannot turn off usage accounting without turning off limits, or
+	 * suspend quotas and simultaneously turn quotas off. */
+	if ((flags & DQUOT_USAGE_ENABLED && !(flags & DQUOT_LIMITS_ENABLED))
+	    || (flags & DQUOT_SUSPENDED && flags & (DQUOT_LIMITS_ENABLED |
+	    DQUOT_USAGE_ENABLED)))
+		return -EINVAL;
+
+	/* We need to serialize quota_off() for device */
+	mutex_lock(&dqopt->dqonoff_mutex);
+
+	return __dquot_disable_locked(sb, type, flags);
+}
 EXPORT_SYMBOL(dquot_disable);
 
 int dquot_quota_off(struct super_block *sb, int type)
@@ -2156,11 +2438,25 @@ EXPORT_SYMBOL(dquot_quota_off);
  */
 
 /*
+ * A checked fresh sysfile slot has no loaded/suspended type, file or ops.
+ * Normal quota-off has already released its format/private ownership, but
+ * leaves some inactive info fields behind. Never free those stale values.
+ * On the preactivation V1 error path no private owner has been acquired.
+ */
+static void dquot_reset_checked_sysfile_slot(struct quota_info *dqopt, int type)
+{
+	lockdep_assert_held(&dqopt->dqonoff_mutex);
+	dqopt->ops[type] = NULL;
+	memset(&dqopt->info[type], 0, sizeof(dqopt->info[type]));
+	INIT_LIST_HEAD(&dqopt->info[type].dqi_dirty_list);
+}
+
+/*
  * Helper function to turn quotas on when we already have the inode of
  * quota file and no quota information is loaded.
  */
-static int vfs_load_quota_inode(struct inode *inode, int type, int format_id,
-	unsigned int flags)
+static int vfs_load_quota_inode_common(struct inode *inode, int type,
+		int format_id, unsigned int flags, bool checked)
 {
 	struct quota_format_type *fmt = find_quota_format(format_id);
 	struct super_block *sb = inode->i_sb;
@@ -2188,7 +2484,7 @@ static int vfs_load_quota_inode(struct inode *inode, int type, int format_id,
 		goto out_fmt;
 	}
 
-	if (!(dqopt->flags & DQUOT_QUOTA_SYS_FILE)) {
+	if (!checked && !(dqopt->flags & DQUOT_QUOTA_SYS_FILE)) {
 		/* As we bypass the pagecache we must now flush all the
 		 * dirty data and invalidate caches so that kernel sees
 		 * changes from userspace. It is not enough to just flush
@@ -2199,10 +2495,44 @@ static int vfs_load_quota_inode(struct inode *inode, int type, int format_id,
 		invalidate_bdev(sb->s_bdev);
 	}
 	mutex_lock(&dqopt->dqonoff_mutex);
-	if (sb_has_quota_loaded(sb, type)) {
+	if (checked) {
+		bool has_dquots = false;
+		int cnt;
+
+		down_read(&dqopt->dqptr_sem);
+		for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+			if (inode->i_dquot[cnt]) {
+				has_dquots = true;
+				break;
+			}
+		}
+		up_read(&dqopt->dqptr_sem);
+		if (!(dqopt->flags & DQUOT_QUOTA_SYS_FILE) ||
+		    !IS_NOQUOTA(inode) || has_dquots) {
+			error = -EINVAL;
+			goto out_lock;
+		}
+		/* Every occupied slot must already have a complete active owner. */
+		for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+			if ((sb_has_quota_loaded(sb, cnt) ||
+			     sb_has_quota_suspended(sb, cnt) || dqopt->files[cnt] ||
+			     dqopt->ops[cnt]) &&
+			    (!sb_has_quota_active(sb, cnt) || !dqopt->files[cnt] ||
+			     !dqopt->ops[cnt] || !dqopt->info[cnt].dqi_format ||
+			     !(dqopt->info[cnt].dqi_flags & DQF_SYS_FILE))) {
+				error = -EBUSY;
+				goto out_lock;
+			}
+		}
+	}
+	if (sb_has_quota_loaded(sb, type) ||
+	    (checked && (sb_has_quota_suspended(sb, type) || dqopt->files[type] ||
+			 dqopt->ops[type]))) {
 		error = -EBUSY;
 		goto out_lock;
 	}
+	if (checked)
+		dquot_reset_checked_sysfile_slot(dqopt, type);
 
 	if (!(dqopt->flags & DQUOT_QUOTA_SYS_FILE)) {
 		/* We don't want quota and atime on quota files (deadlocks
@@ -2245,12 +2575,30 @@ static int vfs_load_quota_inode(struct inode *inode, int type, int format_id,
 	dqopt->flags |= dquot_state_flag(flags, type);
 	spin_unlock(&dq_state_lock);
 
-	add_dquot_ref(sb, type);
+	if (checked) {
+		error = add_dquot_ref_common(sb, type, true);
+		if (error) {
+			/* Only the newly loaded type belongs to this operation.
+			 * Old quota-off requires both usage and limits flags.
+			 * The helper consumes our held dqonoff_mutex and refs.
+			 */
+			__dquot_disable_locked(sb, type,
+				DQUOT_USAGE_ENABLED | DQUOT_LIMITS_ENABLED);
+			return error;
+		}
+	} else {
+		add_dquot_ref(sb, type);
+	}
 	mutex_unlock(&dqopt->dqonoff_mutex);
 
 	return 0;
 
 out_file_init:
+	/* V1 read_file_info returns errors before acquiring private ownership.
+	 * The local format/inode refs are still released exactly once below.
+	 */
+	if (checked)
+		dquot_reset_checked_sysfile_slot(dqopt, type);
 	dqopt->files[type] = NULL;
 	iput(inode);
 out_lock:
@@ -2269,6 +2617,30 @@ out_fmt:
 	return error; 
 }
 
+static int vfs_load_quota_inode(struct inode *inode, int type, int format_id,
+	unsigned int flags)
+{
+	return vfs_load_quota_inode_common(inode, type, format_id, flags, false);
+}
+
+/*
+ * Fresh hidden quota file only, called with sb->s_umount held for write.
+ * Caller establishes the live S_NOQUOTA system inode before quota init,
+ * with no dquot refs, and sets DQUOT_QUOTA_SYS_FILE without external types.
+ * Existing/suspended types and external quota files use their normal APIs.
+ */
+int dquot_enable_sysfile_checked(struct inode *inode, int type, int format_id,
+				unsigned int flags)
+{
+	if (format_id != QFMT_VFS_V1 ||
+	    (type != USRQUOTA && type != GRPQUOTA) ||
+	    !(flags & DQUOT_USAGE_ENABLED) ||
+	    (flags & ~(DQUOT_USAGE_ENABLED | DQUOT_LIMITS_ENABLED)))
+		return -EINVAL;
+	return vfs_load_quota_inode_common(inode, type, format_id, flags, true);
+}
+EXPORT_SYMBOL(dquot_enable_sysfile_checked);
+
 /* Reenable quotas on remount RW */
 int dquot_resume(struct super_block *sb, int type)
 {
@@ -2276,6 +2648,10 @@ int dquot_resume(struct super_block *sb, int type)
 	struct inode *inode;
 	int ret = 0, cnt;
 	unsigned int flags;
+
+	/* s_umount should be held in exclusive mode */
+	if (WARN_ON_ONCE(down_read_trylock(&sb->s_umount)))
+		up_read(&sb->s_umount);
 
 	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
 		if (type != -1 && cnt != type)
@@ -2336,6 +2712,10 @@ int dquot_enable(struct inode *inode, int type, int format_id,
 
 	/* Just unsuspend quotas? */
 	BUG_ON(flags & DQUOT_SUSPENDED);
+
+	/* s_umount should be held in exclusive mode */
+	if (WARN_ON_ONCE(down_read_trylock(&sb->s_umount)))
+		up_read(&sb->s_umount);
 
 	if (!flags)
 		return 0;
@@ -2450,16 +2830,32 @@ int dquot_get_dqblk(struct super_block *sb, struct kqid qid,
 }
 EXPORT_SYMBOL(dquot_get_dqblk);
 
+/* Caller owns the filesystem quota lifecycle and observes provider status. */
+int dquot_get_dqblk_checked(struct super_block *sb, struct kqid qid,
+			   struct fs_disk_quota *di)
+{
+	struct dquot *dquot = dqget_checked(sb, qid);
+
+	if (IS_ERR(dquot))
+		return PTR_ERR(dquot);
+	do_get_dqblk(dquot, di);
+	dqput(dquot);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(dquot_get_dqblk_checked);
+
+
 #define VFS_FS_DQ_MASK \
 	(FS_DQ_BCOUNT | FS_DQ_BSOFT | FS_DQ_BHARD | \
 	 FS_DQ_ICOUNT | FS_DQ_ISOFT | FS_DQ_IHARD | \
 	 FS_DQ_BTIMER | FS_DQ_ITIMER)
 
 /* Generic routine for setting common part of quota structure */
-static int do_set_dqblk(struct dquot *dquot, struct fs_disk_quota *di)
+static int do_set_dqblk_common(struct dquot *dquot, struct fs_disk_quota *di,
+			       bool checked)
 {
 	struct mem_dqblk *dm = &dquot->dq_dqb;
-	int check_blim = 0, check_ilim = 0;
+	int check_blim = 0, check_ilim = 0, ret;
 	struct mem_dqinfo *dqi = &sb_dqopt(dquot->dq_sb)->info[dquot->dq_id.type];
 
 	if (di->d_fieldmask & ~VFS_FS_DQ_MASK)
@@ -2476,6 +2872,15 @@ static int do_set_dqblk(struct dquot *dquot, struct fs_disk_quota *di)
 		return -ERANGE;
 
 	spin_lock(&dq_data_lock);
+	if (checked &&
+	    (((di->d_fieldmask & FS_DQ_BCOUNT) &&
+	      (di->d_bcount > LLONG_MAX || dm->dqb_rsvspace < 0 ||
+	       (qsize_t)di->d_bcount < dm->dqb_rsvspace)) ||
+	     ((di->d_fieldmask & FS_DQ_ICOUNT) &&
+	      di->d_icount > LLONG_MAX))) {
+		spin_unlock(&dq_data_lock);
+		return -ERANGE;
+	}
 	if (di->d_fieldmask & FS_DQ_BCOUNT) {
 		dm->dqb_curspace = di->d_bcount - dm->dqb_rsvspace;
 		check_blim = 1;
@@ -2542,9 +2947,9 @@ static int do_set_dqblk(struct dquot *dquot, struct fs_disk_quota *di)
 	else
 		set_bit(DQ_FAKE_B, &dquot->dq_flags);
 	spin_unlock(&dq_data_lock);
-	mark_dquot_dirty(dquot);
+	ret = mark_dquot_dirty(dquot);
 
-	return 0;
+	return checked && ret < 0 ? ret : 0;
 }
 
 int dquot_set_dqblk(struct super_block *sb, struct kqid qid,
@@ -2558,12 +2963,27 @@ int dquot_set_dqblk(struct super_block *sb, struct kqid qid,
 		rc = -ESRCH;
 		goto out;
 	}
-	rc = do_set_dqblk(dquot, di);
+	rc = do_set_dqblk_common(dquot, di, false);
 	dqput(dquot);
 out:
 	return rc;
 }
 EXPORT_SYMBOL(dquot_set_dqblk);
+
+int dquot_set_dqblk_checked(struct super_block *sb, struct kqid qid,
+			   struct fs_disk_quota *di)
+{
+	struct dquot *dquot = dqget_checked(sb, qid);
+	int ret;
+
+	if (IS_ERR(dquot))
+		return PTR_ERR(dquot);
+	ret = do_set_dqblk_common(dquot, di, true);
+	dqput(dquot);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dquot_set_dqblk_checked);
+
 
 /* Generic routine for getting common part of quota file information */
 int dquot_get_dqinfo(struct super_block *sb, int type, struct if_dqinfo *ii)
@@ -2588,10 +3008,11 @@ int dquot_get_dqinfo(struct super_block *sb, int type, struct if_dqinfo *ii)
 EXPORT_SYMBOL(dquot_get_dqinfo);
 
 /* Generic routine for setting common part of quota file information */
-int dquot_set_dqinfo(struct super_block *sb, int type, struct if_dqinfo *ii)
+static int dquot_set_dqinfo_common(struct super_block *sb, int type,
+				   struct if_dqinfo *ii, bool checked)
 {
 	struct mem_dqinfo *mi;
-	int err = 0;
+	int err = 0, ret;
 
 	mutex_lock(&sb_dqopt(sb)->dqonoff_mutex);
 	if (!sb_has_quota_active(sb, type)) {
@@ -2610,12 +3031,27 @@ int dquot_set_dqinfo(struct super_block *sb, int type, struct if_dqinfo *ii)
 	spin_unlock(&dq_data_lock);
 	mark_info_dirty(sb, type);
 	/* Force write to disk */
-	sb->dq_op->write_info(sb, type);
+	ret = sb->dq_op->write_info(sb, type);
+	if (checked)
+		err = ret;
 out:
 	mutex_unlock(&sb_dqopt(sb)->dqonoff_mutex);
 	return err;
 }
+
+int dquot_set_dqinfo(struct super_block *sb, int type, struct if_dqinfo *ii)
+{
+	return dquot_set_dqinfo_common(sb, type, ii, false);
+}
 EXPORT_SYMBOL(dquot_set_dqinfo);
+
+int dquot_set_dqinfo_checked(struct super_block *sb, int type, struct if_dqinfo *ii)
+{
+	if (type < 0 || type >= MAXQUOTAS)
+		return -EINVAL;
+	return dquot_set_dqinfo_common(sb, type, ii, true);
+}
+EXPORT_SYMBOL_GPL(dquot_set_dqinfo_checked);
 
 const struct quotactl_ops dquot_quotactl_ops = {
 	.quota_on	= dquot_quota_on,

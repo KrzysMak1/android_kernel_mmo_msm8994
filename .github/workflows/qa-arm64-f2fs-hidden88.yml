@@ -1,0 +1,186 @@
+name: Talkman19 optional clean hidden U/G quota ARM64 QA
+on:
+  push:
+    branches:
+      - qa/talkman19-f2fs-hidden88-20261228
+permissions:
+  contents: read
+jobs:
+  kernel:
+    if: github.repository == 'KrzysMak1/android_kernel_mmo_msm8994' && github.ref == 'refs/heads/qa/talkman19-f2fs-hidden88-20261228'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [stock, f2fs-noquota, ordinary-ug, hidden88]
+    env:
+      LC_ALL: C
+      PROFILE: ${{ matrix.profile }}
+      OWNER_BASE: "59f4bb24d7f1da5ea7d4c564b63daf9c077eab1f"
+      KBUILD_BUILD_TIMESTAMP: "Mon Dec 28 00:00:00 UTC 2026"
+      KBUILD_BUILD_USER: qa
+      KBUILD_BUILD_HOST: github-standard-runner
+      KBUILD_BUILD_VERSION: "1"
+    steps:
+      - name: Checkout exact branch event source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: kernel
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Bind exact reviewed source
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$OWNER_BASE"
+          test "$(git rev-parse "$OWNER_BASE^{tree}")" = 152aad54ee4cf4af9599b9a2afbdf851fa8ad6fe
+          test "$(git rev-parse HEAD:fs)" = fb888ee347f240473eed733cfe076e51e82c31cf
+          test "$(git rev-parse HEAD:include)" = 17fe0cb40fa21dc2fe1a5bc5f896d940b5b611cb
+          test "$(git rev-parse HEAD:fs/f2fs/Kconfig)" = 85b5f3c6b8a3ac14a8f93eb71e847bbaee1f0800
+          test "$(git rev-parse HEAD:fs/f2fs/checkpoint.c)" = 69feef7e1e01f2f580544e89116de2b27e29ef9b
+          test "$(git rev-parse HEAD:fs/f2fs/data.c)" = 8435bf91347432dbd923c8a5e4a8b08dbfc4075a
+          test "$(git rev-parse HEAD:fs/f2fs/f2fs.h)" = 5b381f7131976085ba2e3d0ce219a628666126ea
+          test "$(git rev-parse HEAD:fs/f2fs/file.c)" = 7ebc455b41ff3bb7f87b84d90f399869b68e5a85
+          test "$(git rev-parse HEAD:fs/f2fs/gc.c)" = 01e09608b37c96bd47b37f299531fb1625b637f0
+          test "$(git rev-parse HEAD:fs/f2fs/inline.c)" = 72372ba622b5056ac7505a6627bfceb09065878e
+          test "$(git rev-parse HEAD:fs/f2fs/inode.c)" = 43cbfd2d098bfd29476ff5bc80f605b2f230992e
+          test "$(git rev-parse HEAD:fs/f2fs/namei.c)" = 34ae81ad54c35dc0ffdeeeab96e2dcb7ab0fab2d
+          test "$(git rev-parse HEAD:fs/f2fs/node.c)" = 084d3c1aff5aabaeb0453ec31efe5696bed6264b
+          test "$(git rev-parse HEAD:fs/f2fs/recovery.c)" = eb8b984f8727e506c91ee0507b1fe1d82826b6de
+          test "$(git rev-parse HEAD:fs/f2fs/segment.c)" = 87c48cade3d00b0c43295e1e73dc27a288409418
+          test "$(git rev-parse HEAD:fs/f2fs/super.c)" = 2d0f1cdbf6f7d7a6fbec366cdedefe2e64934d75
+          test "$(git rev-parse HEAD:fs/f2fs/sysfs.c)" = be645bcf8f60c7260e2f62d95eb8abaef08152cc
+          test "$(git rev-parse HEAD:fs/f2fs/xattr.c)" = 9c52ddf894a258d3f81208e3e7df99855173abac
+          test "$(git rev-parse HEAD:fs/quota/dquot.c)" = c03b7f1ec0ac762b89cf7849b6c3fadfcf42ee56
+          test "$(git rev-parse HEAD:fs/quota/quota.c)" = 876e2864fdc93124dbb5aebea9e9251486c7942f
+          test "$(git rev-parse HEAD:fs/super.c)" = bafc9b0e3efca8a7df128b3ceacdfcebb5638948
+          test "$(git rev-parse HEAD:include/linux/f2fs_fs.h)" = 68e0d2bcacd195fce6ebcc69203361765ce42041
+          test "$(git rev-parse HEAD:include/linux/fs.h)" = 0073dcf87d3f4563261fabbfcffc2477cb95330e
+          test "$(git rev-parse HEAD:include/linux/quota.h)" = c2521adee522e30293509563858899a31ee61e31
+          test "$(git rev-parse HEAD:include/linux/quotaops.h)" = 554fcdd49bf1d9729e71caf1ccd08fe7992dcd1e
+          test "$(git rev-parse HEAD:arch/arm64/configs/mmo_defconfig)" = 5b87a441642794d90b89734613a88b12742e949c
+          diff -u <(printf '%s\n' .github/workflows/qa-arm64-f2fs-hidden88.yml fs/f2fs/Kconfig fs/f2fs/checkpoint.c fs/f2fs/data.c fs/f2fs/f2fs.h fs/f2fs/file.c fs/f2fs/gc.c fs/f2fs/inline.c fs/f2fs/inode.c fs/f2fs/namei.c fs/f2fs/node.c fs/f2fs/recovery.c fs/f2fs/segment.c fs/f2fs/super.c fs/f2fs/sysfs.c fs/f2fs/xattr.c fs/quota/dquot.c fs/quota/quota.c fs/super.c include/linux/f2fs_fs.h include/linux/fs.h include/linux/quota.h include/linux/quotaops.h | sort) <(git diff --name-only "$OWNER_BASE" HEAD | sort)
+      - name: Checkout pinned LineageOS ARM64 GCC
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9
+          ref: 5e030eafe024784a73cdf47e6936ac0dbfc763dc
+          path: tc-aarch64
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned LineageOS ARM32 GCC
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9
+          ref: 111258a10e017f067b27e6cfcea7619d753f3309
+          path: tc-arm
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install ordinary host build prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential bc bison flex libssl-dev libelf-dev libncurses-dev zlib1g-dev python3 perl gzip cpio ca-certificates
+          gcc --version
+          make --version
+          python3 --version
+          bc --version
+
+      - name: Check compiler identity and adapt only Python shebangs
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_toolchain() {
+            local dir="$1" prefix="$2" commit="$3" tree="$4" real_hash="$5" wrapper
+            test "$(git -C "$dir" rev-parse HEAD)" = "$commit"
+            test "$(git -C "$dir" rev-parse HEAD^{tree})" = "$tree"
+            test -z "$(git -C "$dir" status --porcelain --untracked-files=all)"
+            printf '%s  %s\n' "$real_hash" "$dir/bin/real-$prefix-gcc" | sha256sum -c
+            for wrapper in "$dir/bin/$prefix-gcc" "$dir/bin/$prefix-g++"; do
+              printf '%s  %s\n' d6feb5d499457af0e4ed41d45e008e61dc69a6b644940686703f2e8386461049 "$wrapper" | sha256sum -c
+              sed -i '1s|^#!/usr/bin/python$|#!/usr/bin/python3|' "$wrapper"
+              printf '%s  %s\n' 78a50fd89b4927046a0aa8e90f695f3cf7fc24367d5dc5de74c8e4a49823f008 "$wrapper" | sha256sum -c
+            done
+            diff -u <(printf '%s\n' "bin/$prefix-g++" "bin/$prefix-gcc" | LC_ALL=C sort) <(git -C "$dir" diff --name-only | LC_ALL=C sort)
+            "$dir/bin/$prefix-gcc" --version
+          }
+          check_toolchain tc-aarch64 aarch64-linux-android 5e030eafe024784a73cdf47e6936ac0dbfc763dc e7490667e01ac0301c96915927902e3e654437d0 d0778e4c07ba17c6d56859d74317c810a32497c31a72de630766f2bff727c867
+          check_toolchain tc-arm arm-linux-androideabi 111258a10e017f067b27e6cfcea7619d753f3309 e21ca99fc9d742dd0e44b1713360c60bee35d434 f723c62a4ea233c25914b0216ca9ae917fe99d3a7b67a780910a65e66143ff9b
+          df -h "$RUNNER_TEMP"
+          available=$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1)
+          test "$available" -ge 2147483648
+
+      - name: Build exact ordinary ARM64 profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          kernel="$GITHUB_WORKSPACE/kernel"
+          out="$RUNNER_TEMP/talkman19-$PROFILE"
+          mkdir "$out"
+          export ARCH=arm64
+          export CROSS_COMPILE="$GITHUB_WORKSPACE/tc-aarch64/bin/aarch64-linux-android-"
+          export CROSS_COMPILE_ARM32="$GITHUB_WORKSPACE/tc-arm/bin/arm-linux-androideabi-"
+          make -C "$kernel" O="$out" mmo_defconfig
+          if test "$PROFILE" != stock; then
+            for flag in F2FS_FS F2FS_STAT_FS F2FS_FS_XATTR F2FS_FS_POSIX_ACL F2FS_FS_SECURITY; do
+              "$kernel/scripts/config" --file "$out/.config" --enable "$flag"
+            done
+            "$kernel/scripts/config" --file "$out/.config" --disable F2FS_FS_ENCRYPTION
+            if test "$PROFILE" = f2fs-noquota; then
+              "$kernel/scripts/config" --file "$out/.config" --disable QUOTA --disable QFMT_V2
+            else
+              "$kernel/scripts/config" --file "$out/.config" --enable QUOTA --enable QFMT_V2
+            fi
+            if test "$PROFILE" = hidden88; then
+              "$kernel/scripts/config" --file "$out/.config" --enable F2FS_FS_EXTRA_ATTR_4B --enable F2FS_HIDDEN_QUOTA_CLEAN
+            else
+              "$kernel/scripts/config" --file "$out/.config" --disable F2FS_FS_EXTRA_ATTR_4B --disable F2FS_HIDDEN_QUOTA_CLEAN
+            fi
+            make -C "$kernel" O="$out" olddefconfig
+            grep -Fx CONFIG_F2FS_FS=y "$out/.config"
+            if test "$PROFILE" = hidden88; then
+              grep -Fx CONFIG_F2FS_HIDDEN_QUOTA_CLEAN=y "$out/.config"
+              grep -Fx CONFIG_F2FS_FS_EXTRA_ATTR_4B=y "$out/.config"
+              grep -Fx CONFIG_QUOTA=y "$out/.config"
+              grep -Fx CONFIG_QFMT_V2=y "$out/.config"
+              grep -Fx '# CONFIG_F2FS_FS_ENCRYPTION is not set' "$out/.config"
+            else
+              ! grep -Fx CONFIG_F2FS_HIDDEN_QUOTA_CLEAN=y "$out/.config"
+            fi
+          fi
+          cp "$out/.config" "$out/qa-config"
+          make -C "$kernel" O="$out" -j4 TALKMAN_COMPAT_DTBS=0 TALKMAN_HILL_FLASH=0 TALKMAN_FM=0 TALKMAN_USBC=0 TALKMAN_GLANCE=0 Image.gz-dtb
+          cmp "$out/qa-config" "$out/.config"
+          test -z "$(git -C "$kernel" status --porcelain --untracked-files=all)"
+          boot="$out/arch/arm64/boot"
+          for file in "$out/vmlinux" "$out/System.map" "$boot/Image.gz-dtb" "$boot/dts/msm8992-mmo-talkman.dtb" "$boot/dts/msm8994-mmo-cityman.dtb"; do test -s "$file"; done
+          "${CROSS_COMPILE}readelf" -h "$out/vmlinux" | grep -E 'Machine:.*AArch64'
+          "${CROSS_COMPILE}nm" --defined-only "$out/vmlinux" > "$out/qa-symbols"
+          for symbol in ext4_fs_type verity_ctr selinux_init; do
+            grep -E "[[:space:]]$symbol$" "$out/qa-symbols"
+          done
+          if test "$PROFILE" != stock; then
+            grep -E '[[:space:]]f2fs_fs_type$' "$out/qa-symbols"
+          fi
+          if test "$PROFILE" = hidden88; then
+            grep -E '[[:space:]]dquot_initialize_checked$' "$out/qa-symbols"
+            grep -E '[[:space:]]f2fs_load_hidden_quotas_locked
+          fi
+          sha256sum "$out/.config" "$out/vmlinux" "$boot/Image.gz-dtb" "$boot/dts/msm8992-mmo-talkman.dtb" "$boot/dts/msm8994-mmo-cityman.dtb"
+          printf '%s\n' 'FULL ARM64 BOARD BUILD ONLY; no mount or device qualification'
+ "$out/qa-symbols"
+            grep -E '[[:space:]]f2fs_hidden_quota_operations
+          fi
+          sha256sum "$out/.config" "$out/vmlinux" "$boot/Image.gz-dtb" "$boot/dts/msm8992-mmo-talkman.dtb" "$boot/dts/msm8994-mmo-cityman.dtb"
+          printf '%s\n' 'FULL ARM64 BOARD BUILD ONLY; no mount or device qualification'
+ "$out/qa-symbols"
+          fi
+          sha256sum "$out/.config" "$out/vmlinux" "$boot/Image.gz-dtb" "$boot/dts/msm8992-mmo-talkman.dtb" "$boot/dts/msm8994-mmo-cityman.dtb"
+          printf '%s\n' 'FULL ARM64 BOARD BUILD ONLY; no mount or device qualification'
