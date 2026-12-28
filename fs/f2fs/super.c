@@ -1684,25 +1684,75 @@ static int init_blkz_info(struct f2fs_sb_info *sbi, int devi)
  * to get the first valid one. If any one of them is broken, we pass
  * them recovery flag back to the caller.
  */
+/* This target admits only formats backed by an actual enabled owner.  Do
+ * not infer mount support from a dormant geometry or quota helper. */
+static bool f2fs_raw_features_supported(const struct f2fs_super_block *raw)
+{
+	u32 supported = 0;
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+	supported |= F2FS_FEATURE_ENCRYPT;
+#endif
+#ifdef CONFIG_BLK_DEV_ZONED
+	supported |= F2FS_FEATURE_BLKZONED;
+#endif
+	return !(le32_to_cpu(raw->feature) & ~supported);
+}
+
 static int read_raw_super_block(struct f2fs_sb_info *sbi,
 			struct f2fs_super_block **raw_super,
 			int *valid_super_block, int *recovery)
 {
 	struct super_block *sb = sbi->sb;
 	int block;
+	struct buffer_head *bhs[2] = { NULL, NULL };
 	struct buffer_head *bh;
 	struct f2fs_super_block *super;
+	u32 feature_word = 0;
+	bool have_feature_word = false;
 	int err = 0;
 
 	super = kzalloc(sizeof(struct f2fs_super_block), GFP_KERNEL);
 	if (!super)
 		return -ENOMEM;
 
+	/* Retain both readable copies before any sanity check, since the
+	 * existing sanity checker can repair segment alignment on disk. */
 	for (block = 0; block < 2; block++) {
+		struct f2fs_super_block *raw;
+		u32 features;
+
 		bh = sb_bread(sb, block);
 		if (!bh) {
 			f2fs_msg(sb, KERN_ERR, "Unable to read %dth superblock",
 				block + 1);
+			continue;
+		}
+		bhs[block] = bh;
+		raw = (void *)(bh->b_data + F2FS_SUPER_OFFSET);
+		if (le32_to_cpu(raw->magic) != F2FS_SUPER_MAGIC)
+			continue;
+		features = le32_to_cpu(raw->feature);
+		if (!f2fs_raw_features_supported(raw)) {
+			f2fs_msg(sb, KERN_ERR,
+				"Unsupported filesystem features (0x%x)", features);
+			err = -EOPNOTSUPP;
+			goto out_reject;
+		}
+		/* The immutable inode/layout owner must be identical in both
+		 * readable copies.  Do not choose or repair on disagreement. */
+		if (have_feature_word && feature_word != features) {
+			f2fs_msg(sb, KERN_ERR,
+				"Inconsistent filesystem feature words");
+			err = -EINVAL;
+			goto out_reject;
+		}
+		feature_word = features;
+		have_feature_word = true;
+	}
+
+	for (block = 0; block < 2; block++) {
+		bh = bhs[block];
+		if (!bh) {
 			err = -EIO;
 			continue;
 		}
@@ -1719,7 +1769,7 @@ static int read_raw_super_block(struct f2fs_sb_info *sbi,
 
 		if (!*raw_super) {
 			memcpy(super, bh->b_data + F2FS_SUPER_OFFSET,
-							sizeof(*super));
+						sizeof(*super));
 			*valid_super_block = block;
 			*raw_super = super;
 		}
@@ -1735,7 +1785,14 @@ static int read_raw_super_block(struct f2fs_sb_info *sbi,
 		kfree(super);
 	else
 		err = 0;
+	return err;
 
+out_reject:
+	for (block = 0; block < 2; block++)
+		if (bhs[block])
+			brelse(bhs[block]);
+	kfree(super);
+	*raw_super = NULL;
 	return err;
 }
 
