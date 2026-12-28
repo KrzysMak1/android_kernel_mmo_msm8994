@@ -133,6 +133,13 @@ static bool check_layout_compatibility(struct super_block *sb,
 			   feature & ~EROFS_ALL_FEATURE_INCOMPAT);
 		return false;
 	}
+	if (feature & EROFS_FEATURE_INCOMPAT_FRAGMENTS) {
+		if (!IS_ENABLED(CONFIG_EROFS_FS_WHOLE_FRAGMENTS) ||
+		    feature != (EROFS_FEATURE_INCOMPAT_FRAGMENTS |
+				EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) ||
+		    !(sb->s_flags & MS_RDONLY))
+			return false;
+	}
 	/*
 	 * Inline compressed-file tails are separately selected, only with
 	 * the qualified single-device 4 KiB LZ4 format (0x10 or 0x11).
@@ -465,6 +472,13 @@ static int erofs_read_superblock(struct super_block *sb)
 	sbi->islotbits = ilog2(sizeof(struct erofs_inode_compact));
 	sbi->root_nid = le16_to_cpu(dsb->root_nid);
 	sbi->inos = le64_to_cpu(dsb->inos);
+#ifdef CONFIG_EROFS_FS_WHOLE_FRAGMENTS
+	if (erofs_whole_fragments(sbi)) {
+		ret = erofs_fragment_super(sb, dsb);
+		if (ret)
+			goto out;
+	}
+#endif
 
 	sbi->build_time = le64_to_cpu(dsb->build_time);
 	sbi->build_time_nsec = le32_to_cpu(dsb->build_time_nsec);
@@ -850,6 +864,13 @@ static int erofs_fill_super(struct super_block *sb, void *data, int silent)
 	err = erofs_init_managed_cache(sb);
 	if (err)
 		return err;
+#ifdef CONFIG_EROFS_FS_WHOLE_FRAGMENTS
+	if (erofs_whole_fragments(sbi)) {
+		err = erofs_fragment_get_packed(sb);
+		if (err)
+			return err;
+	}
+#endif
 
 	erofs_info(sb, "mounted with opts: %s, root inode @ nid %llu.",
 		   (char *)data, ROOT_NID(sbi));
@@ -923,6 +944,10 @@ static void erofs_put_super(struct super_block *sb)
 
 	DBG_BUGON(!sbi);
 
+#ifdef CONFIG_EROFS_FS_WHOLE_FRAGMENTS
+	iput(sbi->packed_inode);
+	sbi->packed_inode = NULL;
+#endif
 	erofs_shrinker_unregister(sb);
 #ifdef CONFIG_EROFS_FS_ZIP
 	iput(sbi->managed_cache);
@@ -1055,6 +1080,8 @@ static int erofs_remount(struct super_block *sb, int *flags, char *data)
 #endif
 
 	DBG_BUGON(!(sb->s_flags & MS_RDONLY));
+	if (erofs_whole_fragments(sbi) && !(*flags & MS_RDONLY))
+		return -EROFS;
 #ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
 	err = erofs_scan_pure_stream_8k_options(data, &requested);
 	if (err)

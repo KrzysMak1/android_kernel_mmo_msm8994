@@ -130,6 +130,10 @@ struct erofs_sb_info {
 
 	/* what we really care is nid, rather than ino.. */
 	erofs_nid_t root_nid;
+#ifdef CONFIG_EROFS_FS_WHOLE_FRAGMENTS
+	erofs_nid_t packed_nid;
+	struct inode *packed_inode; /* held until superblock teardown */
+#endif
 	/* used for statfs, f_files - f_favail */
 	u64 inos;
 
@@ -295,6 +299,11 @@ EROFS_FEATURE_FUNCS(compr_cfgs, incompat, INCOMPAT_COMPR_CFGS)
 EROFS_FEATURE_FUNCS(big_pcluster, incompat, INCOMPAT_BIG_PCLUSTER)
 EROFS_FEATURE_FUNCS(chunked_file, incompat, INCOMPAT_CHUNKED_FILE)
 EROFS_FEATURE_FUNCS(ztailpacking, incompat, INCOMPAT_ZTAILPACKING)
+static inline bool erofs_whole_fragments(struct erofs_sb_info *sbi)
+{
+	return IS_ENABLED(CONFIG_EROFS_FS_WHOLE_FRAGMENTS) &&
+	       (sbi->feature_incompat & EROFS_FEATURE_INCOMPAT_FRAGMENTS);
+}
 EROFS_FEATURE_FUNCS(sb_chksum, compat, COMPAT_SB_CHKSUM)
 
 #ifdef CONFIG_EROFS_FS_ZIP
@@ -372,6 +381,9 @@ struct erofs_inode {
 		};
 #endif	/* CONFIG_EROFS_FS_ZIP */
 	};
+#ifdef CONFIG_EROFS_FS_WHOLE_FRAGMENTS
+	erofs_off_t fragment_offset; /* immutable after inode publication */
+#endif
 	/* the corresponding vfs inode */
 	struct inode vfs_inode;
 };
@@ -602,6 +614,12 @@ int erofs_try_to_free_all_cached_pages(struct erofs_sb_info *sbi,
 				       struct erofs_workgroup *egrp);
 int erofs_try_to_free_cached_page(struct address_space *mapping,
 				  struct page *page);
+#ifdef CONFIG_EROFS_FS_WHOLE_FRAGMENTS
+int erofs_fragment_super(struct super_block *sb,
+			 const struct erofs_super_block *dsb);
+int erofs_fragment_get_packed(struct super_block *sb);
+int erofs_fragment_fill_inode(struct inode *inode);
+#endif
 int z_erofs_load_lz4_config(struct super_block *sb,
 			    struct erofs_super_block *dsb,
 			    struct z_erofs_lz4_cfgs *lz4, int len);

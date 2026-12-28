@@ -8,7 +8,8 @@
  * Pure preparation has the same prerequisites and no mount caller. Keep
  * ordinary nonselected and modular builds on their original path.
  */
-#if defined(CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP) || \
+#if defined(CONFIG_EROFS_FS_WHOLE_FRAGMENTS) || \
+    defined(CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP) || \
     (defined(CONFIG_EROFS_FS) && defined(CONFIG_EROFS_FS_ZIP) && \
      defined(CONFIG_EROFS_FS_XATTR) && defined(CONFIG_EROFS_FS_SECURITY) && \
      defined(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER) && \
@@ -23,6 +24,8 @@
 
 static inline bool erofs_bounded_geometry_enabled(struct super_block *sb)
 {
+	if (erofs_whole_fragments(EROFS_SB(sb)))
+		return true;
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
 	if (erofs_mixed_config(sb))
 		return true;
