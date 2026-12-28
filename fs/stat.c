@@ -116,7 +116,8 @@ EXPORT_SYMBOL(vfs_lstat);
 /*
  * The 3.10 getattr ABI returns complete traditional metadata. Keep it intact
  * for existing callers and adapt only the statx request at the VFS boundary.
- * Extended filesystem fields and remote sync hints need separate providers.
+ * Extended filesystem fields and remote sync-mode handling need separate
+ * providers. Legacy getattr uses its existing filesystem-specific policy.
  */
 struct legacy_statx_result {
 	struct kstat basic;
@@ -135,16 +136,6 @@ static void statx_fill_attributes(const struct inode *inode,
 	result->attributes_mask = STATX_ATTR_AUTOMOUNT;
 	if (IS_AUTOMOUNT(inode))
 		result->attributes |= STATX_ATTR_AUTOMOUNT;
-}
-
-/* These local getters do not issue a remote attribute refresh. */
-static bool statx_local_sync_hints(const struct super_block *sb)
-{
-	const char *name = sb->s_type->name;
-
-	return !strcmp(name, "ext2") || !strcmp(name, "ext3") ||
-	       !strcmp(name, "ext4") || !strcmp(name, "f2fs") ||
-	       !strcmp(name, "erofs") || !strcmp(name, "tmpfs");
 }
 
 static int vfs_statx_legacy(int dfd, const char __user *filename,
@@ -169,13 +160,11 @@ retry:
 	error = user_path_at(dfd, filename, lookup_flags, &path);
 	if (error)
 		return error;
-	/* Legacy remote getattr has no synchronisation-mode parameter. */
-	if ((flags & AT_STATX_SYNC_TYPE) &&
-	    !statx_local_sync_hints(path.dentry->d_sb)) {
-		path_put(&path);
-		return -EOPNOTSUPP;
-	}
-	/* The existing VFS entry retains its inode getattr security check. */
+	/*
+	 * The legacy getattr ABI has no sync-mode argument. Accept valid hints
+	 * without claiming forced refresh or cache-only results. Use the existing
+	 * filesystem-specific getattr policy and inode getattr security check.
+	 */
 	error = vfs_getattr(&path, &result->basic);
 	if (!error)
 		statx_fill_attributes(path.dentry->d_inode, result);
