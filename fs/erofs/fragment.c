@@ -50,8 +50,13 @@ int erofs_fragment_super(struct super_block *sb,
 int erofs_fragment_get_packed(struct super_block *sb)
 {
 	struct erofs_sb_info *sbi = EROFS_SB(sb);
-	struct inode *inode = erofs_iget(sb, sbi->packed_nid, false);
+	struct inode *inode;
 	struct erofs_inode *vi;
+
+	if (IS_ENABLED(CONFIG_EROFS_FS_PARTIAL_FRAGMENTS) &&
+	    sbi->cache_strategy != EROFS_ZIP_CACHE_DISABLED)
+		return -EOPNOTSUPP;
+	inode = erofs_iget(sb, sbi->packed_nid, false);
 
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
@@ -92,32 +97,24 @@ int erofs_fragment_get_packed(struct super_block *sb)
 	return 0;
 }
 
-static int erofs_fragment_readpage(struct file *file, struct page *page)
+/* Copy a bounded logical packed-inode range into a caller-owned locked
+ * destination page. No completion or page state is changed here.
+ */
+int erofs_fragment_copy(struct inode *inode, struct page *page,
+			unsigned int dstofs, unsigned int len, u64 packedpos)
 {
-	struct inode *inode = page->mapping->host;
 	struct inode *packed = EROFS_I_SB(inode)->packed_inode;
-	u64 pos = page_offset(page), size = i_size_read(inode);
-	u64 base = EROFS_I(inode)->fragment_offset;
-	unsigned int done = 0, count = 0;
-	int err = 0;
+	unsigned int done = 0;
 
-	if (!packed || base > i_size_read(packed) ||
-	    size > i_size_read(packed) - base) {
-		err = -EIO;
-		goto out;
-	}
+	if (!packed || dstofs > PAGE_SIZE || len > PAGE_SIZE - dstofs ||
+	    packedpos > i_size_read(packed) ||
+	    len > i_size_read(packed) - packedpos)
+		return -EIO;
 
-	if (pos < size)
-		count = min_t(u64, PAGE_SIZE, size - pos);
-
-	/* The checked private packed inode owns either the ordinary flat
-	 * or selected compressed page cache. It cannot itself be a fragment.
-	 * Never interpret a fragment offset as a physical block number.
-	 */
-	while (done < count) {
-		u64 srcpos = base + pos + done;
+	while (done < len) {
+		u64 srcpos = packedpos + done;
 		unsigned int ofs = erofs_blkoff(srcpos);
-		unsigned int n = min_t(unsigned int, count - done,
+		unsigned int n = min_t(unsigned int, len - done,
 					  PAGE_SIZE - ofs);
 		struct page *src;
 		void *from, *to;
@@ -126,30 +123,48 @@ static int erofs_fragment_readpage(struct file *file, struct page *page)
 					  srcpos >> PAGE_SHIFT,
 					  mapping_gfp_mask(packed->i_mapping) &
 					  ~__GFP_FS);
-		if (IS_ERR(src)) {
-			err = PTR_ERR(src);
-			goto out;
-		}
+		if (IS_ERR(src))
+			return PTR_ERR(src);
 		if (!PageUptodate(src) || PageError(src)) {
 			put_page(src);
-			err = -EIO;
-			goto out;
+			return -EIO;
 		}
 
 		from = kmap_atomic(src);
 		to = kmap_atomic(page);
-		memcpy(to + done, from + ofs, n);
+		memcpy(to + dstofs + done, from + ofs, n);
 		kunmap_atomic(to);
 		kunmap_atomic(from);
 		put_page(src);
 		done += n;
 	}
+	return 0;
+}
+
+static int erofs_fragment_readpage(struct file *file, struct page *page)
+{
+	struct inode *inode = page->mapping->host;
+	struct inode *packed = EROFS_I_SB(inode)->packed_inode;
+	u64 pos = page_offset(page), size = i_size_read(inode);
+	u64 base = EROFS_I(inode)->fragment_offset;
+	unsigned int count = 0;
+	int err = 0;
+
+	if (!packed || base > i_size_read(packed) ||
+	    size > i_size_read(packed) - base) {
+		err = -EIO;
+		goto out;
+	}
+	if (pos < size) {
+		count = min_t(u64, PAGE_SIZE, size - pos);
+		err = erofs_fragment_copy(inode, page, 0, count, base + pos);
+	}
 
 out:
 	/* No stale bytes beyond EOF, or from an incomplete page. */
-	if (err || done < PAGE_SIZE) {
+	if (err || count < PAGE_SIZE) {
 		void *to = kmap_atomic(page);
-		unsigned int start = err ? 0 : done;
+		unsigned int start = err ? 0 : count;
 
 		memset(to + start, 0, PAGE_SIZE - start);
 		kunmap_atomic(to);

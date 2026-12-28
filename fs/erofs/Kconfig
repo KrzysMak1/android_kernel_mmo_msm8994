@@ -181,7 +181,21 @@ config EROFS_FS_COMPRESSED_PACKED
 	  use the existing reserved buffered pcluster path, and decode
 	  literal data without input/output aliasing. Disable managed
 	  decompression cache for the selected compressed packed inode.
-	  Partial fragments and other dedupe formats remain unsupported.
+	  Partial fragments require the separate option below; other dedupe
+	  formats remain unsupported.
+
+config EROFS_FS_PARTIAL_FRAGMENTS
+	bool "EROFS ordinary compressed files with a packed final fragment"
+	depends on EROFS_FS_COMPRESSED_PACKED
+	default n
+	help
+	  Extend the checked whole-file fragment profile to compact indexed
+	  padded LZ4 files with an actual final fragment in the held packed
+	  inode. Decode ordinary one-page compressed and interlaced literal
+	  extents before the tail; the fragment is copied through the existing
+	  buffered packed mapping without a physical pcluster. Require the
+	  disabled managed cache. Legacy index fragment tails and other
+	  compressed dedupe formats remain unsupported.
 
 config EROFS_FS_CHUNKED_FILE
 	bool "EROFS single-device chunk-based files"

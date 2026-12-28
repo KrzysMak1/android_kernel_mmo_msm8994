@@ -430,7 +430,7 @@ static int z_erofs_shifted_transform(const struct z_erofs_decompress_req *rq,
 #ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
 /* One ordinary literal physical page is interlaced at the logical extent's
  * starting page offset: the first part at that offset, wrap at page zero.
- * The selected packed collector always owns a separate input page.
+ * The selected fragment profile collector owns a separate input page.
  */
 static int z_erofs_packed_interlaced(struct z_erofs_decompress_req *rq)
 {

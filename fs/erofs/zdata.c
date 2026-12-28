@@ -572,7 +572,7 @@ static int z_erofs_attach_mapped_page(struct inode *inode,
 	if (cfg)
 		return z_erofs_mixed_attach_page(cfg, clt, page, type, pvec_safereuse);
 #endif
-	if (z_erofs_compressed_packed(inode)) {
+	if (z_erofs_compressed_fragment(inode)) {
 		struct z_erofs_pcluster *pcl = clt->pcl;
 
 		if (pcl->metadata_input || pcl->pclusterpages != 1 ||
@@ -974,7 +974,7 @@ static int z_erofs_map_index_contract(struct inode *inode,
 		erofs_err(inode->i_sb, "compressed mapping outside bounded profile");
 		return -EOPNOTSUPP;
 	} else if (erofs_sb_has_big_pcluster(EROFS_I_SB(inode)) ||
-		   z_erofs_compressed_packed(inode)) {
+		   z_erofs_compressed_fragment(inode)) {
 		const u64 devicebytes = blknr_to_addr((u64)EROFS_I_SB(inode)->blocks);
 
 		if (!PAGE_ALIGNED(map->m_pa) || map->m_pa >= devicebytes ||
@@ -1007,7 +1007,7 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 {
 	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
 
-	if (z_erofs_compressed_packed(inode))
+	if (z_erofs_compressed_fragment(inode))
 		return z_erofs_map_index_contract(inode, map, page, pos, index,
 			map->m_flags & EROFS_MAP_ZIPPED ? Z_EROFS_COMPRESSION_LZ4 :
 			Z_EROFS_COMPRESSION_INTERLACED_RUNTIME, true, false);
@@ -1088,7 +1088,7 @@ static int z_erofs_do_read_page(struct z_erofs_decompress_frontend *fe,
 	struct erofs_map_blocks *const map = &fe->map;
 	struct z_erofs_collector *const clt = &fe->clt;
 	const loff_t offset = page_offset(page);
-	bool tight = true, eof_zeroed = false;
+	bool tight = true, tail_protected = false;
 
 	enum z_erofs_cache_alloctype cache_strategy;
 	enum z_erofs_page_type page_type;
@@ -1106,6 +1106,8 @@ repeat:
 	/* lucky, within the range of the current map_blocks */
 	if (offset + cur >= map->m_la &&
 	    offset + cur < map->m_la + map->m_llen) {
+		if (map->m_flags & EROFS_MAP_FRAGMENT)
+			goto hitted;
 		/* didn't get a valid collection previously (very rare) */
 		if (!clt->cl)
 			goto restart_now;
@@ -1131,7 +1133,8 @@ repeat:
 		goto err_out;
 
 restart_now:
-	if (!(map->m_flags & EROFS_MAP_MAPPED))
+	if (!(map->m_flags & EROFS_MAP_MAPPED) ||
+	    (map->m_flags & EROFS_MAP_FRAGMENT))
 		goto hitted;
 
 	err = z_erofs_mapped_index(inode, map, page, offset + cur, &index);
@@ -1174,14 +1177,40 @@ hitted:
 	if (!(map->m_flags & EROFS_MAP_MAPPED)) {
 		zero_user_segment(page, cur, end);
 		/* A physical input/pagevec must not overwrite those EOF bytes. */
-		eof_zeroed = true;
+		tail_protected = true;
 		tight = false;
 		goto next_part;
 	}
 
+#ifdef CONFIG_EROFS_FS_PARTIAL_FRAGMENTS
+	if (map->m_flags & EROFS_MAP_FRAGMENT) {
+		struct erofs_inode *vi = EROFS_I(inode);
+		u64 logical = offset + cur;
+
+		/* No collector lock or output-pagevec ownership for the
+		 * synchronous tail. The next prefix part is nonexclusive;
+		 * existing online-page completion still happens only once.
+		 */
+		if (!z_erofs_partial_fragment(inode) || clt->cl ||
+		    logical < vi->fragment_tail_la || logical >= inode->i_size ||
+		    end - cur > inode->i_size - logical) {
+			err = -EOPNOTSUPP;
+			goto err_out;
+		}
+		err = erofs_fragment_copy(inode, page, cur, end - cur,
+			  vi->fragment_offset + logical - vi->fragment_tail_la);
+		if (err)
+			goto err_out;
+		flush_dcache_page(page);
+		tail_protected = true;
+		tight = false;
+		goto next_part;
+	}
+#endif
+
 	/* let's derive page type */
 	page_type = cur ? Z_EROFS_VLE_PAGE_TYPE_HEAD :
-		(!spiltted && !eof_zeroed ? Z_EROFS_PAGE_TYPE_EXCLUSIVE :
+		(!spiltted && !tail_protected ? Z_EROFS_PAGE_TYPE_EXCLUSIVE :
 			(tight ? Z_EROFS_PAGE_TYPE_EXCLUSIVE :
 				Z_EROFS_VLE_PAGE_TYPE_TAIL_SHARED));
 
@@ -1933,7 +1962,7 @@ static void z_erofs_runqueue(struct super_block *sb,
 		force_fg = true;
 #endif
 	if (z_erofs_pure_stream_8k(EROFS_SB(sb)) ||
-	    z_erofs_compressed_packed(f->inode))
+	    z_erofs_compressed_fragment(f->inode))
 		force_fg = true;
 	z_erofs_submit_queue(sb, f, pagepool, io, &force_fg);
 
