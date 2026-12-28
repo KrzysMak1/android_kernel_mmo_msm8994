@@ -414,6 +414,8 @@ int dquot_acquire(struct dquot *dquot)
 		ret = dqopt->ops[dquot->dq_id.type]->read_dqblk(dquot);
 	if (ret < 0)
 		goto out_iolock;
+	/* Make sure flags update is visible after dquot has been filled */
+	smp_mb__before_atomic();
 	set_bit(DQ_READ_B, &dquot->dq_flags);
 	/* Instantiate dquot if needed */
 	if (!test_bit(DQ_ACTIVE_B, &dquot->dq_flags) && !dquot->dq_off) {
@@ -430,6 +432,11 @@ int dquot_acquire(struct dquot *dquot)
 			goto out_iolock;
 		}
 	}
+	/*
+	 * Make sure flags update is visible after on-disk struct has been
+	 * allocated. Paired with smp_rmb() in dqget().
+	 */
+	smp_mb__before_atomic();
 	set_bit(DQ_ACTIVE_B, &dquot->dq_flags);
 out_iolock:
 	mutex_unlock(&dqopt->dqio_mutex);
@@ -839,19 +846,20 @@ static struct dquot *get_empty_dquot(struct super_block *sb, int type)
  *   a) checking for quota flags under dq_list_lock and
  *   b) getting a reference to dquot before we release dq_list_lock
  */
-struct dquot *dqget(struct super_block *sb, struct kqid qid)
+static struct dquot *__dqget(struct super_block *sb, struct kqid qid)
 {
 	unsigned int hashent = hashfn(sb, qid);
-	struct dquot *dquot = NULL, *empty = NULL;
+	struct dquot *dquot, *empty = NULL;
 
         if (!sb_has_quota_active(sb, qid.type))
-		return NULL;
+		return ERR_PTR(-ESRCH);
 we_slept:
 	spin_lock(&dq_list_lock);
 	spin_lock(&dq_state_lock);
 	if (!sb_has_quota_active(sb, qid.type)) {
 		spin_unlock(&dq_state_lock);
 		spin_unlock(&dq_list_lock);
+		dquot = ERR_PTR(-ESRCH);
 		goto out;
 	}
 	spin_unlock(&dq_state_lock);
@@ -886,12 +894,21 @@ we_slept:
 	 * already finished or it will be canceled due to dq_count > 1 test */
 	wait_on_dquot(dquot);
 	/* Read the dquot / allocate space in quota file */
-	if (!test_bit(DQ_ACTIVE_B, &dquot->dq_flags) &&
-	    sb->dq_op->acquire_dquot(dquot) < 0) {
-		dqput(dquot);
-		dquot = NULL;
-		goto out;
+	if (!test_bit(DQ_ACTIVE_B, &dquot->dq_flags)) {
+		int err;
+
+		err = sb->dq_op->acquire_dquot(dquot);
+		if (err < 0) {
+			dqput(dquot);
+			dquot = ERR_PTR(err);
+			goto out;
+		}
 	}
+	/*
+	 * Make sure following reads see filled structure - paired with
+	 * smp_mb__before_atomic() in dquot_acquire().
+	 */
+	smp_rmb();
 #ifdef CONFIG_QUOTA_DEBUG
 	BUG_ON(!dquot->dq_sb);	/* Has somebody invalidated entry under us? */
 #endif
@@ -901,7 +918,24 @@ out:
 
 	return dquot;
 }
+
+/* Keep the existing exported NULL-on-error contract for legacy callers. */
+struct dquot *dqget(struct super_block *sb, struct kqid qid)
+{
+	struct dquot *dquot = __dqget(sb, qid);
+
+	return IS_ERR(dquot) ? NULL : dquot;
+}
 EXPORT_SYMBOL(dqget);
+
+/* Old quota disk and hash identities use the initial user namespace. */
+static struct dquot *dqget_checked(struct super_block *sb, struct kqid qid)
+{
+	if ((qid.type != USRQUOTA && qid.type != GRPQUOTA) ||
+	    from_kqid(&init_user_ns, qid) == (qid_t)-1)
+		return ERR_PTR(-EINVAL);
+	return __dqget(sb, qid);
+}
 
 static int dqinit_needed(struct inode *inode, int type)
 {
@@ -1406,24 +1440,30 @@ static int dquot_active(const struct inode *inode)
  * It is better to call this function outside of any transaction as it
  * might need a lot of space in journal for dquot structure allocation.
  */
-static void __dquot_initialize(struct inode *inode, int type)
+static int __dquot_initialize_common(struct inode *inode, int type,
+					bool checked)
 {
 	int cnt;
-	struct dquot *got[MAXQUOTAS];
+	struct dquot *got[MAXQUOTAS] = {};
 	struct super_block *sb = inode->i_sb;
 	qsize_t rsv;
+	int ret = 0;
+	bool init_needed = false;
 
 	/* First test before acquiring mutex - solves deadlocks when we
          * re-enter the quota code and are already holding the mutex */
 	if (!dquot_active(inode))
-		return;
+		return 0;
 
 	/* First get references to structures we might need. */
 	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
 		struct kqid qid;
-		got[cnt] = NULL;
 		if (type != -1 && cnt != type)
 			continue;
+		if (checked && (inode->i_dquot[cnt] ||
+				!sb_has_quota_active(sb, cnt)))
+			continue;
+		init_needed = true;
 		switch (cnt) {
 		case USRQUOTA:
 			qid = make_kqid_uid(inode->i_uid);
@@ -1432,8 +1472,25 @@ static void __dquot_initialize(struct inode *inode, int type)
 			qid = make_kqid_gid(inode->i_gid);
 			break;
 		}
-		got[cnt] = dqget(sb, qid);
+		if (checked) {
+			struct dquot *dquot = dqget_checked(sb, qid);
+
+			if (IS_ERR(dquot)) {
+				/* Quota may have been turned off during lookup. */
+				if (PTR_ERR(dquot) != -ESRCH) {
+					ret = PTR_ERR(dquot);
+					goto out_put;
+				}
+				dquot = NULL;
+			}
+			got[cnt] = dquot;
+		} else {
+			got[cnt] = dqget(sb, qid);
+		}
 	}
+
+	if (checked && !init_needed)
+		return 0;
 
 	down_write(&sb_dqopt(sb)->dqptr_sem);
 	if (IS_NOQUOTA(inode))
@@ -1464,8 +1521,15 @@ static void __dquot_initialize(struct inode *inode, int type)
 	}
 out_err:
 	up_write(&sb_dqopt(sb)->dqptr_sem);
+out_put:
 	/* Drop unused references */
 	dqput_all(got);
+	return ret;
+}
+
+static void __dquot_initialize(struct inode *inode, int type)
+{
+	__dquot_initialize_common(inode, type, false);
 }
 
 void dquot_initialize(struct inode *inode)
@@ -1473,6 +1537,13 @@ void dquot_initialize(struct inode *inode)
 	__dquot_initialize(inode, -1);
 }
 EXPORT_SYMBOL(dquot_initialize);
+
+/* Callers must hold the inode live and use the normal quota state lifetime. */
+int dquot_initialize_checked(struct inode *inode)
+{
+	return __dquot_initialize_common(inode, -1, true);
+}
+EXPORT_SYMBOL(dquot_initialize_checked);
 
 /*
  * 	Release all quotas referenced by inode
@@ -1966,6 +2037,49 @@ int dquot_transfer(struct inode *inode, struct iattr *iattr)
 	return ret;
 }
 EXPORT_SYMBOL(dquot_transfer);
+
+/*
+ * Checked ownership transfer for callers that initialized the inode's dquots
+ * successfully and preserve the inode and quota-state lifetime.
+ */
+int dquot_transfer_checked(struct inode *inode, struct iattr *iattr)
+{
+	struct dquot *transfer_to[MAXQUOTAS] = {};
+	struct dquot *dquot;
+	struct super_block *sb = inode->i_sb;
+	int ret;
+
+	if (!dquot_active(inode))
+		return 0;
+
+	if (iattr->ia_valid & ATTR_UID && !uid_eq(iattr->ia_uid, inode->i_uid)) {
+		dquot = dqget_checked(sb, make_kqid_uid(iattr->ia_uid));
+		if (IS_ERR(dquot)) {
+			if (PTR_ERR(dquot) != -ESRCH) {
+				ret = PTR_ERR(dquot);
+				goto out_put;
+			}
+			dquot = NULL;
+		}
+		transfer_to[USRQUOTA] = dquot;
+	}
+	if (iattr->ia_valid & ATTR_GID && !gid_eq(iattr->ia_gid, inode->i_gid)) {
+		dquot = dqget_checked(sb, make_kqid_gid(iattr->ia_gid));
+		if (IS_ERR(dquot)) {
+			if (PTR_ERR(dquot) != -ESRCH) {
+				ret = PTR_ERR(dquot);
+				goto out_put;
+			}
+			dquot = NULL;
+		}
+		transfer_to[GRPQUOTA] = dquot;
+	}
+	ret = __dquot_transfer(inode, transfer_to);
+out_put:
+	dqput_all(transfer_to);
+	return ret;
+}
+EXPORT_SYMBOL(dquot_transfer_checked);
 
 /*
  * Write info of quota file to disk
