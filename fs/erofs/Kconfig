@@ -210,6 +210,21 @@ config EROFS_FS_PARTIAL_FRAGMENTS_LZ4_8K
 	  inodes in this combined profile and other dedupe formats remain
 	  unsupported.
 
+config EROFS_FS_EXTENT_DEDUPE
+	bool "EROFS bounded regular-file compressed extent deduplication"
+	depends on EROFS_FS = y && EROFS_FS_ZIP && EROFS_FS_XATTR && EROFS_FS_SECURITY
+	depends on EROFS_FS_LEGACY_DONTALLOC && !EROFS_FS_DIO
+	default n
+	help
+	  Allow the selected ordinary single-device read-only feature-0x21
+	  LZ4 extent-deduplication profile without a packed inode. Compact
+	  regular inodes can use full or compact indexes. A full-index
+	  partial reference decodes only its logical prefix. Each read
+	  collection owns separate physical input pages and its own output
+	  offsets rather than sharing a physical-index workgroup; managed
+	  decompression cache is disabled. Other dedupe combinations,
+	  packed fragments, and defaults are unchanged.
+
 config EROFS_FS_CHUNKED_FILE
 	bool "EROFS single-device chunk-based files"
 	depends on EROFS_FS

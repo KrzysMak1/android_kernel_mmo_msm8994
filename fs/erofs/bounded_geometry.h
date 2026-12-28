@@ -9,6 +9,7 @@
  * ordinary nonselected and modular builds on their original path.
  */
 #if defined(CONFIG_EROFS_FS_WHOLE_FRAGMENTS) || \
+    defined(CONFIG_EROFS_FS_EXTENT_DEDUPE) || \
     defined(CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP) || \
     (defined(CONFIG_EROFS_FS) && defined(CONFIG_EROFS_FS_ZIP) && \
      defined(CONFIG_EROFS_FS_XATTR) && defined(CONFIG_EROFS_FS_SECURITY) && \
@@ -24,7 +25,8 @@
 
 static inline bool erofs_bounded_geometry_enabled(struct super_block *sb)
 {
-	if (erofs_whole_fragments(EROFS_SB(sb)))
+	if (erofs_whole_fragments(EROFS_SB(sb)) ||
+	    erofs_extent_dedupe(EROFS_SB(sb)))
 		return true;
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_OWNER_PREP
 	if (erofs_mixed_config(sb))

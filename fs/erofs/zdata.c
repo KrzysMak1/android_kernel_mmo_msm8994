@@ -324,6 +324,7 @@ struct z_erofs_collector {
 	z_erofs_next_pcluster_t owned_head;
 
 	enum z_erofs_collectmode mode;
+	bool private_pending;
 };
 
 struct z_erofs_decompress_frontend {
@@ -363,7 +364,8 @@ static void preload_compressed_pages(struct z_erofs_collector *clt,
 	struct page **pages;
 	pgoff_t index;
 
-	if (pcl->metadata_input || clt->mode < COLLECT_PRIMARY_FOLLOWED)
+	if (pcl->metadata_input || pcl->private_physical ||
+	    clt->mode < COLLECT_PRIMARY_FOLLOWED)
 		return;
 
 	pages = pcl->compressed_pages;
@@ -572,6 +574,17 @@ static int z_erofs_attach_mapped_page(struct inode *inode,
 	if (cfg)
 		return z_erofs_mixed_attach_page(cfg, clt, page, type, pvec_safereuse);
 #endif
+	if (erofs_extent_dedupe(EROFS_I_SB(inode))) {
+		struct z_erofs_pcluster *pcl = clt->pcl;
+
+		if (!pcl->private_physical || pcl->metadata_input ||
+		    pcl->pclusterpages != 1 ||
+		    (pcl->algorithmformat != Z_EROFS_COMPRESSION_LZ4 &&
+		     pcl->algorithmformat != Z_EROFS_COMPRESSION_SHIFTED) ||
+		    READ_ONCE(pcl->compressed_pages[0]) == page)
+			return -EOPNOTSUPP;
+		return z_erofs_attach_pagevec(clt, page, type, pvec_safereuse);
+	}
 	if (z_erofs_compressed_fragment(inode)) {
 		struct z_erofs_pcluster *pcl = clt->pcl;
 		unsigned int i;
@@ -741,6 +754,18 @@ static int z_erofs_register_collection(struct z_erofs_collector *clt,
 	mutex_init(&cl->lock);
 	DBG_BUGON(!mutex_trylock(&cl->lock));
 
+	if (erofs_extent_dedupe(EROFS_I_SB(inode))) {
+		/* Separate logical owner despite shared physical address.
+		 * Hold the reserved input and wait for a real output before
+		 * linking this private collection into the foreground chain.
+		 */
+		pcl->private_physical = true;
+		clt->mode = COLLECT_PRIMARY_FOLLOWED_NOINPLACE;
+		clt->private_pending = true;
+		clt->pcl = pcl;
+		clt->cl = cl;
+		return 0;
+	}
 	err = erofs_register_workgroup(inode->i_sb, &pcl->obj);
 	if (err) {
 		mutex_unlock(&cl->lock);
@@ -829,6 +854,10 @@ static int z_erofs_collector_begin(struct z_erofs_collector *clt,
 		return -EINVAL;
 	}
 
+	if (erofs_extent_dedupe(EROFS_I_SB(inode))) {
+		ret = z_erofs_register_collection(clt, inode, map);
+		goto initialized;
+	}
 repeat:
 	ret = z_erofs_lookup_collection(clt, inode, map);
 	if (ret == -ENOENT) {
@@ -850,7 +879,8 @@ initialized:
 
 	/* since file-backed online pages are traversed in reverse order */
 	clt->icpage_ptr = clt->pcl->compressed_pages +
-		(clt->pcl->metadata_input ? 0 : clt->pcl->pclusterpages);
+		((clt->pcl->metadata_input || clt->pcl->private_physical) ?
+		 0 : clt->pcl->pclusterpages);
 	return 0;
 }
 
@@ -892,6 +922,28 @@ static bool z_erofs_collector_end(struct z_erofs_collector *clt)
 		return false;
 
 	z_erofs_pagevec_ctor_exit(&clt->vector, false);
+#ifdef CONFIG_EROFS_FS_EXTENT_DEDUPE
+	if (clt->private_pending) {
+		struct z_erofs_pcluster *pcl = clt->pcl;
+
+		clt->private_pending = false;
+		if (!cl->nr_pages) {
+			/* The fresh inline vector never needed a spill page. */
+			DBG_BUGON(cl->vcnt);
+			mutex_unlock(&cl->lock);
+			z_erofs_release_reserves(z_erofs_reserves(pcl),
+						 pcl->pclusterpages);
+			z_erofs_free_pcluster(pcl);
+			clt->cl = NULL;
+			clt->pcl = NULL;
+			clt->icpage_ptr = NULL;
+			return true;
+		}
+		if (clt->owned_head == Z_EROFS_PCLUSTER_TAIL)
+			clt->tailpcl = pcl;
+		clt->owned_head = &pcl->next;
+	}
+#endif
 	mutex_unlock(&cl->lock);
 
 	/*
@@ -977,7 +1029,8 @@ static int z_erofs_map_index_contract(struct inode *inode,
 		erofs_err(inode->i_sb, "compressed mapping outside bounded profile");
 		return -EOPNOTSUPP;
 	} else if (erofs_sb_has_big_pcluster(EROFS_I_SB(inode)) ||
-		   z_erofs_compressed_fragment(inode)) {
+		   z_erofs_compressed_fragment(inode) ||
+		   erofs_extent_dedupe(EROFS_I_SB(inode))) {
 		const u64 devicebytes = blknr_to_addr((u64)EROFS_I_SB(inode)->blocks);
 
 		if (!PAGE_ALIGNED(map->m_pa) || map->m_pa >= devicebytes ||
@@ -1010,6 +1063,13 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 {
 	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
 
+	if (erofs_extent_dedupe(sbi)) {
+		if (!(map->m_flags & EROFS_MAP_ZIPPED) && map->m_llen > PAGE_SIZE)
+			return -EOPNOTSUPP;
+		return z_erofs_map_index_contract(inode, map, page, pos, index,
+			map->m_flags & EROFS_MAP_ZIPPED ? Z_EROFS_COMPRESSION_LZ4 :
+			Z_EROFS_COMPRESSION_SHIFTED, true, false);
+	}
 	if (z_erofs_compressed_fragment(inode)) {
 		if ((map->m_flags & EROFS_MAP_META) || !PAGE_ALIGNED(map->m_plen) ||
 		    !z_erofs_fragment_blocks_allowed(sbi, map->m_algorithmformat,
@@ -1231,8 +1291,14 @@ retry:
 				  clt->mode >= COLLECT_PRIMARY_FOLLOWED);
 	/* should allocate an additional short-lived page for pagevec */
 	if (err == -EAGAIN) {
-		struct page *const newpage =
-				alloc_page(GFP_NOFS | __GFP_NOFAIL);
+		struct page *newpage;
+
+		/* A private fresh output must fit the inline vector. */
+		if (clt->private_pending && !clt->cl->nr_pages) {
+			err = -EIO;
+			goto err_out;
+		}
+		newpage = alloc_page(GFP_NOFS | __GFP_NOFAIL);
 
 		if (!newpage) {
 			err = -ENOMEM;
@@ -1244,6 +1310,8 @@ retry:
 					  Z_EROFS_PAGE_TYPE_EXCLUSIVE, true);
 		if (!err)
 			goto retry;
+		if (clt->private_pending)
+			put_page(newpage);
 	}
 
 	if (err)
@@ -1599,6 +1667,9 @@ out:
 		/* Only this closed-chain owner held the metadata page and pcluster. */
 		put_page(compressed_pages[0]);
 		compressed_pages[0] = NULL;
+		z_erofs_free_pcluster(pcl);
+	} else if (pcl->private_physical) {
+		/* The closed foreground chain alone owns this physical read. */
 		z_erofs_free_pcluster(pcl);
 	} else {
 		z_erofs_collection_put(cl);
@@ -1971,7 +2042,8 @@ static void z_erofs_runqueue(struct super_block *sb,
 		force_fg = true;
 #endif
 	if (z_erofs_pure_stream_8k(EROFS_SB(sb)) ||
-	    z_erofs_compressed_fragment(f->inode))
+	    z_erofs_compressed_fragment(f->inode) ||
+	    erofs_extent_dedupe(EROFS_SB(sb)))
 		force_fg = true;
 	z_erofs_submit_queue(sb, f, pagepool, io, &force_fg);
 

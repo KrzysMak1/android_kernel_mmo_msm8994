@@ -4,7 +4,7 @@
  *             https://www.huawei.com/
  */
 #include "compress.h"
-#ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
+#if defined(CONFIG_EROFS_FS_COMPRESSED_PACKED) || defined(CONFIG_EROFS_FS_EXTENT_DEDUPE)
 #include "bounded_geometry.h"
 #endif
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
@@ -24,7 +24,7 @@ int z_erofs_fill_inode(struct inode *inode)
 	struct erofs_sb_info *sbi = EROFS_SB(inode->i_sb);
 
 	if (!erofs_sb_has_big_pcluster(sbi) &&
-	    !erofs_sb_has_ztailpacking(sbi) &&
+	    !erofs_sb_has_ztailpacking(sbi) && !erofs_extent_dedupe(sbi) &&
 	    vi->datalayout == EROFS_INODE_FLAT_COMPRESSION_LEGACY) {
 		vi->z_advise = 0;
 		vi->z_idata_size = 0;
@@ -85,6 +85,48 @@ static int z_erofs_check_fragment_header(struct inode *inode,
 }
 #endif
 
+#ifdef CONFIG_EROFS_FS_EXTENT_DEDUPE
+/* The ordinary producer uses either FULL indexes (explicit physical
+ * references) or compact indexes for its non-deduplicated regular files.
+ * The selected header and the entire table must fit the declared image.
+ */
+static int z_erofs_check_dedupe_header(struct inode *inode,
+				      const struct z_erofs_map_header *h,
+				      u64 pos)
+{
+	struct erofs_sb_info *sbi = EROFS_I_SB(inode);
+	struct erofs_inode *vi = EROFS_I(inode);
+	u64 count = DIV_ROUND_UP_ULL(i_size_read(inode), PAGE_SIZE);
+	u64 base = pos + sizeof(*h), bytes;
+	unsigned int advise;
+
+	if (!count || count > U32_MAX || h->h_reserved1 || h->h_idata_size ||
+	    h->h_algorithmtype || h->h_clusterbits)
+		return -EOPNOTSUPP;
+	if (vi->datalayout == EROFS_INODE_FLAT_COMPRESSION_LEGACY) {
+		advise = 0;
+		bytes = 8 + count * sizeof(struct z_erofs_vle_decompressed_index);
+	} else if (vi->datalayout == EROFS_INODE_FLAT_COMPRESSION) {
+		u64 first = ((32 - (base & 31)) / 4) & 7;
+		u64 middle, last;
+
+		advise = Z_EROFS_ADVISE_COMPACTED_2B;
+		if (first > count)
+			first = 0;
+		middle = (count - first) & ~15ULL;
+		last = count - first - middle;
+		bytes = first * 4 + middle * 2 + round_up(last, 2ULL) * 4;
+	} else {
+		return -EOPNOTSUPP;
+	}
+	if (le16_to_cpu(h->h_advise) != advise ||
+	    !erofs_bounded_inode_span_valid(sbi, vi->nid,
+					base - iloc(sbi, vi->nid) + bytes))
+		return -EOPNOTSUPP;
+	return 0;
+}
+#endif
+
 static int z_erofs_fill_inode_lazy(struct inode *inode)
 {
 	struct erofs_inode *const vi = EROFS_I(inode);
@@ -114,6 +156,7 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 
 	DBG_BUGON(!erofs_sb_has_big_pcluster(EROFS_SB(sb)) &&
 		  !erofs_sb_has_ztailpacking(EROFS_SB(sb)) &&
+		  !erofs_extent_dedupe(EROFS_SB(sb)) &&
 		  vi->datalayout == EROFS_INODE_FLAT_COMPRESSION_LEGACY);
 
 	pos = ALIGN(iloc(EROFS_SB(sb), vi->nid) + vi->inode_isize +
@@ -127,6 +170,13 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 	kaddr = kmap_atomic(page);
 
 	h = kaddr + erofs_blkoff(pos);
+#ifdef CONFIG_EROFS_FS_EXTENT_DEDUPE
+	if (erofs_extent_dedupe(EROFS_SB(sb))) {
+		err = z_erofs_check_dedupe_header(inode, h, pos);
+		if (err)
+			goto unmap_done;
+	}
+#endif
 #ifdef CONFIG_EROFS_FS_COMPRESSED_PACKED
 	if (z_erofs_compressed_fragment(inode)) {
 		err = z_erofs_check_fragment_header(inode, h, pos);
@@ -266,6 +316,22 @@ int z_erofs_fill_partial_inode(struct inode *inode)
 }
 #endif
 
+#ifdef CONFIG_EROFS_FS_EXTENT_DEDUPE
+int z_erofs_fill_dedupe_inode(struct inode *inode)
+{
+	struct erofs_inode *vi = EROFS_I(inode);
+	int err;
+
+	if (!erofs_extent_dedupe(EROFS_I_SB(inode)) ||
+	    !S_ISREG(inode->i_mode) || !inode->i_nlink || !i_size_read(inode) ||
+	    vi->inode_isize != sizeof(struct erofs_inode_compact) ||
+	    vi->raw_blkaddr > EROFS_I_SB(inode)->blocks)
+		return -EOPNOTSUPP;
+	err = z_erofs_fill_inode(inode);
+	return err ? err : z_erofs_fill_inode_lazy(inode);
+}
+#endif
+
 struct z_erofs_maprecorder {
 	struct inode *inode;
 	struct erofs_map_blocks *map;
@@ -274,6 +340,7 @@ struct z_erofs_maprecorder {
 	unsigned long lcn;
 	/* compression extent information gathered */
 	u8  type;
+	bool partial_ref;
 	u16 clusterofs;
 	u16 delta[2];
 	erofs_blk_t pblk, compressedlcs;
@@ -326,6 +393,9 @@ static int legacy_load_cluster_from_disk(struct z_erofs_maprecorder *m,
 	unsigned int advise, type;
 	int err;
 
+	if (erofs_extent_dedupe(EROFS_I_SB(inode)) &&
+	    lcn >= DIV_ROUND_UP_ULL(i_size_read(inode), PAGE_SIZE))
+		return -EOPNOTSUPP;
 	err = z_erofs_reload_indexes(m, erofs_blknr(pos));
 	if (err)
 		return err;
@@ -337,6 +407,13 @@ static int legacy_load_cluster_from_disk(struct z_erofs_maprecorder *m,
 	advise = le16_to_cpu(di->di_advise);
 	type = (advise >> Z_EROFS_VLE_DI_CLUSTER_TYPE_BIT) &
 		((1 << Z_EROFS_VLE_DI_CLUSTER_TYPE_BITS) - 1);
+	if (erofs_extent_dedupe(EROFS_I_SB(inode))) {
+		if (advise & ~(3 | Z_EROFS_VLE_DI_PARTIAL_REF) ||
+		    ((advise & Z_EROFS_VLE_DI_PARTIAL_REF) &&
+		     type != Z_EROFS_VLE_CLUSTER_TYPE_HEAD))
+			return -EOPNOTSUPP;
+		m->partial_ref = !!(advise & Z_EROFS_VLE_DI_PARTIAL_REF);
+	}
 	switch (type) {
 	case Z_EROFS_VLE_CLUSTER_TYPE_NONHEAD:
 		m->clusterofs = 1 << vi->z_logical_clusterbits;
@@ -506,7 +583,9 @@ static int compacted_load_cluster_from_disk(struct z_erofs_maprecorder *m,
 	m->lcn = lcn;
 	/* used to align to 32-byte (compacted_2b) alignment */
 	compacted_4b_initial = (32 - ebase % 32) / 4;
-	if (compacted_4b_initial == 32 / 4)
+	if (compacted_4b_initial == 32 / 4 ||
+	    (erofs_extent_dedupe(EROFS_I_SB(inode)) &&
+	     compacted_4b_initial > totalidx))
 		compacted_4b_initial = 0;
 
 	if (vi->z_advise & Z_EROFS_ADVISE_COMPACTED_2B)
@@ -545,6 +624,7 @@ static int z_erofs_load_cluster_from_disk(struct z_erofs_maprecorder *m,
 {
 	const unsigned int datamode = EROFS_I(m->inode)->datalayout;
 
+	m->partial_ref = false;
 	if (datamode == EROFS_INODE_FLAT_COMPRESSION_LEGACY)
 		return legacy_load_cluster_from_disk(m, lcn);
 
@@ -804,6 +884,12 @@ static int z_erofs_do_map_blocks(struct inode *inode,
 		goto unmap_out;
 	}
 #endif
+
+	/* A complete logical reference can still be a prefix of the
+	 * physical compressed extent. Keep that decoder request partial.
+	 */
+	if (erofs_extent_dedupe(EROFS_I_SB(inode)) && m.partial_ref)
+		map->m_flags &= ~EROFS_MAP_FULL_MAPPED;
 
 	/* The resolved extent head, including lookback, owns the codec. */
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER

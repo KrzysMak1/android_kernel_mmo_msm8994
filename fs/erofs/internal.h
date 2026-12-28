@@ -134,6 +134,9 @@ struct erofs_sb_info {
 	erofs_nid_t packed_nid;
 	struct inode *packed_inode; /* held until superblock teardown */
 #endif
+#ifdef CONFIG_EROFS_FS_EXTENT_DEDUPE
+	bool extent_dedupe;
+#endif
 	/* used for statfs, f_files - f_favail */
 	u64 inos;
 
@@ -299,10 +302,19 @@ EROFS_FEATURE_FUNCS(compr_cfgs, incompat, INCOMPAT_COMPR_CFGS)
 EROFS_FEATURE_FUNCS(big_pcluster, incompat, INCOMPAT_BIG_PCLUSTER)
 EROFS_FEATURE_FUNCS(chunked_file, incompat, INCOMPAT_CHUNKED_FILE)
 EROFS_FEATURE_FUNCS(ztailpacking, incompat, INCOMPAT_ZTAILPACKING)
+static inline bool erofs_extent_dedupe(struct erofs_sb_info *sbi)
+{
+#ifdef CONFIG_EROFS_FS_EXTENT_DEDUPE
+	return sbi->extent_dedupe;
+#else
+	return false;
+#endif
+}
 static inline bool erofs_whole_fragments(struct erofs_sb_info *sbi)
 {
 	return IS_ENABLED(CONFIG_EROFS_FS_WHOLE_FRAGMENTS) &&
-	       (sbi->feature_incompat & EROFS_FEATURE_INCOMPAT_FRAGMENTS);
+	       (sbi->feature_incompat & EROFS_FEATURE_INCOMPAT_FRAGMENTS) &&
+	       !erofs_extent_dedupe(sbi);
 }
 static inline bool erofs_fragment_lz4_8k(struct erofs_sb_info *sbi)
 {

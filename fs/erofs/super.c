@@ -119,6 +119,23 @@ static void erofs_destroy_inode(struct inode *inode)
 	call_rcu(&inode->i_rcu, i_callback);
 }
 
+/* The shared bit identifies separate producer formats. A normal extent
+ * dedupe image has no packed inode or other superblock extension fields.
+ */
+static bool erofs_dedupe_disk_profile(const struct erofs_super_block *dsb)
+{
+	return IS_ENABLED(CONFIG_EROFS_FS_EXTENT_DEDUPE) &&
+	       le32_to_cpu(dsb->feature_incompat) ==
+			(EROFS_FEATURE_INCOMPAT_FRAGMENTS |
+			 EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) &&
+	       le32_to_cpu(dsb->feature_compat) ==
+			(EROFS_FEATURE_COMPAT_SB_CHKSUM |
+			 EROFS_FEATURE_COMPAT_MTIME) &&
+	       !dsb->sb_extslots &&
+	       le16_to_cpu(dsb->u1.lz4_max_distance) == 65535 &&
+	       !memchr_inv(dsb->reserved2, 0, sizeof(dsb->reserved2));
+}
+
 static bool check_layout_compatibility(struct super_block *sb,
 				       struct erofs_super_block *dsb)
 {
@@ -134,11 +151,12 @@ static bool check_layout_compatibility(struct super_block *sb,
 		return false;
 	}
 	if (feature & EROFS_FEATURE_INCOMPAT_FRAGMENTS) {
-		if (!IS_ENABLED(CONFIG_EROFS_FS_WHOLE_FRAGMENTS) ||
-		    (feature != (EROFS_FEATURE_INCOMPAT_FRAGMENTS |
-				 EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) &&
-		     !erofs_fragment_lz4_8k(EROFS_SB(sb))) ||
-		    !(sb->s_flags & MS_RDONLY))
+		if (!(sb->s_flags & MS_RDONLY) ||
+		    (!erofs_dedupe_disk_profile(dsb) &&
+		     (!IS_ENABLED(CONFIG_EROFS_FS_WHOLE_FRAGMENTS) ||
+		      (feature != (EROFS_FEATURE_INCOMPAT_FRAGMENTS |
+				   EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) &&
+		       !erofs_fragment_lz4_8k(EROFS_SB(sb))))))
 			return false;
 	}
 	/*
@@ -477,6 +495,18 @@ static int erofs_read_superblock(struct super_block *sb)
 	sbi->islotbits = ilog2(sizeof(struct erofs_inode_compact));
 	sbi->root_nid = le16_to_cpu(dsb->root_nid);
 	sbi->inos = le64_to_cpu(dsb->inos);
+#ifdef CONFIG_EROFS_FS_EXTENT_DEDUPE
+	if (erofs_dedupe_disk_profile(dsb)) {
+		ret = -EOPNOTSUPP;
+		if (!sbi->blocks || sbi->meta_blkaddr >= sbi->blocks ||
+		    sbi->xattr_blkaddr >= sbi->blocks ||
+		    blknr_to_addr((u64)sbi->blocks) > i_size_read(sb->s_bdev->bd_inode) ||
+		    !erofs_bounded_inode_span_valid(sbi, sbi->root_nid,
+						   sizeof(struct erofs_inode_compact)))
+			goto out;
+		sbi->extent_dedupe = true;
+	}
+#endif
 #ifdef CONFIG_EROFS_FS_WHOLE_FRAGMENTS
 	if (erofs_whole_fragments(sbi)) {
 		ret = erofs_fragment_super(sb, dsb);
@@ -568,6 +598,9 @@ static int erofs_build_cache_strategy(struct super_block *sb,
 	    strategy != EROFS_ZIP_CACHE_DISABLED)
 		err = -EOPNOTSUPP;
 #endif
+	if (!err && erofs_extent_dedupe(sbi) &&
+	    strategy != EROFS_ZIP_CACHE_DISABLED)
+		err = -EOPNOTSUPP;
 #ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
 	if (!err && z_erofs_pure_stream_8k(sbi) && strategy != EROFS_ZIP_CACHE_DISABLED)
 		err = -EOPNOTSUPP;
@@ -1092,7 +1125,8 @@ static int erofs_remount(struct super_block *sb, int *flags, char *data)
 #endif
 
 	DBG_BUGON(!(sb->s_flags & MS_RDONLY));
-	if (erofs_whole_fragments(sbi) && !(*flags & MS_RDONLY))
+	if ((erofs_whole_fragments(sbi) || erofs_extent_dedupe(sbi)) &&
+	    !(*flags & MS_RDONLY))
 		return -EROFS;
 #ifdef CONFIG_EROFS_FS_PURE_STREAM_8K_ADMISSION
 	err = erofs_scan_pure_stream_8k_options(data, &requested);
