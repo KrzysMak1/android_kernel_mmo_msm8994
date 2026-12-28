@@ -69,6 +69,9 @@ static inline bool z_erofs_compressed_fragment(struct inode *inode)
 #ifdef CONFIG_EROFS_FS_PARTIAL_FRAGMENTS
 int z_erofs_fill_partial_inode(struct inode *inode);
 #endif
+#ifdef CONFIG_EROFS_FS_EXTENT_DEDUPE
+int z_erofs_fill_dedupe_inode(struct inode *inode);
+#endif
 /*
  * The existing pure superblock codec policy. The mapper passes its
  * validated inode LZ4 identity; the collector still requires LZ4 for

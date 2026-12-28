@@ -71,6 +71,8 @@ struct z_erofs_pcluster {
 
 	/* I: private metadata input, never a radix/managed-cache workgroup. */
 	bool metadata_input;
+	/* I: separate physical input; no radix/managed-cache workgroup. */
+	bool private_physical;
 	unsigned short metadata_offset, metadata_size;
 
 	/* A: compressed pages (can be cached or inplaced pages).

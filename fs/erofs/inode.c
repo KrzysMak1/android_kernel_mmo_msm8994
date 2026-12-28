@@ -315,7 +315,8 @@ static struct page *erofs_read_inode(struct inode *inode,
 	inode->i_mtime.tv_nsec = inode->i_ctime.tv_nsec;
 	inode->i_atime.tv_nsec = inode->i_ctime.tv_nsec;
 
-	if (!nblks)
+	if (!nblks && !(erofs_extent_dedupe(sbi) &&
+			erofs_inode_is_data_compressed(vi->datalayout)))
 		/* measure inode.i_blocks as generic filesystems */
 		inode->i_blocks = roundup(inode->i_size, EROFS_BLKSIZ) >> 9;
 	else
@@ -440,6 +441,13 @@ static int erofs_fill_inode(struct inode *inode, int isdir)
 	}
 
 	if (erofs_inode_is_data_compressed(vi->datalayout)) {
+#ifdef CONFIG_EROFS_FS_EXTENT_DEDUPE
+		if (erofs_extent_dedupe(EROFS_I_SB(inode))) {
+			unlock_page(page);
+			put_page(page);
+			return z_erofs_fill_dedupe_inode(inode);
+		}
+#endif
 #ifdef CONFIG_EROFS_FS_WHOLE_FRAGMENTS
 		if (erofs_whole_fragments(EROFS_I_SB(inode)) &&
 		    !z_erofs_compressed_packed(inode)) {
