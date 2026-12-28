@@ -19,12 +19,14 @@ config EROFS_FS
 	  If unsure, say N.
 
 config EROFS_FS_DIO
-	bool "EROFS direct reads of aligned flat files"
+	bool "EROFS direct reads of aligned raw files"
 	depends on EROFS_FS
 	default n
 	help
-	  Allow O_DIRECT read-only access for regular flat-plain files with
-	  filesystem-block-aligned size and a complete on-disk extent.
+	  Allow O_DIRECT read-only access for regular flat-plain files and,
+	  when chunk-based files are selected, regular chunk-based files with
+	  filesystem-block-aligned size. Use the existing raw extent mapper
+	  for chunks, with ordinary read holes handled by block DIO.
 	  Use the mounted block device and the existing Linux 3.10 block DIO
 	  path. Compressed, inline, partial-block and other inode types retain
 	  their existing buffered-only behavior. No image format changes.
