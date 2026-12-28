@@ -197,6 +197,19 @@ config EROFS_FS_PARTIAL_FRAGMENTS
 	  disabled managed cache. Legacy index fragment tails and other
 	  compressed dedupe formats remain unsupported.
 
+config EROFS_FS_PARTIAL_FRAGMENTS_LZ4_8K
+	bool "EROFS partial fragments with bounded 8 KiB LZ4 clusters"
+	depends on EROFS_FS_PARTIAL_FRAGMENTS && EROFS_FS_LZ4_8K_PCLUSTER
+	default n
+	help
+	  Allow the checked compact LZ4 fragment profile with one- or
+	  two-page physical compressed inputs and one-page interlaced
+	  literal inputs, a flat packed inode and disabled managed cache.
+	  The immutable compression record must declare exactly two blocks.
+	  Existing one-page fragment images are unchanged. Compressed packed
+	  inodes in this combined profile and other dedupe formats remain
+	  unsupported.
+
 config EROFS_FS_CHUNKED_FILE
 	bool "EROFS single-device chunk-based files"
 	depends on EROFS_FS
