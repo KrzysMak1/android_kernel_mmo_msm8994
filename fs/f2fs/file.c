@@ -756,19 +756,23 @@ int f2fs_setattr(struct dentry *dentry, struct iattr *attr)
 				return err;
 		} else {
 			/*
+			 * Convert inline data before publishing a size beyond
+			 * its capacity, retaining the existing inline policy.
+			 */
+			if (attr->ia_size > MAX_INLINE_DATA ||
+					!f2fs_may_inline_data(inode)) {
+				err = f2fs_convert_inline_inode(inode);
+				if (err)
+					return err;
+			}
+
+			/*
 			 * do not trim all blocks after i_size if target size is
 			 * larger than i_size.
 			 */
 			down_write(&F2FS_I(inode)->i_mmap_sem);
 			truncate_setsize(inode, attr->ia_size);
 			up_write(&F2FS_I(inode)->i_mmap_sem);
-
-			/* should convert inline inode here */
-			if (!f2fs_may_inline_data(inode)) {
-				err = f2fs_convert_inline_inode(inode);
-				if (err)
-					return err;
-			}
 			inode->i_mtime = inode->i_ctime = current_time(inode);
 		}
 
