@@ -798,7 +798,14 @@ __SYSCALL(__NR_bpf, sys_bpf)
 
 #ifdef __ASSEMBLY__
 	/* The compat table is emitted in entry order, not as C initializers. */
-	.rept 37	/* 387 .. 423 */
+	.rept 2		/* 387 .. 388 */
+	.quad sys_ni_syscall
+	.endr
+#endif
+#define __NR_membarrier 389
+__SYSCALL(__NR_membarrier, sys_membarrier)
+#ifdef __ASSEMBLY__
+	.rept 34	/* 390 .. 423 */
 	.quad sys_ni_syscall
 	.endr
 #endif

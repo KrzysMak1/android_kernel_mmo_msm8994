@@ -13,6 +13,10 @@
 #include <linux/mutex.h>
 #include <linux/rcupdate.h>
 #include <linux/smp.h>
+#ifdef CONFIG_TALKMAN_MEMBARRIER_ABI
+#include <linux/syscalls.h>
+#include <uapi/linux/membarrier.h>
+#endif
 
 #include "sched.h"
 
@@ -221,5 +225,37 @@ unlock:
 	mutex_unlock(&talkman_membarrier_ipi_mutex);
 	mmput(mm);
 	return ret;
+}
+#endif
+
+#ifdef CONFIG_TALKMAN_MEMBARRIER_ABI
+/*
+ * The supported subset has no CPU-targeted command. With flags zero,
+ * cpu_id is ignored just like the upstream syscall, including callers
+ * using the original two-argument ABI.
+ */
+SYSCALL_DEFINE3(membarrier, int, cmd, unsigned int, flags, int, cpu_id)
+{
+	(void)cpu_id;
+	if (flags)
+		return -EINVAL;
+
+	switch (cmd) {
+	case MEMBARRIER_CMD_QUERY:
+		return MEMBARRIER_CMD_PRIVATE_EXPEDITED |
+		       MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED |
+		       MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE |
+		       MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
+	case MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED:
+		return talkman_membarrier_register_private(false);
+	case MEMBARRIER_CMD_PRIVATE_EXPEDITED:
+		return talkman_membarrier_private_expedited(false);
+	case MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE:
+		return talkman_membarrier_register_private(true);
+	case MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE:
+		return talkman_membarrier_private_expedited(true);
+	default:
+		return -EINVAL;
+	}
 }
 #endif

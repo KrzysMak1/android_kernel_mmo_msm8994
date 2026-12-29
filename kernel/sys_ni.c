@@ -197,6 +197,7 @@ cond_syscall(sys_eventfd);
 cond_syscall(sys_eventfd2);
 cond_syscall(sys_memfd_create);
 cond_syscall(sys_bpf);
+cond_syscall(sys_membarrier);
 
 /* performance counters: */
 cond_syscall(sys_perf_event_open);
