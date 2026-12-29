@@ -112,6 +112,9 @@ struct psi_trigger {
 	/* Pending event flag */
 	int event;
 
+	/* Real threshold breach deferred by rate limiting. */
+	bool pending_event;
+
 	/* True after the first actual polling sample sets the baseline. */
 	bool window_initialized;
 

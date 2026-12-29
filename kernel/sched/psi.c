@@ -551,7 +551,7 @@ static void init_pending_triggers(struct psi_group *group, u64 now)
 static u64 update_triggers(struct psi_group *group, u64 now)
 {
 	struct psi_trigger *t;
-	bool new_stall = false;
+	bool update_total = false;
 	u64 *total = group->total[PSI_POLL];
 
 	/*
@@ -559,20 +559,20 @@ static u64 update_triggers(struct psi_group *group, u64 now)
 	 * watchers know when their specified thresholds are exceeded.
 	 */
 	list_for_each_entry(t, &group->triggers, node) {
-		/* Check for stall activity */
-		if (group->polling_total[t->state] == total[t->state])
-			continue;
+		bool new_stall = group->polling_total[t->state] != total[t->state];
 
-		/*
-		 * Multiple triggers might be looking at the same state,
-		 * remember to update group->polling_total[] once we've
-		 * been through all of them. Also remember to extend the
-		 * polling time if we see new stall activity.
-		 */
-		new_stall = true;
+		if (new_stall) {
+			/*
+			 * Multiple triggers can monitor the same state. Update
+			 * the shared snapshot only after all have seen the delta.
+			 */
+			update_total = true;
+			if (window_update(&t->win, now, total[t->state], t->threshold))
+				t->pending_event = true;
+		}
 
-		/* Calculate growth since last update */
-		if (!window_update(&t->win, now, total[t->state], t->threshold))
+		/* Retain a real breach across the rate-limit window. */
+		if (!t->pending_event)
 			continue;
 
 		/* Limit event signaling to once per window */
@@ -583,13 +583,25 @@ static u64 update_triggers(struct psi_group *group, u64 now)
 		if (cmpxchg(&t->event, 0, 1) == 0)
 			wake_up_interruptible(t->poll_wait);
 		t->last_event_time = now;
+		t->pending_event = false;
 	}
 
-	if (new_stall)
+	if (update_total)
 		memcpy(group->polling_total, total,
 				sizeof(group->polling_total));
 
 	return now + group->poll_min_period;
+}
+
+/* Called under group->trigger_lock. */
+static bool psi_has_pending_events(struct psi_group *group)
+{
+	struct psi_trigger *t;
+
+	list_for_each_entry(t, &group->triggers, node)
+		if (t->pending_event)
+			return true;
+	return false;
 }
 
 /*
@@ -653,7 +665,11 @@ static void psi_poll_work(struct kthread_work *work)
 			group->poll_min_period * UPDATES_PER_WINDOW;
 	}
 
-	if (now > group->polling_until) {
+	/*
+	 * A longer-window trigger can still owe an event after the minimum
+	 * polling window expires. Keep polling until it is delivered.
+	 */
+	if (now > group->polling_until && !psi_has_pending_events(group)) {
 		group->polling_next_update = ULLONG_MAX;
 		goto out;
 	}
@@ -662,6 +678,11 @@ static void psi_poll_work(struct kthread_work *work)
 
 	if (now >= group->polling_next_update)
 		group->polling_next_update = update_triggers(group, now);
+
+	if (now > group->polling_until && !psi_has_pending_events(group)) {
+		group->polling_next_update = ULLONG_MAX;
+		goto out;
+	}
 
 	psi_schedule_poll_work(group,
 		nsecs_to_jiffies(group->polling_next_update - now) + 1);
@@ -1093,6 +1114,7 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group,
 	t->window_initialized = false;
 
 	t->event = 0;
+	t->pending_event = false;
 	t->last_event_time = 0;
 	init_waitqueue_head(&t->event_wait);
 	t->poll_wait = poll_wait ?: &t->event_wait;
