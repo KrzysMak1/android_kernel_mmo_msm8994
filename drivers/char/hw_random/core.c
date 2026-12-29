@@ -371,6 +371,7 @@ int hwrng_register(struct hwrng *rng)
 		rng_fillbuf = kmalloc(rng_buffer_size(), GFP_KERNEL);
 		if (!rng_fillbuf) {
 			kfree(rng_buffer);
+			rng_buffer = NULL;
 			goto out_unlock;
 		}
 	}
