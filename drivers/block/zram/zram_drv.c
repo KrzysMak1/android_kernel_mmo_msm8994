@@ -78,6 +78,42 @@ static inline bool init_done(struct zram *zram)
 	return zram->disksize;
 }
 
+/*
+ * Serialize only the stored-page/byte pair. Writers already own the slot
+ * lock; neither allocation nor freeing a zsmalloc object takes this lock.
+ */
+static void zram_stored_add(struct zram *zram, size_t size)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&zram->stored_stats_lock, flags);
+	atomic64_add(size, &zram->stats.compr_data_size);
+	atomic64_inc(&zram->stats.pages_stored);
+	spin_unlock_irqrestore(&zram->stored_stats_lock, flags);
+}
+
+static void zram_stored_sub(struct zram *zram, size_t size)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&zram->stored_stats_lock, flags);
+	atomic64_sub(size, &zram->stats.compr_data_size);
+	atomic64_dec(&zram->stats.pages_stored);
+	spin_unlock_irqrestore(&zram->stored_stats_lock, flags);
+}
+
+static void zram_stored_read(struct zram *zram, u64 *pages, u64 *bytes)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&zram->stored_stats_lock, flags);
+	if (pages)
+		*pages = atomic64_read(&zram->stats.pages_stored);
+	if (bytes)
+		*bytes = atomic64_read(&zram->stats.compr_data_size);
+	spin_unlock_irqrestore(&zram->stored_stats_lock, flags);
+}
+
 static int zram_show_mem_notifier(struct notifier_block *nb,
 				unsigned long action,
 				void *data)
@@ -168,10 +204,22 @@ static ssize_t orig_data_size_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
 	struct zram *zram = dev_to_zram(dev);
+	u64 pages;
 
 	deprecated_attr_warn("orig_data_size");
-	return scnprintf(buf, PAGE_SIZE, "%llu\n",
-		(u64)(atomic64_read(&zram->stats.pages_stored)) << PAGE_SHIFT);
+	zram_stored_read(zram, &pages, NULL);
+	return scnprintf(buf, PAGE_SIZE, "%llu\n", pages << PAGE_SHIFT);
+}
+
+static ssize_t compr_data_size_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+	u64 bytes;
+
+	deprecated_attr_warn("compr_data_size");
+	zram_stored_read(zram, NULL, &bytes);
+	return scnprintf(buf, PAGE_SIZE, "%llu\n", bytes);
 }
 
 static ssize_t mem_used_total_show(struct device *dev,
@@ -524,9 +572,7 @@ static void zram_free_page(struct zram *zram, size_t index)
 
 	zs_free(meta->mem_pool, handle);
 
-	atomic64_sub(zram_get_obj_size(meta, index),
-			&zram->stats.compr_data_size);
-	atomic64_dec(&zram->stats.pages_stored);
+	zram_stored_sub(zram, zram_get_obj_size(meta, index));
 
 	meta->table[index].handle = 0;
 	zram_set_obj_size(meta, index, 0);
@@ -759,8 +805,7 @@ static int zram_bvec_write(struct zram *zram, struct bio_vec *bvec, u32 index,
 	meta->table[index].handle = handle;
 	zram_set_obj_size(meta, index, clen);
 	/* Charge this slot before another owner can free it. */
-	atomic64_add(clen, &zram->stats.compr_data_size);
-	atomic64_inc(&zram->stats.pages_stored);
+	zram_stored_add(zram, clen);
 	bit_spin_unlock(ZRAM_ACCESS, &meta->table[index].value);
 out:
 	if (locked)
@@ -837,6 +882,7 @@ static void zram_reset_device(struct zram *zram)
 	struct zram_meta *meta;
 	struct zcomp *comp;
 	u64 disksize;
+	unsigned long flags;
 
 	down_write(&zram->init_lock);
 
@@ -862,8 +908,10 @@ static void zram_reset_device(struct zram *zram)
 	 */
 	wait_event(zram->io_done, atomic_read(&zram->refcount) == 0);
 
-	/* Reset stats */
+	/* Reset stats after draining I/O; serialize against legacy pair readers. */
+	spin_lock_irqsave(&zram->stored_stats_lock, flags);
 	memset(&zram->stats, 0, sizeof(zram->stats));
+	spin_unlock_irqrestore(&zram->stored_stats_lock, flags);
 	zram->disksize = 0;
 	zram->max_comp_streams = 1;
 
@@ -1083,6 +1131,7 @@ static DEVICE_ATTR(disksize, S_IRUGO | S_IWUSR,
 static DEVICE_ATTR(initstate, S_IRUGO, initstate_show, NULL);
 static DEVICE_ATTR(reset, S_IWUSR, NULL, reset_store);
 static DEVICE_ATTR(orig_data_size, S_IRUGO, orig_data_size_show, NULL);
+static DEVICE_ATTR(compr_data_size, S_IRUGO, compr_data_size_show, NULL);
 static DEVICE_ATTR(mem_used_total, S_IRUGO, mem_used_total_show, NULL);
 static DEVICE_ATTR(mem_limit, S_IRUGO | S_IWUSR, mem_limit_show,
 		mem_limit_store);
@@ -1115,7 +1164,7 @@ static ssize_t mm_stat_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
 	struct zram *zram = dev_to_zram(dev);
-	u64 orig_size, mem_used = 0;
+	u64 orig_size, compr_size, mem_used = 0;
 	long max_used;
 	ssize_t ret;
 
@@ -1123,13 +1172,13 @@ static ssize_t mm_stat_show(struct device *dev,
 	if (init_done(zram))
 		mem_used = zs_get_total_pages(zram->meta->mem_pool);
 
-	orig_size = atomic64_read(&zram->stats.pages_stored);
+	zram_stored_read(zram, &orig_size, &compr_size);
 	max_used = atomic_long_read(&zram->stats.max_used_pages);
 
 	ret = scnprintf(buf, PAGE_SIZE,
 			"%8llu %8llu %8llu %8lu %8ld %8llu %8llu\n",
 			orig_size << PAGE_SHIFT,
-			(u64)atomic64_read(&zram->stats.compr_data_size),
+			compr_size,
 			mem_used << PAGE_SHIFT,
 			zram->limit_pages << PAGE_SHIFT,
 			max_used << PAGE_SHIFT,
@@ -1149,7 +1198,6 @@ ZRAM_ATTR_RO(failed_writes);
 ZRAM_ATTR_RO(invalid_io);
 ZRAM_ATTR_RO(notify_free);
 ZRAM_ATTR_RO(zero_pages);
-ZRAM_ATTR_RO(compr_data_size);
 
 static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_disksize.attr,
@@ -1185,6 +1233,7 @@ static int create_device(struct zram *zram, int device_id)
 	int ret = -ENOMEM;
 
 	init_rwsem(&zram->init_lock);
+	spin_lock_init(&zram->stored_stats_lock);
 
 	queue = blk_alloc_queue(GFP_KERNEL);
 	if (!queue) {
