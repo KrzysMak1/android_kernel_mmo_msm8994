@@ -111,6 +111,8 @@ struct zram {
 	unsigned long limit_pages;
 	int max_comp_streams;
 
+	/* Serialize paired stored-page accounting, not allocator operations. */
+	spinlock_t stored_stats_lock;
 	struct zram_stats stats;
 	atomic_t refcount; /* refcount for zram_meta */
 	/* wait all IO under all of cpu are done */
