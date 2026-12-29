@@ -465,6 +465,29 @@ static int f2fs_file_mmap(struct file *file, struct vm_area_struct *vma)
 	return 0;
 }
 
+/*
+ * A power cut during FS_IOC_ENABLE_VERITY can leave blocks of the unfinished
+ * Merkle tree past i_size.  They would turn into file contents if the file
+ * grew, so drop them before anybody can do that.  Caller holds i_mutex.
+ */
+int f2fs_truncate_stale_blocks(struct inode *inode)
+{
+	int err;
+
+	if (!file_should_truncate(inode) || f2fs_verity_file(inode))
+		return 0;
+
+	err = f2fs_initialize_dquot(inode);
+	if (err)
+		return err;
+
+	truncate_pagecache(inode, 0, i_size_read(inode));
+	err = truncate_blocks(inode, i_size_read(inode), true);
+	if (!err)
+		file_dont_truncate(inode);
+	return err;
+}
+
 static int f2fs_file_open(struct inode *inode, struct file *filp)
 {
 	struct dentry *dir;
@@ -485,8 +508,21 @@ static int f2fs_file_open(struct inode *inode, struct file *filp)
 	}
 	dput(dir);
 	err = generic_file_open(inode, filp);
-	if (!err && (filp->f_mode & FMODE_WRITE))
+	if (!err && f2fs_verity_file(inode)) {
+#ifdef CONFIG_F2FS_FS_VERITY
+		err = fsverity_file_open(inode, filp);
+#else
+		err = -EOPNOTSUPP;
+#endif
+	}
+	if (!err && (filp->f_mode & FMODE_WRITE)) {
 		err = f2fs_initialize_dquot(inode);
+		if (!err && file_should_truncate(inode)) {
+			inode_lock(inode);
+			err = f2fs_truncate_stale_blocks(inode);
+			inode_unlock(inode);
+		}
+	}
 	return err;
 }
 
@@ -714,6 +750,42 @@ static void __setattr_copy(struct inode *inode, const struct iattr *attr)
 #define __setattr_copy setattr_copy
 #endif
 
+/*
+ * Move the usage to the new owner and store that owner in one transaction, so
+ * that no checkpoint sees one without the other.  dquot references are taken
+ * and dropped outside of it, because that may write the quota files.
+ */
+static int f2fs_chown(struct inode *inode, struct iattr *attr)
+{
+#ifdef CONFIG_QUOTA
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	struct dquot *transfer_to[MAXQUOTAS] = {};
+	int type, err;
+
+	err = dquot_transfer_get_checked(inode, attr, transfer_to);
+	if (err)
+		return err;
+
+	f2fs_lock_op(sbi);
+	if (!IS_NOQUOTA(inode))
+		err = __dquot_transfer(inode, transfer_to);
+	if (!err) {
+		if (attr->ia_valid & ATTR_UID)
+			inode->i_uid = attr->ia_uid;
+		if (attr->ia_valid & ATTR_GID)
+			inode->i_gid = attr->ia_gid;
+		f2fs_mark_inode_dirty_sync(inode, true);
+	}
+	f2fs_unlock_op(sbi);
+
+	for (type = 0; type < MAXQUOTAS; type++)
+		dqput(transfer_to[type]);
+	return err;
+#else
+	return 0;
+#endif
+}
+
 int f2fs_setattr(struct dentry *dentry, struct iattr *attr)
 {
 	struct inode *inode = d_inode(dentry);
@@ -724,6 +796,14 @@ int f2fs_setattr(struct dentry *dentry, struct iattr *attr)
 	if (err)
 		return err;
 
+	if ((attr->ia_valid & ATTR_SIZE) && f2fs_verity_file(inode)) {
+#ifdef CONFIG_F2FS_FS_VERITY
+		return -EPERM;
+#else
+		return -EOPNOTSUPP;
+#endif
+	}
+
 	if (is_quota_modification(inode, attr)) {
 		err = f2fs_initialize_dquot(inode);
 		if (err)
@@ -733,7 +813,7 @@ int f2fs_setattr(struct dentry *dentry, struct iattr *attr)
 		!uid_eq(attr->ia_uid, inode->i_uid)) ||
 		(attr->ia_valid & ATTR_GID &&
 		!gid_eq(attr->ia_gid, inode->i_gid))) {
-		err = f2fs_transfer_dquot(inode, attr);
+		err = f2fs_chown(inode, attr);
 		if (err)
 			return err;
 	}
@@ -747,6 +827,10 @@ int f2fs_setattr(struct dentry *dentry, struct iattr *attr)
 				return -ENOKEY;
 		}
 
+		err = f2fs_truncate_stale_blocks(inode);
+		if (err)
+			return err;
+
 		if (attr->ia_size <= i_size_read(inode)) {
 			down_write(&F2FS_I(inode)->i_mmap_sem);
 			truncate_setsize(inode, attr->ia_size);
@@ -759,7 +843,7 @@ int f2fs_setattr(struct dentry *dentry, struct iattr *attr)
 			 * Convert inline data before publishing a size beyond
 			 * its capacity, retaining the existing inline policy.
 			 */
-			if (attr->ia_size > MAX_INLINE_DATA ||
+			if (attr->ia_size > MAX_INLINE_DATA(inode) ||
 					!f2fs_may_inline_data(inode)) {
 				err = f2fs_convert_inline_inode(inode);
 				if (err)
@@ -1615,6 +1699,9 @@ static int f2fs_ioc_start_atomic_write(struct file *filp)
 	if (!S_ISREG(inode->i_mode))
 		return -EINVAL;
 
+	if (f2fs_verity_file(inode))
+		return -EPERM;
+
 	ret = mnt_want_write_file(filp);
 	if (ret)
 		return ret;
@@ -1699,6 +1786,9 @@ static int f2fs_ioc_start_volatile_write(struct file *filp)
 
 	if (!S_ISREG(inode->i_mode))
 		return -EINVAL;
+
+	if (f2fs_verity_file(inode))
+		return -EPERM;
 
 	ret = mnt_want_write_file(filp);
 	if (ret)
@@ -2356,6 +2446,27 @@ err_out:
 	return err;
 }
 
+#ifdef CONFIG_F2FS_FS_VERITY
+static int f2fs_ioc_enable_verity(struct file *filp, unsigned long arg)
+{
+	struct inode *inode = file_inode(filp);
+
+	if (!f2fs_sb_has_verity(inode->i_sb))
+		return -EOPNOTSUPP;
+	f2fs_update_time(F2FS_I_SB(inode), REQ_TIME);
+	return fsverity_ioctl_enable(filp, (const void __user *)arg);
+}
+
+static int f2fs_ioc_measure_verity(struct file *filp, unsigned long arg)
+{
+	struct inode *inode = file_inode(filp);
+
+	if (!f2fs_sb_has_verity(inode->i_sb))
+		return -EOPNOTSUPP;
+	return fsverity_ioctl_measure(filp, (void __user *)arg);
+}
+#endif
+
 static int f2fs_ioc_flush_device(struct file *filp, unsigned long arg)
 {
 	struct inode *inode = file_inode(filp);
@@ -2460,6 +2571,12 @@ long f2fs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return f2fs_ioc_move_range(filp, arg);
 	case F2FS_IOC_FLUSH_DEVICE:
 		return f2fs_ioc_flush_device(filp, arg);
+#ifdef CONFIG_F2FS_FS_VERITY
+	case FS_IOC_ENABLE_VERITY:
+		return f2fs_ioc_enable_verity(filp, arg);
+	case FS_IOC_MEASURE_VERITY:
+		return f2fs_ioc_measure_verity(filp, arg);
+#endif
 	default:
 		return -ENOTTY;
 	}
@@ -2529,6 +2646,10 @@ long f2fs_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case F2FS_IOC_DEFRAGMENT:
 	case F2FS_IOC_MOVE_RANGE:
 	case F2FS_IOC_FLUSH_DEVICE:
+#ifdef CONFIG_F2FS_FS_VERITY
+	case FS_IOC_ENABLE_VERITY:
+	case FS_IOC_MEASURE_VERITY:
+#endif
 		break;
 	default:
 		return -ENOIOCTLCMD;

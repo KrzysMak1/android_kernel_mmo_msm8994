@@ -83,6 +83,8 @@ config FILE_LOCKING
 
 source "fs/crypto/Kconfig"
 
+source "fs/verity/Kconfig"
+
 config TALKMAN_STATX_COMPAT
 	bool "Optional ARM64 statx compatibility"
 	depends on ARM64

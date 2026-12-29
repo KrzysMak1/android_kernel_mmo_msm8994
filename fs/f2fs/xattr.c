@@ -466,6 +466,8 @@ static inline int write_all_xattrs(struct inode *inode, __u32 hsize,
 			}
 			inline_addr = inline_xattr_addr(page);
 			f2fs_wait_on_page_writeback(page, NODE, true);
+			/* or the change is lost if the clean page is dropped */
+			set_page_dirty(page);
 		}
 		memcpy(inline_addr, txattr_addr, inline_size);
 		f2fs_put_page(page, 1);
@@ -722,6 +724,11 @@ int f2fs_setxattr(struct inode *inode, int index, const char *name,
 	if (ipage)
 		return __f2fs_setxattr(inode, index, name, value,
 						size, ipage, flags);
+
+	/* a new xattr block is charged to the owner */
+	err = f2fs_initialize_dquot(inode);
+	if (err)
+		return err;
 	f2fs_balance_fs(sbi, true);
 
 	f2fs_lock_op(sbi);

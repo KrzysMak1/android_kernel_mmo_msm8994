@@ -151,7 +151,7 @@ EXPORT_SYMBOL(fscrypt_ioctl_get_policy);
  * checks are needed to prevent online violations of this constraint.
  *
  * Return: 1 if permitted, 0 if forbidden.  If forbidden, the caller must fail
- * the filesystem operation with EPERM.
+ * the filesystem operation with EXDEV for rename and link, EPERM otherwise.
  */
 int fscrypt_has_permitted_context(struct inode *parent, struct inode *child)
 {
