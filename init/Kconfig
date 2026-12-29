@@ -1538,6 +1538,16 @@ config TALKMAN_CLOSE_RANGE
 	  CLOSE_RANGE_UNSHARE, for ARM64 and AArch32 compatibility tasks.
 	  Leave this disabled unless a userspace build requires it.
 
+config TALKMAN_SCHED_ATTR_COPY_ERRNO
+	bool "Optional sched_setattr copy-error propagation (ARM64)"
+	depends on ARM64
+	default n
+	help
+	  Preserve the actual error from the existing sched_attr copy helper,
+	  including E2BIG for an unsupported structure size or nonzero
+	  extension bytes. No new scheduling attributes are implemented.
+	  Keep disabled for the legacy product until qualified.
+
 config TALKMAN_MAP_FIXED_NOREPLACE
 	bool "Optional MAP_FIXED_NOREPLACE support (Talkman ARM64)"
 	depends on ARM64 && MMU && !ARM64_64K_PAGES && !HUGETLBFS
