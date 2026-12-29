@@ -2011,7 +2011,8 @@ static int z_erofs_readpages(struct file *filp, struct address_space *mapping,
 		head = (void *)page_private(page);
 
 		err = z_erofs_do_read_page(&f, page, &pagepool);
-		if (err)
+		/* no memory for speculative reads: the reader retries by itself */
+		if (err && err != -ENOMEM)
 			erofs_err(inode->i_sb,
 				  "readahead error at page %lu @ nid %llu",
 				  page->index, EROFS_I(inode)->nid);
