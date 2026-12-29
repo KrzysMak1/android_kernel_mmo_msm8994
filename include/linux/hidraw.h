@@ -13,6 +13,7 @@
 #ifndef _HIDRAW_H
 #define _HIDRAW_H
 
+#include <linux/spinlock.h>
 #include <uapi/linux/hidraw.h>
 
 
@@ -23,6 +24,7 @@ struct hidraw {
 	wait_queue_head_t wait;
 	struct hid_device *hid;
 	struct device *dev;
+	spinlock_t list_lock;
 	struct list_head list;
 };
 
