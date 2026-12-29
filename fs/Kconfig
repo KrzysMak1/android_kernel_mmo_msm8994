@@ -4,6 +4,26 @@
 
 menu "File systems"
 
+# Set by the opt-in ROM builds (make TALKMAN_ROM_FS=1). Unset: no effect.
+config TALKMAN_ROM_FS_ENV
+	string
+	option env="TALKMAN_ROM_FS"
+
+config TALKMAN_ROM_FS
+	bool
+	default y if TALKMAN_ROM_FS_ENV = "1"
+	select EROFS_FS
+	select EROFS_FS_XATTR
+	select EROFS_FS_SECURITY
+	select EROFS_FS_ZIP
+	select EROFS_FS_LEGACY_DELAYED_CACHE
+	select F2FS_FS
+	select F2FS_FS_XATTR
+	select F2FS_FS_SECURITY
+	help
+	  Built-in file systems for a ROM with a read-only LZ4 EROFS system
+	  and F2FS user data, without quota and encryption.
+
 # Use unaligned word dcache accesses
 config DCACHE_WORD_ACCESS
        bool
