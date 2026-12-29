@@ -1561,6 +1561,18 @@ config TALKMAN_MEMBARRIER_EXECUTION
 	  is a prerequisite only; no userspace syscall or feature
 	  capability is exposed.
 
+config TALKMAN_MEMBARRIER_ABI
+	bool "Experimental Talkman private membarrier syscall"
+	depends on ARM64 && SMP && MMU && TALKMAN_MEMBARRIER_EXECUTION
+	default n
+	help
+	  Expose the private expedited and private expedited sync-core
+	  registration and execution commands on ARM64 and AArch32
+	  compatibility tasks. QUERY reports only these commands.
+	  Global, RSEQ and other commands are not implemented here.
+	  Leave this disabled until the selected native userspace and
+	  kernel have been qualified.
+
 config EPOLL_PWAIT2
 	bool "Optional time64 epoll_pwait2() support (ARM64)"
 	depends on ARM64 && EPOLL
