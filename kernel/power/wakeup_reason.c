@@ -48,15 +48,17 @@ static ssize_t last_resume_reason_show(struct kobject *kobj, struct kobj_attribu
 	struct irq_desc *desc;
 	spin_lock(&resume_reason_lock);
 	if (suspend_abort) {
-		buf_offset = sprintf(buf, "Abort: %s", abort_reason);
+		buf_offset = scnprintf(buf, PAGE_SIZE, "Abort: %s", abort_reason);
 	} else {
 		for (irq_no = 0; irq_no < irqcount; irq_no++) {
 			desc = irq_to_desc(irq_list[irq_no]);
 			if (desc && desc->action && desc->action->name)
-				buf_offset += sprintf(buf + buf_offset, "%d %s\n",
+				buf_offset += scnprintf(buf + buf_offset,
+						PAGE_SIZE - buf_offset, "%d %.95s\n",
 						irq_list[irq_no], desc->action->name);
 			else
-				buf_offset += sprintf(buf + buf_offset, "%d\n",
+				buf_offset += scnprintf(buf + buf_offset,
+						PAGE_SIZE - buf_offset, "%d\n",
 						irq_list[irq_no]);
 		}
 	}
