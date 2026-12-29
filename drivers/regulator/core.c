@@ -1815,6 +1815,13 @@ static bool talkman_l14_off;
 module_param(talkman_l14_off, bool, 0600);
 static bool talkman_l17_off;
 
+/* The device trees in dts/mmo/compat/ (the ones that boot) say qcom,talkman. */
+static bool talkman_board(void)
+{
+	return of_machine_is_compatible("mmo,talkman") ||
+	       of_machine_is_compatible("qcom,talkman");
+}
+
 static void talkman_drop_floor(struct regulator_dev *rdev)
 {
 	struct regulator *reg;
@@ -1826,7 +1833,7 @@ static void talkman_drop_floor(struct regulator_dev *rdev)
 	if (!rdev->constraints || !rdev->constraints->always_on ||
 	    rdev->use_count > 1 || rdev->supply || rdev->deferred_disables ||
 	    !_regulator_can_change_status(rdev) || !rdev->desc->ops->disable ||
-	    !rdev->desc->ops->enable || !of_machine_is_compatible("mmo,talkman"))
+	    !rdev->desc->ops->enable || !talkman_board())
 		return;
 
 	if (ACCESS_ONCE(talkman_l22_off) &&
@@ -1883,7 +1890,7 @@ static int talkman_l17_set(const char *val, const struct kernel_param *kp)
 
 	ret = param_set_bool(val, kp);
 	if (ret || talkman_l17_off == prev ||
-	    !of_machine_is_compatible("mmo,talkman"))
+	    !talkman_board())
 		return ret;
 
 	mutex_lock(&regulator_list_mutex);
