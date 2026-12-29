@@ -229,6 +229,7 @@ struct policydb {
 	int mls_enabled;
 	int android_netlink_route;
 	int android_netlink_getneigh;
+	unsigned int avtab_android_m_compat; /* xperm wire format for this policy */
 
 	/* symbol tables */
 	struct symtab symtab[SYM_NUM];

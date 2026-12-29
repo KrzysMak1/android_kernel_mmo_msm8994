@@ -350,14 +350,12 @@ void avtab_hash_eval(struct avtab *h, char *tag)
 #define avtab_xperms_to_optype(x) (x << AVTAB_XPERMS_OPTYPE)
 #define avtab_optype_to_xperms(x) (x >> AVTAB_XPERMS_OPTYPE)
 
-static unsigned int avtab_android_m_compat;
-
-static void avtab_android_m_compat_set(void)
+static void avtab_android_m_compat_set(struct policydb *p)
 {
-	if (!avtab_android_m_compat) {
+	if (!p->avtab_android_m_compat) {
 		pr_info("SELinux:  Android master kernel running Android"
 				" M policy in compatibility mode.\n");
-		avtab_android_m_compat = 1;
+		p->avtab_android_m_compat = 1;
 	}
 }
 
@@ -480,7 +478,7 @@ int avtab_read_item(struct avtab *a, void *fp, struct policydb *pol,
 			(vers == POLICYDB_VERSION_XPERMS_IOCTL)) {
 		key.specified = avtab_optype_to_xperms(key.specified);
 		android_m_compat_optype = 1;
-		avtab_android_m_compat_set();
+		avtab_android_m_compat_set(pol);
 	}
 
 	if (!policydb_type_isvalid(pol, key.source_type) ||
@@ -513,7 +511,7 @@ int avtab_read_item(struct avtab *a, void *fp, struct policydb *pol,
 			printk(KERN_ERR "SELinux: avtab: truncated entry\n");
 			return rc;
 		}
-		if (avtab_android_m_compat ||
+		if (pol->avtab_android_m_compat ||
 			    ((xperms.specified != AVTAB_XPERMS_IOCTLFUNCTION) &&
 			    (xperms.specified != AVTAB_XPERMS_IOCTLDRIVER) &&
 			    (xperms.specified != AVTAB_XPERMS_NLMSG) &&
@@ -523,7 +521,7 @@ int avtab_read_item(struct avtab *a, void *fp, struct policydb *pol,
 				xperms.specified = AVTAB_XPERMS_IOCTLDRIVER;
 			else
 				xperms.specified = AVTAB_XPERMS_IOCTLFUNCTION;
-			avtab_android_m_compat_set();
+			avtab_android_m_compat_set(pol);
 		} else {
 			rc = next_entry(&xperms.driver, fp, sizeof(u8));
 			if (rc) {
@@ -615,7 +613,7 @@ int avtab_write_item(struct policydb *p, struct avtab_node *cur, void *fp)
 	buf16[0] = cpu_to_le16(cur->key.source_type);
 	buf16[1] = cpu_to_le16(cur->key.target_type);
 	buf16[2] = cpu_to_le16(cur->key.target_class);
-	if (avtab_android_m_compat && (cur->key.specified & AVTAB_XPERMS) &&
+	if (p->avtab_android_m_compat && (cur->key.specified & AVTAB_XPERMS) &&
 		    (cur->datum.u.xperms->specified == AVTAB_XPERMS_IOCTLDRIVER))
 		buf16[3] = cpu_to_le16(avtab_xperms_to_optype(cur->key.specified));
 	else
@@ -625,7 +623,7 @@ int avtab_write_item(struct policydb *p, struct avtab_node *cur, void *fp)
 		return rc;
 
 	if (cur->key.specified & AVTAB_XPERMS) {
-		if (avtab_android_m_compat == 0) {
+		if (p->avtab_android_m_compat == 0) {
 			rc = put_entry(&cur->datum.u.xperms->specified,
 					sizeof(u8), 1, fp);
 			if (rc)
