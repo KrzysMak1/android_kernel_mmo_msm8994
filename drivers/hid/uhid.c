@@ -189,6 +189,18 @@ static int uhid_hid_get_raw(struct hid_device *hid, unsigned char rnum,
 	}
 
 	spin_lock_irqsave(&uhid->qlock, flags);
+#ifdef CONFIG_TALKMAN_UHID_CREATE2_INPUT2
+	/*
+	 * A synchronous request needs an actual queue slot. Unlike a
+	 * notification, it must not start a reply wait after being dropped.
+	 */
+	if ((uhid->head + 1) % UHID_BUFSIZE == uhid->tail) {
+		spin_unlock_irqrestore(&uhid->qlock, flags);
+		kfree(ev);
+		ret = -EIO;
+		goto unlock;
+	}
+#endif
 	ev->type = UHID_FEATURE;
 	ev->u.feature.id = atomic_inc_return(&uhid->report_id);
 	ev->u.feature.rnum = rnum;
