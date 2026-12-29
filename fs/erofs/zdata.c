@@ -1197,8 +1197,11 @@ repeat:
 	map->m_la = offset + cur;
 	map->m_llen = 0;
 	err = z_erofs_map_blocks_iter(inode, map, 0);
-	if (err)
+	if (err) {
+		/* the next page must not reuse a half resolved extent */
+		map->m_llen = 0;
 		goto err_out;
+	}
 
 restart_now:
 	if (!(map->m_flags & EROFS_MAP_MAPPED))
