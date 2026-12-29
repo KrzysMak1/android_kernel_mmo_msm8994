@@ -404,6 +404,11 @@ static void __change_pid(struct task_struct *task, enum pid_type type,
 	hlist_del_rcu(&link->node);
 	link->pid = new;
 
+	/* de_thread can temporarily attach two tasks to the leader PID. */
+	if (type == PIDTYPE_PID && pid != &init_struct_pid &&
+	    hlist_empty(&pid->tasks[PIDTYPE_PID]))
+		wake_up_all(&pid->wait_pidfd);
+
 	for (tmp = PIDTYPE_MAX; --tmp >= 0; )
 		if (!hlist_empty(&pid->tasks[tmp]))
 			return;
