@@ -33,6 +33,16 @@
 
 DEFINE_LED_TRIGGER(bl_led_trigger);
 
+/*
+ * Order of the commands that leave Glance. 0: device tree (as before).
+ * 1: Idle off before Normal mode, like Windows (oempanel.sys 0x423c82), no wait.
+ * 2: the same with the display off around it. Windows also hides the change
+ * (0x4230aa, 0x423bd8). NOT 1:1 with Windows: it redraws before 0x29.
+ */
+static int lp_exit_order;
+module_param(lp_exit_order, int, 0644);
+MODULE_PARM_DESC(lp_exit_order, "Glance exit: 0 device tree, 1 Windows order, 2 with display off");
+
 static bool lp_mode_enable;
 module_param(lp_mode_enable, bool, 0644);
 MODULE_PARM_DESC(lp_mode_enable,
@@ -725,6 +735,32 @@ end:
 	return 0;
 }
 
+static char lp_exit_off[2] = {0x28, 0x00};	/* DTYPE_DCS_WRITE */
+static char lp_exit_idle[2] = {0x38, 0x00};	/* DTYPE_DCS_WRITE */
+static char lp_exit_normal[2] = {0x13, 0x00};	/* DTYPE_DCS_WRITE */
+static char lp_exit_ctrl[2] = {0x53, 0x20};	/* DTYPE_DCS_WRITE1 */
+static char lp_exit_on[2] = {0x29, 0x00};	/* DTYPE_DCS_WRITE */
+static struct dsi_cmd_desc lp_exit_descs[] = {
+	{ {DTYPE_DCS_WRITE, 1, 0, 0, 0, sizeof(lp_exit_off)}, lp_exit_off },
+	{ {DTYPE_DCS_WRITE, 1, 0, 0, 0, sizeof(lp_exit_idle)}, lp_exit_idle },
+	{ {DTYPE_DCS_WRITE, 1, 0, 0, 0, sizeof(lp_exit_normal)}, lp_exit_normal },
+	{ {DTYPE_DCS_WRITE1, 1, 0, 0, 0, sizeof(lp_exit_ctrl)}, lp_exit_ctrl },
+	{ {DTYPE_DCS_WRITE, 1, 0, 0, 0, sizeof(lp_exit_on)}, lp_exit_on },
+};
+static struct dsi_panel_cmds lp_exit_win = {
+	.cmds = lp_exit_descs + 1, .cmd_cnt = 3, .link_state = DSI_HS_MODE };
+static struct dsi_panel_cmds lp_exit_dark = {
+	.cmds = lp_exit_descs, .cmd_cnt = 5, .link_state = DSI_HS_MODE };
+
+static struct dsi_panel_cmds *mdss_dsi_panel_lp_exit_cmds(
+		struct mdss_dsi_ctrl_pdata *ctrl)
+{
+	int order = ACCESS_ONCE(lp_exit_order);
+
+	return order == 1 ? &lp_exit_win : order == 2 ? &lp_exit_dark :
+		&ctrl->lp_off_cmds;
+}
+
 static bool mdss_dsi_panel_lp_cmds_valid(struct mdss_dsi_ctrl_pdata *ctrl)
 {
 	if (!ctrl)
@@ -807,7 +843,7 @@ static int mdss_dsi_panel_low_power_config(struct mdss_panel_data *pdata,
 			ctrl->lp_cmds_sent = false;
 			if (ctrl->lp_off_cmds.cmd_cnt) {
 				rc = mdss_dsi_panel_cmds_send_ret(ctrl,
-					&ctrl->lp_off_cmds, CMD_REQ_COMMIT);
+					mdss_dsi_panel_lp_exit_cmds(ctrl), CMD_REQ_COMMIT);
 				if (rc) {
 					struct mdss_dsi_ctrl_pdata *sctrl;
 
