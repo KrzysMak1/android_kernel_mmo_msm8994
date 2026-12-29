@@ -25,6 +25,7 @@
 #include <linux/syscalls.h>
 #include <linux/compat.h>
 #include <linux/rcupdate.h>
+#include <linux/capability.h>
 
 struct timerfd_ctx {
 	union {
@@ -334,6 +335,11 @@ SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
 	     clockid != CLOCK_POWEROFF_ALARM))
 		return -EINVAL;
 
+	if ((clockid == CLOCK_REALTIME_ALARM ||
+	     clockid == CLOCK_BOOTTIME_ALARM) &&
+	    !capable(CAP_WAKE_ALARM))
+		return -EPERM;
+
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
 		return -ENOMEM;
@@ -376,6 +382,14 @@ static int do_timerfd_settime(int ufd, int flags,
 	if (ret)
 		return ret;
 	ctx = f.file->private_data;
+
+	/* Standard alarm clocks only; isalarm() also covers vendor poweroff. */
+	if ((ctx->clockid == CLOCK_REALTIME_ALARM ||
+	     ctx->clockid == CLOCK_BOOTTIME_ALARM) &&
+	    !capable(CAP_WAKE_ALARM)) {
+		fdput(f);
+		return -EPERM;
+	}
 
 	timerfd_setup_cancel(ctx, flags);
 
