@@ -534,6 +534,12 @@ static int z_erofs_get_extent_compressedlen(struct z_erofs_maprecorder *m,
 	if (m->compressedlcs)
 		goto out;
 
+	/* an extent head in the last lcluster spans a single block */
+	if ((erofs_off_t)lcn << lclusterbits >= m->inode->i_size) {
+		m->compressedlcs = 1;
+		goto out;
+	}
+
 	err = z_erofs_load_cluster_from_disk(m, lcn);
 	if (err)
 		return err;
