@@ -43,16 +43,19 @@ static struct class *hidraw_class;
 static struct hidraw *hidraw_table[HIDRAW_MAX_DEVICES];
 static DEFINE_MUTEX(minors_lock);
 
-/* The producer publishes and reuses ring slots under list_lock. */
-static bool hidraw_report_pending(struct hidraw_list *list)
+/* Snapshot ring availability and disconnect state under their common lock. */
+static unsigned int hidraw_read_status(struct hidraw_list *list)
 {
 	unsigned long flags;
-	bool pending;
+	unsigned int status = 0;
 
 	spin_lock_irqsave(&list->hidraw->list_lock, flags);
-	pending = list->head != list->tail;
+	if (list->head != list->tail)
+		status = POLLIN | POLLRDNORM;
+	else if (!list->hidraw->exist)
+		status = POLLERR | POLLHUP;
 	spin_unlock_irqrestore(&list->hidraw->list_lock, flags);
-	return pending;
+	return status;
 }
 
 static ssize_t hidraw_read(struct file *file, char __user *buffer, size_t count, loff_t *ppos)
@@ -66,16 +69,18 @@ static ssize_t hidraw_read(struct file *file, char __user *buffer, size_t count,
 	mutex_lock(&list->read_mutex);
 
 	while (ret == 0) {
-		if (!hidraw_report_pending(list)) {
+		if (!(hidraw_read_status(list) & POLLIN)) {
+			unsigned int status;
+
 			add_wait_queue(&list->hidraw->wait, &wait);
 			set_current_state(TASK_INTERRUPTIBLE);
 
-			while (!hidraw_report_pending(list)) {
+			while (!((status = hidraw_read_status(list)) & POLLIN)) {
 				if (signal_pending(current)) {
 					ret = -ERESTARTSYS;
 					break;
 				}
-				if (!list->hidraw->exist) {
+				if (status & POLLHUP) {
 					ret = -EIO;
 					break;
 				}
@@ -289,11 +294,7 @@ static unsigned int hidraw_poll(struct file *file, poll_table *wait)
 	struct hidraw_list *list = file->private_data;
 
 	poll_wait(file, &list->hidraw->wait, wait);
-	if (hidraw_report_pending(list))
-		return POLLIN | POLLRDNORM;
-	if (!list->hidraw->exist)
-		return POLLERR | POLLHUP;
-	return 0;
+	return hidraw_read_status(list);
 }
 
 static int hidraw_open(struct inode *inode, struct file *file)
@@ -357,7 +358,11 @@ static int hidraw_fasync(int fd, struct file *file, int on)
 static void drop_ref(struct hidraw *hidraw, int exists_bit)
 {
 	if (exists_bit) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&hidraw->list_lock, flags);
 		hidraw->exist = 0;
+		spin_unlock_irqrestore(&hidraw->list_lock, flags);
 		if (hidraw->open) {
 			hid_hw_close(hidraw->hid);
 			wake_up_interruptible(&hidraw->wait);
