@@ -2039,15 +2039,55 @@ int dquot_transfer(struct inode *inode, struct iattr *iattr)
 EXPORT_SYMBOL(dquot_transfer);
 
 /*
+ * Write all dirty dquots on behalf of a filesystem which currently excludes
+ * every other writer of its quota files, that is, no ->write_dquot,
+ * ->acquire_dquot, ->release_dquot or ->write_info can run.  Neither
+ * dqonoff_mutex nor dqio_mutex is taken: the caller may hold the lock which
+ * blocks all of its transactions.  Active dquots cannot go away, as dropping
+ * the last reference needs ->release_dquot.
+ */
+int dquot_writeback_exclusive(struct super_block *sb)
+{
+	struct quota_info *dqopt = sb_dqopt(sb);
+	struct dquot *dquot;
+	int cnt, err, ret = 0;
+
+	for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+		if (!sb_has_quota_active(sb, cnt))
+			continue;
+		spin_lock(&dq_list_lock);
+		while (!list_empty(&dqopt->info[cnt].dqi_dirty_list)) {
+			dquot = list_first_entry(&dqopt->info[cnt].dqi_dirty_list,
+						 struct dquot, dq_dirty);
+			clear_dquot_dirty(dquot);
+			if (!test_bit(DQ_ACTIVE_B, &dquot->dq_flags))
+				continue;
+			spin_unlock(&dq_list_lock);
+			err = dqopt->ops[cnt]->commit_dqblk(dquot);
+			if (!ret && err < 0)
+				ret = err;
+			spin_lock(&dq_list_lock);
+		}
+		spin_unlock(&dq_list_lock);
+		if (info_dirty(&dqopt->info[cnt])) {
+			err = dqopt->ops[cnt]->write_file_info(sb, cnt);
+			if (!ret && err < 0)
+				ret = err;
+		}
+	}
+	return ret;
+}
+EXPORT_SYMBOL(dquot_writeback_exclusive);
+
+/*
  * Checked ownership transfer for callers that initialized the inode's dquots
  * successfully and preserve the inode and quota-state lifetime.
  */
-int dquot_transfer_checked(struct inode *inode, struct iattr *iattr)
+int dquot_transfer_get_checked(struct inode *inode, struct iattr *iattr,
+			       struct dquot **transfer_to)
 {
-	struct dquot *transfer_to[MAXQUOTAS] = {};
 	struct dquot *dquot;
 	struct super_block *sb = inode->i_sb;
-	int ret;
 
 	if (!dquot_active(inode))
 		return 0;
@@ -2055,10 +2095,8 @@ int dquot_transfer_checked(struct inode *inode, struct iattr *iattr)
 	if (iattr->ia_valid & ATTR_UID && !uid_eq(iattr->ia_uid, inode->i_uid)) {
 		dquot = dqget_checked(sb, make_kqid_uid(iattr->ia_uid));
 		if (IS_ERR(dquot)) {
-			if (PTR_ERR(dquot) != -ESRCH) {
-				ret = PTR_ERR(dquot);
-				goto out_put;
-			}
+			if (PTR_ERR(dquot) != -ESRCH)
+				return PTR_ERR(dquot);
 			dquot = NULL;
 		}
 		transfer_to[USRQUOTA] = dquot;
@@ -2067,15 +2105,30 @@ int dquot_transfer_checked(struct inode *inode, struct iattr *iattr)
 		dquot = dqget_checked(sb, make_kqid_gid(iattr->ia_gid));
 		if (IS_ERR(dquot)) {
 			if (PTR_ERR(dquot) != -ESRCH) {
-				ret = PTR_ERR(dquot);
-				goto out_put;
+				dqput(transfer_to[USRQUOTA]);
+				transfer_to[USRQUOTA] = NULL;
+				return PTR_ERR(dquot);
 			}
 			dquot = NULL;
 		}
 		transfer_to[GRPQUOTA] = dquot;
 	}
+	return 0;
+}
+EXPORT_SYMBOL(dquot_transfer_get_checked);
+
+int dquot_transfer_checked(struct inode *inode, struct iattr *iattr)
+{
+	struct dquot *transfer_to[MAXQUOTAS] = {};
+	int ret;
+
+	if (!dquot_active(inode))
+		return 0;
+
+	ret = dquot_transfer_get_checked(inode, iattr, transfer_to);
+	if (ret)
+		return ret;
 	ret = __dquot_transfer(inode, transfer_to);
-out_put:
 	dqput_all(transfer_to);
 	return ret;
 }
