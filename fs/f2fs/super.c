@@ -2374,6 +2374,9 @@ try_onemore:
 
 	sb->s_op = &f2fs_sops;
 	sb->s_cop = &f2fs_cryptops;
+#ifdef CONFIG_F2FS_FS_VERITY
+	sb->s_vop = &f2fs_verityops;
+#endif
 	sb->s_xattr = f2fs_xattr_handlers;
 	sb->s_export_op = &f2fs_export_ops;
 	sb->s_magic = F2FS_SUPER_MAGIC;
@@ -2736,6 +2739,9 @@ static int __init init_f2fs_fs(void)
 	err = f2fs_register_sysfs();
 	if (err)
 		goto free_extent_cache;
+	err = f2fs_init_verity();
+	if (err)
+		goto free_sysfs_root;
 
 	register_shrinker(&f2fs_shrinker_info);
 
@@ -2751,6 +2757,8 @@ free_filesystem:
 	unregister_filesystem(&f2fs_fs_type);
 free_shrinker:
 	unregister_shrinker(&f2fs_shrinker_info);
+	f2fs_exit_verity();
+free_sysfs_root:
 	f2fs_unregister_sysfs();
 free_extent_cache:
 	destroy_extent_cache();
@@ -2773,6 +2781,7 @@ static void __exit exit_f2fs_fs(void)
 	f2fs_destroy_root_stats();
 	unregister_filesystem(&f2fs_fs_type);
 	unregister_shrinker(&f2fs_shrinker_info);
+	f2fs_exit_verity();
 	f2fs_unregister_sysfs();
 	destroy_extent_cache();
 	destroy_fsync_entry_cache();

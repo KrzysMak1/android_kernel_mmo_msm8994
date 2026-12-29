@@ -29,6 +29,7 @@
 #include <linux/fscrypt_notsupp.h>
 #endif
 #include <crypto/hash.h>
+#include <linux/fsverity.h>
 #include <linux/writeback.h>
 
 #ifdef CONFIG_F2FS_CHECK_FS
@@ -586,6 +587,8 @@ struct f2fs_map_blocks {
 #define FADVISE_ENCRYPT_BIT	0x04
 #define FADVISE_ENC_NAME_BIT	0x08
 #define FADVISE_KEEP_SIZE_BIT	0x10
+#define FADVISE_VERITY_BIT	0x40
+#define FADVISE_TRUNC_BIT	0x80
 
 #define file_is_cold(inode)	is_file(inode, FADVISE_COLD_BIT)
 #define file_wrong_pino(inode)	is_file(inode, FADVISE_LOST_PINO_BIT)
@@ -596,6 +599,11 @@ struct f2fs_map_blocks {
 #define file_is_encrypt(inode)	is_file(inode, FADVISE_ENCRYPT_BIT)
 #define file_set_encrypt(inode)	set_file(inode, FADVISE_ENCRYPT_BIT)
 #define file_clear_encrypt(inode) clear_file(inode, FADVISE_ENCRYPT_BIT)
+#define file_is_verity(inode)	is_file(inode, FADVISE_VERITY_BIT)
+#define file_set_verity(inode)	set_file(inode, FADVISE_VERITY_BIT)
+#define file_should_truncate(inode)	is_file(inode, FADVISE_TRUNC_BIT)
+#define file_need_truncate(inode)	set_file(inode, FADVISE_TRUNC_BIT)
+#define file_dont_truncate(inode)	clear_file(inode, FADVISE_TRUNC_BIT)
 #define file_enc_name(inode)	is_file(inode, FADVISE_ENC_NAME_BIT)
 #define file_set_enc_name(inode) set_file(inode, FADVISE_ENC_NAME_BIT)
 #define file_keep_isize(inode)	is_file(inode, FADVISE_KEEP_SIZE_BIT)
@@ -1983,6 +1991,7 @@ enum {
 	FI_DIRTY_FILE,		/* indicate regular/symlink has dirty pages */
 	FI_HOT_DATA,		/* indicate file is hot */
 	FI_QUOTA_FREED,		/* the inode was already uncharged */
+	FI_VERITY_IN_PROGRESS,	/* FS_IOC_ENABLE_VERITY is writing past EOF */
 };
 
 static inline void __mark_inode_dirty_flag(struct inode *inode,
@@ -2321,6 +2330,7 @@ static inline void f2fs_kvfree(void *ptr)
 int f2fs_sync_file(struct file *file, loff_t start, loff_t end, int datasync);
 void truncate_data_blocks(struct dnode_of_data *dn);
 int truncate_blocks(struct inode *inode, u64 from, bool lock);
+int f2fs_truncate_stale_blocks(struct inode *inode);
 int f2fs_truncate(struct inode *inode);
 int f2fs_getattr(struct vfsmount *mnt, struct dentry *dentry,
 			struct kstat *stat);
@@ -2407,6 +2417,20 @@ int f2fs_commit_super(struct f2fs_sb_info *sbi, bool recover);
 int f2fs_sync_fs(struct super_block *sb, int sync);
 extern __printf(3, 4)
 void f2fs_msg(struct super_block *sb, const char *level, const char *fmt, ...);
+extern const struct fsverity_operations f2fs_verityops;
+#ifdef CONFIG_F2FS_FS_VERITY
+int __init f2fs_init_verity(void);
+void f2fs_exit_verity(void);
+#else
+static inline int f2fs_init_verity(void)
+{
+	return 0;
+}
+
+static inline void f2fs_exit_verity(void)
+{
+}
+#endif
 int sanity_check_ckpt(struct f2fs_sb_info *sbi);
 #ifdef CONFIG_QUOTA
 int f2fs_quota_flush_for_cp(struct f2fs_sb_info *sbi);
@@ -2928,6 +2952,35 @@ static inline void f2fs_set_encrypted_inode(struct inode *inode)
 static inline bool f2fs_bio_encrypted(struct bio *bio)
 {
 	return bio->bi_private != NULL;
+}
+
+static inline int f2fs_sb_has_verity(struct super_block *sb)
+{
+	return F2FS_HAS_FEATURE(sb, F2FS_FEATURE_VERITY);
+}
+
+/* Marked as verity on disk, whether or not this kernel can check it */
+static inline bool f2fs_verity_file(struct inode *inode)
+{
+	return S_ISREG(inode->i_mode) && file_is_verity(inode) &&
+					f2fs_sb_has_verity(inode->i_sb);
+}
+
+static inline bool f2fs_verity_in_progress(struct inode *inode)
+{
+#ifdef CONFIG_F2FS_FS_VERITY
+	return is_inode_flag_set(inode, FI_VERITY_IN_PROGRESS);
+#else
+	return false;
+#endif
+}
+
+/* Contents must pass through decryption and/or verification when read */
+static inline bool f2fs_post_read_required(struct inode *inode)
+{
+	return S_ISREG(inode->i_mode) &&
+		(f2fs_encrypted_inode(inode) || f2fs_verity_file(inode) ||
+		 f2fs_verity_in_progress(inode));
 }
 
 static inline int f2fs_sb_has_crypto(struct super_block *sb)

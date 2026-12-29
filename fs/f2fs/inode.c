@@ -447,6 +447,9 @@ no_delete:
 	}
 out_clear:
 	fscrypt_put_encryption_info(inode, NULL);
+#ifdef CONFIG_F2FS_FS_VERITY
+	fsverity_cleanup_inode(inode);
+#endif
 	clear_inode(inode);
 }
 
