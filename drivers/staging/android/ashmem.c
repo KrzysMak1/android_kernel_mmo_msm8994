@@ -620,7 +620,7 @@ static int ashmem_pin_unpin(struct ashmem_area *asma, unsigned long cmd,
 			    void __user *p)
 {
 	struct ashmem_pin pin;
-	size_t pgstart, pgend;
+	size_t pgstart, pgend, size, len;
 	int ret = -EINVAL;
 
 	if (unlikely(copy_from_user(&pin, p, sizeof(pin))))
@@ -631,21 +631,43 @@ static int ashmem_pin_unpin(struct ashmem_area *asma, unsigned long cmd,
 	if (unlikely(!asma->file))
 		goto out_unlock;
 
+	if (asma->size > (size_t)-1 - (PAGE_SIZE - 1))
+		goto out_unlock;
+	size = PAGE_ALIGN(asma->size);
+	if (pin.offset > size)
+		goto out_unlock;
+
 	/* per custom, you can pass zero for len to mean "everything onward" */
-	if (!pin.len)
-		pin.len = PAGE_ALIGN(asma->size) - pin.offset;
+	len = pin.len ? pin.len : size - pin.offset;
 
-	if (unlikely((pin.offset | pin.len) & ~PAGE_MASK))
+	if (unlikely((pin.offset | len) & ~PAGE_MASK))
 		goto out_unlock;
 
-	if (unlikely(((__u32) -1) - pin.offset < pin.len))
+	/* Keep the existing 32-bit range limit without truncating len. */
+	if (unlikely(((__u32) -1) - pin.offset < len))
 		goto out_unlock;
 
-	if (unlikely(PAGE_ALIGN(asma->size) < pin.offset + pin.len))
+	if (unlikely(size < pin.offset + len))
 		goto out_unlock;
+
+	/* An empty interval at the end of the area contains no pages. */
+	if (!len) {
+		switch (cmd) {
+		case ASHMEM_PIN:
+			ret = ASHMEM_NOT_PURGED;
+			break;
+		case ASHMEM_UNPIN:
+			ret = 0;
+			break;
+		case ASHMEM_GET_PIN_STATUS:
+			ret = ASHMEM_IS_PINNED;
+			break;
+		}
+		goto out_unlock;
+	}
 
 	pgstart = pin.offset / PAGE_SIZE;
-	pgend = pgstart + (pin.len / PAGE_SIZE) - 1;
+	pgend = pgstart + (len / PAGE_SIZE) - 1;
 
 	switch (cmd) {
 	case ASHMEM_PIN:
