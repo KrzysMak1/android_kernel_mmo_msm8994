@@ -379,30 +379,56 @@ error:
 	return rc;
 }
 
-static char *cpio_replace_env(char *new_location)
+static int cpio_replace_env(char *new_location)
 {
 	char expanded[PATH_MAX + 1];
 	char env_var[PATH_MAX + 1];
-	char *start;
-	char *end;
+	char *start, *end;
+	const char *value;
+	size_t prefix, name_len, value_len, suffix;
+	unsigned int expansions = 0;
 
-	for (start = NULL; (start = strstr(new_location, "${")); ) {
-		end = strchr(start, '}');
-		if (start < end) {
-			*env_var = *expanded = '\0';
-			strncat(env_var, start + 2, end - start - 2);
-			strncat(expanded, new_location, start - new_location);
-			strncat(expanded, getenv(env_var),
-				PATH_MAX - strlen(expanded));
-			strncat(expanded, end + 1,
-				PATH_MAX - strlen(expanded));
-			strncpy(new_location, expanded, PATH_MAX);
-			new_location[PATH_MAX] = 0;
-		} else
-			break;
+	while ((start = strstr(new_location, "${")) &&
+	       (end = strchr(start + 2, '}'))) {
+		/* Bound rescanning even for indirect or growing cycles. */
+		if (expansions++ >= PATH_MAX) {
+			fprintf(stderr,
+				"Too many environment expansions in file location\n");
+			return -1;
+		}
+
+		prefix = start - new_location;
+		name_len = end - (start + 2);
+		memcpy(env_var, start + 2, name_len);
+		env_var[name_len] = '\0';
+		value = getenv(env_var);
+		if (!value) {
+			fprintf(stderr,
+				"Undefined environment variable '%s' in file location\n",
+				env_var);
+			return -1;
+		}
+
+		value_len = strlen(value);
+		suffix = strlen(end + 1);
+		if (suffix > PATH_MAX - prefix ||
+		    value_len > PATH_MAX - prefix - suffix) {
+			fprintf(stderr, "Expanded file location exceeds PATH_MAX\n");
+			return -1;
+		}
+
+		memcpy(expanded, new_location, prefix);
+		memcpy(expanded + prefix, value, value_len);
+		memcpy(expanded + prefix + value_len, end + 1, suffix + 1);
+		if (!strcmp(new_location, expanded)) {
+			fprintf(stderr,
+				"Environment expansion made no progress in file location\n");
+			return -1;
+		}
+		memcpy(new_location, expanded, prefix + value_len + suffix + 1);
 	}
 
-	return new_location;
+	return 0;
 }
 
 static int cpio_mkfile_line(const char *line)
@@ -450,8 +476,9 @@ static int cpio_mkfile_line(const char *line)
 	} else {
 		dname = name;
 	}
-	rc = cpio_mkfile(dname, cpio_replace_env(location),
-	                 mode, uid, gid, nlinks);
+	if (cpio_replace_env(location))
+		goto fail;
+	rc = cpio_mkfile(dname, location, mode, uid, gid, nlinks);
  fail:
 	if (dname_len) free(dname);
 	return rc;
