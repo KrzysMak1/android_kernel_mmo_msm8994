@@ -604,6 +604,34 @@ static int uhid_char_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
+#ifdef CONFIG_TALKMAN_UHID_CREATE2_INPUT2
+/* qlock publishes queue slots; devlock reserves the reader's tail. */
+static bool uhid_queue_pending(struct uhid_device *uhid)
+{
+	unsigned long flags;
+	bool pending;
+
+	spin_lock_irqsave(&uhid->qlock, flags);
+	pending = uhid->head != uhid->tail;
+	spin_unlock_irqrestore(&uhid->qlock, flags);
+	return pending;
+}
+
+static struct uhid_event *uhid_queue_peek(struct uhid_device *uhid)
+{
+	unsigned long flags;
+	struct uhid_event *ev = NULL;
+
+	spin_lock_irqsave(&uhid->qlock, flags);
+	if (uhid->head != uhid->tail)
+		ev = uhid->outq[uhid->tail];
+	spin_unlock_irqrestore(&uhid->qlock, flags);
+	return ev;
+}
+#else
+#define uhid_queue_pending(uhid) ((uhid)->head != (uhid)->tail)
+#endif
+
 static ssize_t uhid_char_read(struct file *file, char __user *buffer,
 				size_t count, loff_t *ppos)
 {
@@ -611,6 +639,9 @@ static ssize_t uhid_char_read(struct file *file, char __user *buffer,
 	int ret;
 	unsigned long flags;
 	size_t len;
+#ifdef CONFIG_TALKMAN_UHID_CREATE2_INPUT2
+	struct uhid_event *ev;
+#endif
 
 	/* they need at least the "type" member of uhid_event */
 	if (count < sizeof(__u32))
@@ -618,11 +649,11 @@ static ssize_t uhid_char_read(struct file *file, char __user *buffer,
 
 try_again:
 	if (file->f_flags & O_NONBLOCK) {
-		if (uhid->head == uhid->tail)
+		if (!uhid_queue_pending(uhid))
 			return -EAGAIN;
 	} else {
 		ret = wait_event_interruptible(uhid->waitq,
-						uhid->head != uhid->tail);
+						uhid_queue_pending(uhid));
 		if (ret)
 			return ret;
 	}
@@ -631,12 +662,29 @@ try_again:
 	if (ret)
 		return ret;
 
-	if (uhid->head == uhid->tail) {
+#ifdef CONFIG_TALKMAN_UHID_CREATE2_INPUT2
+	ev = uhid_queue_peek(uhid);
+	if (!ev) {
+#else
+	if (!uhid_queue_pending(uhid)) {
+#endif
 		mutex_unlock(&uhid->devlock);
 		goto try_again;
 	} else {
 		/* No new kernel-to-userspace event types are added here. */
 		len = min(count, UHID_LEGACY_EVENT_SIZE);
+#ifdef CONFIG_TALKMAN_UHID_CREATE2_INPUT2
+		/* devlock owns the tail until copy succeeds; producer cannot reuse it. */
+		if (copy_to_user(buffer, ev, len)) {
+			ret = -EFAULT;
+		} else {
+			spin_lock_irqsave(&uhid->qlock, flags);
+			uhid->outq[uhid->tail] = NULL;
+			uhid->tail = (uhid->tail + 1) % UHID_BUFSIZE;
+			spin_unlock_irqrestore(&uhid->qlock, flags);
+			kfree(ev);
+		}
+#else
 		if (copy_to_user(buffer, uhid->outq[uhid->tail], len)) {
 			ret = -EFAULT;
 		} else {
@@ -647,6 +695,7 @@ try_again:
 			uhid->tail = (uhid->tail + 1) % UHID_BUFSIZE;
 			spin_unlock_irqrestore(&uhid->qlock, flags);
 		}
+#endif
 	}
 
 	mutex_unlock(&uhid->devlock);
@@ -728,7 +777,7 @@ static unsigned int uhid_char_poll(struct file *file, poll_table *wait)
 
 	poll_wait(file, &uhid->waitq, wait);
 
-	if (uhid->head != uhid->tail)
+	if (uhid_queue_pending(uhid))
 		return POLLIN | POLLRDNORM;
 
 	return 0;
