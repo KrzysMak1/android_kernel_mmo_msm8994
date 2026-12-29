@@ -759,6 +759,109 @@ const struct file_operations proc_tid_smaps_operations = {
 	.release	= seq_release_private,
 };
 
+/*
+ * Aggregate the same page-walk counters as smaps, with a single seq record.
+ * Resolve the task and check access at each show, as m_start() does.
+ */
+static int show_smaps_rollup(struct seq_file *m, void *v)
+{
+	struct inode *inode = m->private;
+	struct task_struct *task;
+	struct mm_struct *mm;
+	struct vm_area_struct *vma;
+	struct mem_size_stats mss = { 0 };
+	struct mm_walk smaps_walk = {
+		.pmd_entry = smaps_pte_range,
+		.private = &mss,
+	};
+	unsigned long start = 0, end = 0;
+	u64 pss_locked = 0;
+	int ret = 0;
+
+	task = get_proc_task(inode);
+	if (!task)
+		return -ESRCH;
+	mm = mm_access(task, PTRACE_MODE_READ_FSCREDS);
+	if (IS_ERR(mm)) {
+		ret = PTR_ERR(mm);
+		goto out_task;
+	}
+	if (!mm) {
+		ret = -ESRCH;
+		goto out_task;
+	}
+
+	down_read(&mm->mmap_sem);
+	smaps_walk.mm = mm;
+	if (mm->mmap)
+		start = mm->mmap->vm_start;
+	for (vma = mm->mmap; vma; vma = vma->vm_next) {
+		u64 pss_before = mss.pss;
+
+		mss.vma = vma;
+		if (!is_vm_hugetlb_page(vma)) {
+			ret = walk_page_range(vma->vm_start, vma->vm_end,
+					      &smaps_walk);
+			if (ret)
+				goto out_mm;
+		}
+		if (vma->vm_flags & VM_LOCKED)
+			pss_locked += mss.pss - pss_before;
+		end = vma->vm_end;
+		cond_resched();
+	}
+
+	seq_setwidth(m, 25 + sizeof(void *) * 6 - 1);
+	seq_printf(m, "%08lx-%08lx ---p 00000000 00:00 0 ",
+		   start, end);
+	seq_pad(m, ' ');
+	seq_puts(m, "[rollup]\n");
+	seq_printf(m,
+		   "Rss:            %8lu kB\n"
+		   "Pss:            %8lu kB\n"
+		   "Shared_Clean:   %8lu kB\n"
+		   "Shared_Dirty:   %8lu kB\n"
+		   "Private_Clean:  %8lu kB\n"
+		   "Private_Dirty:  %8lu kB\n"
+		   "Referenced:     %8lu kB\n"
+		   "Anonymous:      %8lu kB\n"
+		   "AnonHugePages:  %8lu kB\n"
+		   "Swap:           %8lu kB\n"
+		   "SwapPss:        %8lu kB\n"
+		   "Locked:         %8lu kB\n",
+		   mss.resident >> 10,
+		   (unsigned long)(mss.pss >> (10 + PSS_SHIFT)),
+		   mss.shared_clean >> 10,
+		   mss.shared_dirty >> 10,
+		   mss.private_clean >> 10,
+		   mss.private_dirty >> 10,
+		   mss.referenced >> 10,
+		   mss.anonymous >> 10,
+		   mss.anonymous_thp >> 10,
+		   mss.swap >> 10,
+		   (unsigned long)(mss.swap_pss >> (10 + PSS_SHIFT)),
+		   (unsigned long)(pss_locked >> (10 + PSS_SHIFT)));
+
+out_mm:
+	up_read(&mm->mmap_sem);
+	mmput(mm);
+out_task:
+	put_task_struct(task);
+	return ret;
+}
+
+static int smaps_rollup_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, show_smaps_rollup, inode);
+}
+
+const struct file_operations proc_pid_smaps_rollup_operations = {
+	.open		= smaps_rollup_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
 static int clear_refs_pte_range(pmd_t *pmd, unsigned long addr,
 				unsigned long end, struct mm_walk *walk)
 {
