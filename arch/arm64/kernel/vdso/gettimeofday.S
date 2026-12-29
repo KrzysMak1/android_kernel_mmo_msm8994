@@ -90,6 +90,7 @@ ENTRY(__kernel_clock_gettime)
 	.cfi_startproc
 	cmp	w0, #CLOCK_REALTIME
 	ccmp	w0, #CLOCK_MONOTONIC, #0x4, ne
+	ccmp	w0, #CLOCK_BOOTTIME, #0x4, ne
 	b.ne	2f
 
 	mov	x2, x30
@@ -105,12 +106,16 @@ ENTRY(__kernel_clock_gettime)
 
 	mov	x30, x2
 
-	cmp	w0, #CLOCK_MONOTONIC
-	b.ne	6f
+	cmp	w0, #CLOCK_REALTIME
+	b.eq	6f
 
-	/* Get wtm timespec. */
+	/* Select the normalized wall-to-monotonic or wall-to-boot offset. */
+	cmp	w0, #CLOCK_BOOTTIME
+	b.eq	9f
 	ldp	x13, x14, [vdso_data, #VDSO_WTM_CLK_SEC]
-
+	b	10f
+9:	ldp	x13, x14, [vdso_data, #VDSO_WTB_CLK_SEC]
+10:
 	/* Check the sequence counter. */
 	seqcnt_read w9
 	seqcnt_check w9, 1b

@@ -210,7 +210,7 @@ struct vm_area_struct *get_gate_vma(struct mm_struct *mm)
  */
 void update_vsyscall(struct timekeeper *tk)
 {
-	struct timespec xtime_coarse;
+	struct timespec xtime_coarse, wtb;
 	u32 use_syscall = strcmp(tk->tkr.clock->name, "arch_sys_counter");
 
 	++vdso_data->tb_seq_count;
@@ -222,6 +222,9 @@ void update_vsyscall(struct timekeeper *tk)
 	vdso_data->xtime_coarse_nsec		= xtime_coarse.tv_nsec;
 	vdso_data->wtm_clock_sec		= tk->wall_to_monotonic.tv_sec;
 	vdso_data->wtm_clock_nsec		= tk->wall_to_monotonic.tv_nsec;
+	wtb = timespec_add(tk->wall_to_monotonic, tk->total_sleep_time);
+	vdso_data->wtb_clock_sec		= wtb.tv_sec;
+	vdso_data->wtb_clock_nsec		= wtb.tv_nsec;
 
 	if (!use_syscall) {
 		vdso_data->cs_cycle_last	= tk->tkr.cycle_last;
