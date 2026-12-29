@@ -386,13 +386,22 @@ static int avc_add_xperms_decision(struct avc_node *node,
 			struct extended_perms_decision *src)
 {
 	struct avc_xperms_decision_node *dest_xpd;
+	struct avc_xperms_node *xp_node = node->ae.xp_node;
 
-	node->ae.xp_node->xp.len++;
+	if (!xp_node || !xp_node->xp.len || !src)
+		return -EINVAL;
+	/* Another miss may have published this key while we computed it. */
+	if (avc_xperms_decision_lookup(src->driver, src->base_perm, xp_node))
+		return 0;
+	if (xp_node->xp.len == U16_MAX)
+		return -EOVERFLOW;
+
 	dest_xpd = avc_xperms_decision_alloc(src->used);
 	if (!dest_xpd)
 		return -ENOMEM;
 	avc_copy_xperms_decision(&dest_xpd->xpd, src);
-	list_add(&dest_xpd->xpd_list, &node->ae.xp_node->xpd_head);
+	list_add(&dest_xpd->xpd_list, &xp_node->xpd_head);
+	xp_node->xp.len++;
 	return 0;
 }
 
@@ -701,7 +710,7 @@ static struct avc_node *avc_insert(u32 ssid, u32 tsid, u16 tclass,
 		avc_node_populate(node, ssid, tsid, tclass, avd);
 		rc = avc_xperms_populate(node, xp_node);
 		if (rc) {
-			kmem_cache_free(avc_node_cachep, node);
+			avc_node_kill(node);
 			return NULL;
 		}
 		head = &avc_cache.slots[hvalue];
@@ -930,7 +939,11 @@ static int avc_update_node(u32 event, u32 perms, u8 driver, u8 base_perm,
 		node->ae.avd.auditdeny &= ~perms;
 		break;
 	case AVC_CALLBACK_ADD_XPERMS:
-		avc_add_xperms_decision(node, xpd);
+		rc = avc_add_xperms_decision(node, xpd);
+		if (rc) {
+			avc_node_kill(node);
+			goto out_unlock;
+		}
 		break;
 	}
 	avc_node_replace(node, orig);
