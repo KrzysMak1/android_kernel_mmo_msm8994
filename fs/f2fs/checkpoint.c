@@ -1127,6 +1127,14 @@ static void update_ckpt_flags(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 		else
 			__clear_ckpt_flags(ckpt, CP_QUOTA_NEED_FSCK_FLAG);
 	}
+#else
+	/*
+	 * This kernel does not keep the quota files up to date.  It may still
+	 * write such a volume (e.g. a recovery system), so say that fsck has
+	 * to rebuild them.
+	 */
+	if (f2fs_sb_has_quota_ino(sbi->sb))
+		__set_ckpt_flags(ckpt, CP_QUOTA_NEED_FSCK_FLAG);
 #endif
 
 	/* set this flag to activate crc|cp_ver for recovery */
