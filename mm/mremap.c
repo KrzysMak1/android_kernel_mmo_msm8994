@@ -407,6 +407,18 @@ static unsigned long mremap_to(unsigned long addr, unsigned long old_len,
 	if ((addr <= new_addr) && (addr+old_len) > new_addr)
 		goto out;
 
+	/*
+	 * move_vma() requires four free map slots.  Unmapping the
+	 * destination and shrinking the source can each add one VMA.
+	 * Reject map pressure before either unmap so this known failure
+	 * leaves both mappings untouched.  Move_vma's later check stays.
+	 *
+	 * Compare against the limit minus five rather than adding two
+	 * to the signed map_count; max_map_count has a minimum of zero.
+	 */
+	if (mm->map_count >= sysctl_max_map_count - 5)
+		return -ENOMEM;
+
 	ret = do_munmap(mm, new_addr, new_len);
 	if (ret)
 		goto out;
