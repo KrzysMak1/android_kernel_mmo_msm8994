@@ -63,10 +63,6 @@ static struct inode *f2fs_new_inode(struct inode *dir, umode_t mode)
 	if (err)
 		goto fail_drop;
 
-	err = dquot_alloc_inode(inode);
-	if (err)
-		goto fail_drop;
-
 	/* If the directory encrypted, then we should encrypt the inode. */
 	if (f2fs_encrypted_inode(dir) && f2fs_may_encrypt(inode))
 		f2fs_set_encrypted_inode(inode);
@@ -106,6 +102,20 @@ fail_drop:
 	unlock_new_inode(inode);
 	iput(inode);
 	return ERR_PTR(err);
+}
+
+/*
+ * Give up a new inode which could not be charged to its owner.  Nothing was
+ * written for it yet.  Call without f2fs_lock_op().
+ */
+static void f2fs_drop_uncharged_inode(struct inode *inode)
+{
+	dquot_drop(inode);
+	inode->i_flags |= S_NOQUOTA;
+	set_inode_flag(inode, FI_FREE_NID);
+	clear_nlink(inode);
+	unlock_new_inode(inode);
+	iput(inode);
 }
 
 static int is_multimedia_file(const unsigned char *s, const char *sub)
@@ -174,6 +184,9 @@ static int f2fs_create(struct inode *dir, struct dentry *dentry, umode_t mode,
 	ino = inode->i_ino;
 
 	f2fs_lock_op(sbi);
+	err = dquot_alloc_inode(inode);
+	if (err)
+		goto out_uncharged;
 	err = f2fs_add_link(dentry, inode);
 	if (err)
 		goto out;
@@ -191,6 +204,10 @@ static int f2fs_create(struct inode *dir, struct dentry *dentry, umode_t mode,
 	return 0;
 out:
 	handle_failed_inode(inode);
+	return err;
+out_uncharged:
+	f2fs_unlock_op(sbi);
+	f2fs_drop_uncharged_inode(inode);
 	return err;
 }
 
@@ -474,6 +491,9 @@ static int f2fs_symlink(struct inode *dir, struct dentry *dentry,
 	inode->i_mapping->a_ops = &f2fs_dblock_aops;
 
 	f2fs_lock_op(sbi);
+	err = dquot_alloc_inode(inode);
+	if (err)
+		goto out_uncharged;
 	err = f2fs_add_link(dentry, inode);
 	if (err)
 		goto out;
@@ -541,6 +561,10 @@ err_out:
 out:
 	handle_failed_inode(inode);
 	return err;
+out_uncharged:
+	f2fs_unlock_op(sbi);
+	f2fs_drop_uncharged_inode(inode);
+	return err;
 }
 
 static int f2fs_mkdir(struct inode *dir, struct dentry *dentry, umode_t mode)
@@ -564,6 +588,13 @@ static int f2fs_mkdir(struct inode *dir, struct dentry *dentry, umode_t mode)
 
 	set_inode_flag(inode, FI_INC_LINK);
 	f2fs_lock_op(sbi);
+	err = dquot_alloc_inode(inode);
+	if (err) {
+		f2fs_unlock_op(sbi);
+		clear_inode_flag(inode, FI_INC_LINK);
+		f2fs_drop_uncharged_inode(inode);
+		return err;
+	}
 	err = f2fs_add_link(dentry, inode);
 	if (err)
 		goto out_fail;
@@ -616,6 +647,12 @@ static int f2fs_mknod(struct inode *dir, struct dentry *dentry,
 	inode->i_op = &f2fs_special_inode_operations;
 
 	f2fs_lock_op(sbi);
+	err = dquot_alloc_inode(inode);
+	if (err) {
+		f2fs_unlock_op(sbi);
+		f2fs_drop_uncharged_inode(inode);
+		return err;
+	}
 	err = f2fs_add_link(dentry, inode);
 	if (err)
 		goto out;

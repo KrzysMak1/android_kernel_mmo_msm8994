@@ -714,6 +714,42 @@ static void __setattr_copy(struct inode *inode, const struct iattr *attr)
 #define __setattr_copy setattr_copy
 #endif
 
+/*
+ * Move the usage to the new owner and store that owner in one transaction, so
+ * that no checkpoint sees one without the other.  dquot references are taken
+ * and dropped outside of it, because that may write the quota files.
+ */
+static int f2fs_chown(struct inode *inode, struct iattr *attr)
+{
+#ifdef CONFIG_QUOTA
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	struct dquot *transfer_to[MAXQUOTAS] = {};
+	int type, err;
+
+	err = dquot_transfer_get_checked(inode, attr, transfer_to);
+	if (err)
+		return err;
+
+	f2fs_lock_op(sbi);
+	if (!IS_NOQUOTA(inode))
+		err = __dquot_transfer(inode, transfer_to);
+	if (!err) {
+		if (attr->ia_valid & ATTR_UID)
+			inode->i_uid = attr->ia_uid;
+		if (attr->ia_valid & ATTR_GID)
+			inode->i_gid = attr->ia_gid;
+		f2fs_mark_inode_dirty_sync(inode, true);
+	}
+	f2fs_unlock_op(sbi);
+
+	for (type = 0; type < MAXQUOTAS; type++)
+		dqput(transfer_to[type]);
+	return err;
+#else
+	return 0;
+#endif
+}
+
 int f2fs_setattr(struct dentry *dentry, struct iattr *attr)
 {
 	struct inode *inode = d_inode(dentry);
@@ -733,7 +769,7 @@ int f2fs_setattr(struct dentry *dentry, struct iattr *attr)
 		!uid_eq(attr->ia_uid, inode->i_uid)) ||
 		(attr->ia_valid & ATTR_GID &&
 		!gid_eq(attr->ia_gid, inode->i_gid))) {
-		err = f2fs_transfer_dquot(inode, attr);
+		err = f2fs_chown(inode, attr);
 		if (err)
 			return err;
 	}

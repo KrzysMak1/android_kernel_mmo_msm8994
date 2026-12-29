@@ -570,6 +570,8 @@ static void destroy_device_list(struct f2fs_sb_info *sbi)
 }
 
 static void f2fs_quota_off_umount(struct super_block *sb);
+static int f2fs_quota_remount_ro(struct super_block *sb);
+static void f2fs_quota_remount_rw(struct super_block *sb);
 static void f2fs_put_super(struct super_block *sb)
 {
 	struct f2fs_sb_info *sbi = F2FS_SB(sb);
@@ -894,13 +896,13 @@ static int f2fs_remount(struct super_block *sb, int *flags, char *data)
 	}
 
 	if (!f2fs_readonly(sb) && (*flags & MS_RDONLY)) {
-		err = dquot_suspend(sb, -1);
+		err = f2fs_quota_remount_ro(sb);
 		if (err < 0)
 			goto restore_opts;
 	} else {
 		/* dquot_resume needs RW */
 		sb->s_flags &= ~MS_RDONLY;
-		dquot_resume(sb, -1);
+		f2fs_quota_remount_rw(sb);
 	}
 
 	/* disallow enable/disable extent_cache dynamically */
@@ -1026,8 +1028,99 @@ repeat:
 	return len;
 }
 
-/* Write to quotafile */
-static ssize_t f2fs_quota_write(struct super_block *sb, int type,
+/*
+ * A page of a quota file, ready to be modified.  All writers of the quota
+ * files hold sbi->quota_sem for reading and never f2fs_lock_op(); it is only
+ * taken here, when a block has to be added.  The checkpoint writes quota files
+ * itself while it blocks f2fs_lock_op(), and excludes everybody else with
+ * quota_sem.
+ */
+static struct page *f2fs_quota_get_page(struct inode *inode, pgoff_t index)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	struct dnode_of_data dn;
+	struct page *page;
+	bool alloc = true;
+	int err;
+
+	set_new_dnode(&dn, inode, NULL, NULL, 0);
+	err = get_dnode_of_data(&dn, index, LOOKUP_NODE);
+	if (!err) {
+		alloc = dn.data_blkaddr == NULL_ADDR;
+		f2fs_put_dnode(&dn);
+	} else if (err != -ENOENT) {
+		return ERR_PTR(err);
+	}
+
+	if (sbi->quota_cp_task == current)
+		alloc = false;
+	if (alloc)
+		f2fs_lock_op(sbi);
+	page = get_new_data_page(inode, NULL, index, false);
+	if (alloc)
+		f2fs_unlock_op(sbi);
+	return page;
+}
+
+/* Write to a hidden quota file. */
+static ssize_t f2fs_quota_write_sys(struct super_block *sb, int type,
+				const char *data, size_t len, loff_t off)
+{
+	struct inode *inode = sb_dqopt(sb)->files[type];
+	int offset = off & (sb->s_blocksize - 1);
+	size_t towrite = len;
+	struct page *page;
+	char *kaddr;
+	int err = 0;
+	int tocopy;
+
+	while (towrite > 0) {
+		tocopy = min_t(unsigned long, sb->s_blocksize - offset,
+								towrite);
+retry:
+		page = f2fs_quota_get_page(inode, off >> PAGE_SHIFT);
+		if (IS_ERR(page)) {
+			err = PTR_ERR(page);
+			if (err == -ENOMEM) {
+				congestion_wait(BLK_RW_ASYNC, HZ/50);
+				goto retry;
+			}
+			break;
+		}
+		f2fs_wait_on_page_writeback(page, DATA, true);
+
+		kaddr = kmap_atomic(page);
+		memcpy(kaddr + offset, data, tocopy);
+		kunmap_atomic(kaddr);
+		flush_dcache_page(page);
+
+		/* the size must cover the data before anybody writes it back */
+		if (i_size_read(inode) < off + tocopy)
+			f2fs_i_size_write(inode, off + tocopy);
+		set_page_dirty(page);
+		f2fs_put_page(page, 1);
+
+		offset = 0;
+		towrite -= tocopy;
+		off += tocopy;
+		data += tocopy;
+		set_sbi_flag(F2FS_SB(sb), SBI_IS_DIRTY);
+		cond_resched();
+	}
+
+	if (len == towrite)
+		return err;
+	/* no times: that would dirty the inode under the checkpoint */
+	inode->i_version++;
+	return len - towrite;
+}
+
+/*
+ * Write to a quota file which userspace named in quotaon.  It is an ordinary,
+ * visible file, so it may still be inline or have holes: go through
+ * ->write_begin.
+ */
+static ssize_t f2fs_quota_write_user(struct super_block *sb, int type,
 				const char *data, size_t len, loff_t off)
 {
 	struct inode *inode = sb_dqopt(sb)->files[type];
@@ -1071,6 +1164,14 @@ static ssize_t f2fs_quota_write(struct super_block *sb, int type,
 	return len - towrite;
 }
 
+static ssize_t f2fs_quota_write(struct super_block *sb, int type,
+				const char *data, size_t len, loff_t off)
+{
+	if (f2fs_sb_has_quota_ino(sb))
+		return f2fs_quota_write_sys(sb, type, data, len, off);
+	return f2fs_quota_write_user(sb, type, data, len, off);
+}
+
 static qsize_t *f2fs_get_reserved_space(struct inode *inode)
 {
 	return &F2FS_I(inode)->i_reserved_quota;
@@ -1085,6 +1186,19 @@ static int f2fs_quota_sync(struct super_block *sb, int type)
 	ret = dquot_writeback_dquots(sb, type);
 	if (ret)
 		return ret;
+
+	if (f2fs_sb_has_quota_ino(sb)) {
+		/* hidden files: nobody reads them behind our back */
+		for (cnt = 0; cnt < MAXQUOTAS; cnt++) {
+			if ((type != -1 && cnt != type) ||
+					!sb_has_quota_active(sb, cnt))
+				continue;
+			ret = filemap_fdatawrite(dqopt->files[cnt]->i_mapping);
+			if (ret)
+				return ret;
+		}
+		return 0;
+	}
 
 	/*
 	 * Now when everything is written we can discard the pagecache so
@@ -1157,21 +1271,290 @@ out_put:
 	return err;
 }
 
-static void f2fs_quota_off_umount(struct super_block *sb)
+/* Load one hidden quota file, for usage accounting only. */
+static int f2fs_quota_enable_file(struct super_block *sb, int type)
 {
+	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+	nid_t ino = le32_to_cpu(F2FS_RAW_SUPER(sbi)->qf_ino[type]);
+	struct inode *inode;
+	int err = -EINVAL;
+
+	if (!ino)
+		return 0;
+	if (ino <= F2FS_ROOT_INO(sbi) || check_nid_range(sbi, ino))
+		return -EINVAL;
+
+	inode = f2fs_iget(sb, ino);
+	if (IS_ERR(inode))
+		return PTR_ERR(inode);
+
+	if (S_ISREG(inode->i_mode) && inode->i_nlink &&
+			!f2fs_encrypted_inode(inode) &&
+			!f2fs_has_inline_data(inode)) {
+		/* quota files are not accounted to themselves */
+		inode->i_flags |= S_NOQUOTA;
+		mapping_set_gfp_mask(inode->i_mapping, GFP_F2FS_HIGH_ZERO);
+		err = dquot_enable(inode, type, QFMT_VFS_V1,
+						DQUOT_USAGE_ENABLED);
+	}
+	iput(inode);
+	return err;
+}
+
+static int f2fs_enable_quotas(struct super_block *sb)
+{
+	int type, err;
+
+	sb_dqopt(sb)->flags |= DQUOT_QUOTA_SYS_FILE;
+
+	for (type = 0; type < MAXQUOTAS; type++) {
+		err = f2fs_quota_enable_file(sb, type);
+		if (err) {
+			f2fs_msg(sb, KERN_ERR,
+				"Cannot turn on quotas: type %d, error %d, run fsck to fix",
+				type, err);
+			set_sbi_flag(F2FS_SB(sb), SBI_QUOTA_NEED_REPAIR);
+			return err;
+		}
+	}
+	return 0;
+}
+
+/* Enforce limits for the types named by the usrquota/grpquota options. */
+static void f2fs_enable_quota_limits(struct super_block *sb)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+	bool wanted[MAXQUOTAS] = {
+		[USRQUOTA] = !!test_opt(sbi, USRQUOTA),
+		[GRPQUOTA] = !!test_opt(sbi, GRPQUOTA),
+	};
 	int type;
 
-	for (type = 0; type < MAXQUOTAS; type++)
-		f2fs_quota_off(sb, type);
+	for (type = 0; type < MAXQUOTAS; type++) {
+		if (!wanted[type] || !sb_has_quota_usage_enabled(sb, type) ||
+				sb_has_quota_limits_enabled(sb, type))
+			continue;
+		if (dquot_enable(sb_dqopt(sb)->files[type], type, QFMT_VFS_V1,
+						DQUOT_LIMITS_ENABLED))
+			f2fs_msg(sb, KERN_WARNING,
+				"Cannot enforce quota limits: type %d", type);
+	}
+}
+
+/*
+ * Turn hidden quota on before orphan and roll-forward recovery change block
+ * counts.  Those also run on a read-only mount of a writable device.
+ */
+static void f2fs_quota_mount_begin(struct super_block *sb)
+{
+	unsigned long s_flags = sb->s_flags;
+
+	if (!f2fs_sb_has_quota_ino(sb) || bdev_read_only(sb->s_bdev))
+		return;
+
+	sb->s_flags &= ~MS_RDONLY;
+	if (f2fs_enable_quotas(sb))
+		f2fs_quota_off_umount(sb);
+	sb->s_flags = s_flags;
+}
+
+static void f2fs_quota_mount_end(struct super_block *sb)
+{
+	if (!f2fs_sb_has_quota_ino(sb))
+		return;
+	if (f2fs_readonly(sb))
+		f2fs_quota_off_umount(sb);
+	else
+		f2fs_enable_quota_limits(sb);
+}
+
+static int f2fs_quota_remount_ro(struct super_block *sb)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+	int type, err;
+
+	if (!f2fs_sb_has_quota_ino(sb))
+		return dquot_suspend(sb, -1);
+
+	down_write(&sbi->quota_state);
+	err = dquot_suspend(sb, -1);
+	if (err >= 0)
+		for (type = 0; type < MAXQUOTAS; type++) {
+			struct inode *inode = sb_dqopt(sb)->files[type];
+
+			if (inode && filemap_write_and_wait(inode->i_mapping))
+				set_sbi_flag(sbi, SBI_QUOTA_NEED_REPAIR);
+		}
+	up_write(&sbi->quota_state);
+	return err;
+}
+
+static void f2fs_quota_remount_rw(struct super_block *sb)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+
+	if (!f2fs_sb_has_quota_ino(sb)) {
+		dquot_resume(sb, -1);
+		return;
+	}
+
+	down_write(&sbi->quota_state);
+	if (sb_any_quota_suspended(sb)) {
+		if (dquot_resume(sb, -1))
+			set_sbi_flag(sbi, SBI_QUOTA_NEED_REPAIR);
+	} else if (!sb_any_quota_loaded(sb) && !bdev_read_only(sb->s_bdev)) {
+		if (f2fs_enable_quotas(sb))
+			dquot_quota_off(sb, -1);
+		else
+			f2fs_enable_quota_limits(sb);
+	}
+	up_write(&sbi->quota_state);
+}
+
+static void f2fs_quota_off_umount(struct super_block *sb)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+	struct inode *files[MAXQUOTAS] = {};
+	int type;
+
+	if (!f2fs_sb_has_quota_ino(sb)) {
+		for (type = 0; type < MAXQUOTAS; type++)
+			f2fs_quota_off(sb, type);
+		return;
+	}
+
+	down_write(&sbi->quota_state);
+	for (type = 0; type < MAXQUOTAS; type++) {
+		struct inode *inode = sb_dqopt(sb)->files[type];
+
+		if (inode)
+			files[type] = igrab(inode);
+	}
+	/* writes the remaining dquots into the quota files */
+	if (dquot_quota_off(sb, -1))
+		set_sbi_flag(sbi, SBI_QUOTA_NEED_REPAIR);
+	/* and those must reach the disk before the inodes are evicted */
+	for (type = 0; type < MAXQUOTAS; type++) {
+		if (!files[type])
+			continue;
+		if (filemap_write_and_wait(files[type]->i_mapping))
+			set_sbi_flag(sbi, SBI_QUOTA_NEED_REPAIR);
+		iput(files[type]);
+	}
+	up_write(&sbi->quota_state);
+}
+
+/*
+ * Make the hidden quota files match the block and inode counts of the
+ * checkpoint being written.  The caller holds f2fs_lock_all(), so no usage can
+ * change.  -EAGAIN asks it to drop that lock, call f2fs_quota_wait_for_cp()
+ * and try again: a quota writer may be waiting for f2fs_lock_op().
+ */
+int f2fs_quota_flush_for_cp(struct f2fs_sb_info *sbi)
+{
+	struct super_block *sb = sbi->sb;
+	int type;
+
+	if (!f2fs_sb_has_quota_ino(sb))
+		return 0;
+	if (!down_read_trylock(&sbi->quota_state))
+		return -EAGAIN;
+	if (!sb_any_quota_loaded(sb))
+		goto out_state;
+	if (!down_write_trylock(&sbi->quota_sem)) {
+		up_read(&sbi->quota_state);
+		return -EAGAIN;
+	}
+
+	sbi->quota_cp_task = current;
+	if (dquot_writeback_exclusive(sb))
+		set_sbi_flag(sbi, SBI_QUOTA_NEED_REPAIR);
+
+	for (type = 0; type < MAXQUOTAS; type++) {
+		struct inode *inode = sb_dqopt(sb)->files[type];
+
+		if (!inode)
+			continue;
+		if (filemap_fdatawrite(inode->i_mapping))
+			set_sbi_flag(sbi, SBI_QUOTA_NEED_REPAIR);
+		if (is_inode_flag_set(inode, FI_DIRTY_INODE))
+			update_inode_page(inode);
+	}
+	sbi->quota_cp_task = NULL;
+	up_write(&sbi->quota_sem);
+out_state:
+	up_read(&sbi->quota_state);
+	return 0;
+}
+
+/* Wait, without any f2fs_lock_op() lock held, for current quota writers. */
+void f2fs_quota_wait_for_cp(struct f2fs_sb_info *sbi)
+{
+	down_read(&sbi->quota_state);
+	up_read(&sbi->quota_state);
+	down_write(&sbi->quota_sem);
+	up_write(&sbi->quota_sem);
+}
+
+/*
+ * Every writer of a quota file holds quota_sem for reading, so that the
+ * checkpoint never captures a half-updated quota tree.
+ */
+static int f2fs_dquot_done(struct dquot *dquot, int err)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(dquot->dq_sb);
+
+	if (err < 0)
+		set_sbi_flag(sbi, SBI_QUOTA_NEED_REPAIR);
+	up_read(&sbi->quota_sem);
+	return err;
+}
+
+static int f2fs_dquot_commit(struct dquot *dquot)
+{
+	down_read(&F2FS_SB(dquot->dq_sb)->quota_sem);
+	return f2fs_dquot_done(dquot, dquot_commit(dquot));
+}
+
+static int f2fs_dquot_acquire(struct dquot *dquot)
+{
+	down_read(&F2FS_SB(dquot->dq_sb)->quota_sem);
+	return f2fs_dquot_done(dquot, dquot_acquire(dquot));
+}
+
+static int f2fs_dquot_release(struct dquot *dquot)
+{
+	down_read(&F2FS_SB(dquot->dq_sb)->quota_sem);
+	return f2fs_dquot_done(dquot, dquot_release(dquot));
+}
+
+static int f2fs_dquot_commit_info(struct super_block *sb, int type)
+{
+	struct f2fs_sb_info *sbi = F2FS_SB(sb);
+	int err;
+
+	down_read(&sbi->quota_sem);
+	err = dquot_commit_info(sb, type);
+	if (err < 0)
+		set_sbi_flag(sbi, SBI_QUOTA_NEED_REPAIR);
+	up_read(&sbi->quota_sem);
+	return err;
+}
+
+static int f2fs_dquot_mark_dirty(struct dquot *dquot)
+{
+	/* a changed limit alone must also reach the next checkpoint */
+	set_sbi_flag(F2FS_SB(dquot->dq_sb), SBI_IS_DIRTY);
+	return dquot_mark_dquot_dirty(dquot);
 }
 
 static const struct dquot_operations f2fs_quota_operations = {
 	.get_reserved_space = f2fs_get_reserved_space,
-	.write_dquot	= dquot_commit,
-	.acquire_dquot	= dquot_acquire,
-	.release_dquot	= dquot_release,
-	.mark_dirty	= dquot_mark_dquot_dirty,
-	.write_info	= dquot_commit_info,
+	.write_dquot	= f2fs_dquot_commit,
+	.acquire_dquot	= f2fs_dquot_acquire,
+	.release_dquot	= f2fs_dquot_release,
+	.mark_dirty	= f2fs_dquot_mark_dirty,
+	.write_info	= f2fs_dquot_commit_info,
 	.alloc_dquot	= dquot_alloc,
 	.destroy_dquot	= dquot_destroy,
 };
@@ -1185,8 +1568,34 @@ static const struct quotactl_ops f2fs_quotactl_ops = {
 	.get_dqblk	= dquot_get_dqblk,
 	.set_dqblk	= dquot_set_dqblk,
 };
+
+/* Hidden quota files are turned on and off by mount, not by quotactl. */
+static const struct quotactl_ops f2fs_qctl_sysfile_ops = {
+	.quota_sync	= f2fs_quota_sync,
+	.get_info	= dquot_get_dqinfo,
+	.set_info	= dquot_set_dqinfo,
+	.get_dqblk	= dquot_get_dqblk,
+	.set_dqblk	= dquot_set_dqblk,
+};
 #else
 static inline void f2fs_quota_off_umount(struct super_block *sb)
+{
+}
+
+static inline void f2fs_quota_mount_begin(struct super_block *sb)
+{
+}
+
+static inline void f2fs_quota_mount_end(struct super_block *sb)
+{
+}
+
+static int f2fs_quota_remount_ro(struct super_block *sb)
+{
+	return 0;
+}
+
+static void f2fs_quota_remount_rw(struct super_block *sb)
 {
 }
 #endif
@@ -1957,7 +2366,10 @@ try_onemore:
 
 #ifdef CONFIG_QUOTA
 	sb->dq_op = &f2fs_quota_operations;
-	sb->s_qcop = &f2fs_quotactl_ops;
+	sb->s_qcop = f2fs_sb_has_quota_ino(sb) ?
+			&f2fs_qctl_sysfile_ops : &f2fs_quotactl_ops;
+	init_rwsem(&sbi->quota_sem);
+	init_rwsem(&sbi->quota_state);
 #endif
 
 	sb->s_op = &f2fs_sops;
@@ -2031,6 +2443,8 @@ try_onemore:
 		f2fs_msg(sb, KERN_ERR, "Failed to get valid F2FS checkpoint");
 		goto free_meta_inode;
 	}
+	if (is_set_ckpt_flags(sbi, CP_QUOTA_NEED_FSCK_FLAG))
+		set_sbi_flag(sbi, SBI_QUOTA_NEED_REPAIR);
 
 	/* Initialize device list */
 	err = f2fs_scan_devices(sbi);
@@ -2099,6 +2513,8 @@ try_onemore:
 	if (err)
 		goto free_nm;
 
+	f2fs_quota_mount_begin(sb);
+
 	/* if there are nt orphan nodes free them */
 	err = recover_orphan_inodes(sbi);
 	if (err)
@@ -2165,6 +2581,7 @@ try_onemore:
 skip_recovery:
 	/* recover_fsync_data() cleared this already */
 	clear_sbi_flag(sbi, SBI_POR_DOING);
+	f2fs_quota_mount_end(sb);
 
 	/*
 	 * If filesystem is not mounted as read-only then
@@ -2199,6 +2616,7 @@ free_root_inode:
 	dput(sb->s_root);
 	sb->s_root = NULL;
 free_node_inode:
+	f2fs_quota_off_umount(sb);
 	truncate_inode_pages(NODE_MAPPING(sbi), 0);
 	mutex_lock(&sbi->umount_mutex);
 	release_ino_entry(sbi, true);

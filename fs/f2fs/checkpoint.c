@@ -1014,6 +1014,14 @@ retry_flush_dents:
 		goto retry_flush_dents;
 	}
 
+	/* bring hidden quota files up to the counts of this checkpoint */
+	if (f2fs_quota_flush_for_cp(sbi)) {
+		f2fs_unlock_all(sbi);
+		f2fs_quota_wait_for_cp(sbi);
+		cond_resched();
+		goto retry_flush_dents;
+	}
+
 	/*
 	 * POR: we should ensure that there are no dirty node pages
 	 * until finishing nat/sit flush. inode->i_blocks can be updated.
@@ -1110,6 +1118,16 @@ static void update_ckpt_flags(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 
 	if (is_sbi_flag_set(sbi, SBI_NEED_FSCK))
 		__set_ckpt_flags(ckpt, CP_FSCK_FLAG);
+
+#ifdef CONFIG_QUOTA
+	/* fsck.f2fs rebuilds the quota files when it sees this */
+	if (f2fs_sb_has_quota_ino(sbi->sb)) {
+		if (is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR))
+			__set_ckpt_flags(ckpt, CP_QUOTA_NEED_FSCK_FLAG);
+		else
+			__clear_ckpt_flags(ckpt, CP_QUOTA_NEED_FSCK_FLAG);
+	}
+#endif
 
 	/* set this flag to activate crc|cp_ver for recovery */
 	__set_ckpt_flags(ckpt, CP_CRC_RECOVERY_FLAG);

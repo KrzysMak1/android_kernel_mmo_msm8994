@@ -45,6 +45,7 @@ static bool __is_cp_guaranteed(struct page *page)
 	if (inode->i_ino == F2FS_META_INO(sbi) ||
 			inode->i_ino ==  F2FS_NODE_INO(sbi) ||
 			S_ISDIR(inode->i_mode) ||
+			f2fs_is_quota_ino(sbi, inode->i_ino) ||
 			is_cold_data(page))
 		return true;
 	return false;
@@ -1385,6 +1386,9 @@ static inline bool need_inplace_update(struct f2fs_io_info *fio)
 
 	if (S_ISDIR(inode->i_mode) || f2fs_is_atomic_file(inode))
 		return false;
+	/* the previous checkpoint still needs the old quota blocks */
+	if (f2fs_is_quota_ino(fio->sbi, inode->i_ino))
+		return false;
 	if (is_cold_data(fio->page))
 		return false;
 	if (IS_ATOMIC_WRITTEN_PAGE(fio->page))
@@ -1497,6 +1501,7 @@ static int __write_data_page(struct page *page, bool *submitted,
 	loff_t psize = (page->index + 1) << PAGE_SHIFT;
 	unsigned offset = 0;
 	bool need_balance_fs = false;
+	bool quota = f2fs_is_quota_ino(sbi, inode->i_ino);
 	int err = 0;
 	struct f2fs_io_info fio = {
 		.sbi = sbi,
@@ -1549,6 +1554,24 @@ write:
 		goto done;
 	}
 
+	/*
+	 * So are quota blocks.  The checkpoint itself writes them while it
+	 * holds f2fs_lock_all(); anybody else must not allocate a block
+	 * behind the back of a checkpoint which is saving the metadata.
+	 */
+	if (quota) {
+		if (wbc->for_reclaim) {
+			if (!down_read_trylock(&sbi->node_write))
+				goto redirty_out;
+		} else {
+			down_read(&sbi->node_write);
+		}
+		fio.need_lock = LOCK_DONE;
+		err = do_write_data_page(&fio);
+		up_read(&sbi->node_write);
+		goto done;
+	}
+
 	if (!wbc->for_reclaim)
 		need_balance_fs = true;
 	else if (has_not_enough_free_secs(sbi, 0, 0))
@@ -1590,7 +1613,8 @@ out:
 	}
 
 	unlock_page(page);
-	if (!S_ISDIR(inode->i_mode))
+	/* a quota page may be written by the checkpoint: no cleaning here */
+	if (!S_ISDIR(inode->i_mode) && !quota)
 		f2fs_balance_fs(sbi, need_balance_fs);
 
 	if (unlikely(f2fs_cp_error(sbi))) {

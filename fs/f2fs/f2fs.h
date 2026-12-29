@@ -987,6 +987,7 @@ enum {
 	SBI_POR_DOING,				/* recovery is doing or not */
 	SBI_NEED_SB_WRITE,			/* need to recover superblock */
 	SBI_NEED_CP,				/* need to checkpoint */
+	SBI_QUOTA_NEED_REPAIR,			/* quota files are not exact */
 };
 
 enum {
@@ -1029,6 +1030,11 @@ struct f2fs_sb_info {
 	struct mutex cp_mutex;			/* checkpoint procedure lock */
 	struct rw_semaphore cp_rwsem;		/* blocking FS operations */
 	struct rw_semaphore node_write;		/* locking node writes */
+#ifdef CONFIG_QUOTA
+	struct rw_semaphore quota_sem;		/* writers of the quota files */
+	struct rw_semaphore quota_state;	/* quota off vs. checkpoint */
+	struct task_struct *quota_cp_task;	/* checkpoint writing quota */
+#endif
 	struct rw_semaphore node_change;	/* locking node change */
 	wait_queue_head_t cp_wait;
 	unsigned long last_time[MAX_TIME];	/* to store time in jiffies */
@@ -1498,15 +1504,6 @@ static inline int f2fs_initialize_dquot(struct inode *inode)
 	return dquot_initialize_checked(inode);
 #else
 	return 0;
-#endif
-}
-
-static inline int f2fs_transfer_dquot(struct inode *inode, struct iattr *attr)
-{
-#ifdef CONFIG_QUOTA
-	return dquot_transfer_checked(inode, attr);
-#else
-	return dquot_transfer(inode, attr);
 #endif
 }
 
@@ -1985,6 +1982,7 @@ enum {
 	FI_DO_DEFRAG,		/* indicate defragment is running */
 	FI_DIRTY_FILE,		/* indicate regular/symlink has dirty pages */
 	FI_HOT_DATA,		/* indicate file is hot */
+	FI_QUOTA_FREED,		/* the inode was already uncharged */
 };
 
 static inline void __mark_inode_dirty_flag(struct inode *inode,
@@ -2410,6 +2408,19 @@ int f2fs_sync_fs(struct super_block *sb, int sync);
 extern __printf(3, 4)
 void f2fs_msg(struct super_block *sb, const char *level, const char *fmt, ...);
 int sanity_check_ckpt(struct f2fs_sb_info *sbi);
+#ifdef CONFIG_QUOTA
+int f2fs_quota_flush_for_cp(struct f2fs_sb_info *sbi);
+void f2fs_quota_wait_for_cp(struct f2fs_sb_info *sbi);
+#else
+static inline int f2fs_quota_flush_for_cp(struct f2fs_sb_info *sbi)
+{
+	return 0;
+}
+
+static inline void f2fs_quota_wait_for_cp(struct f2fs_sb_info *sbi)
+{
+}
+#endif
 
 /*
  * hash.c
@@ -2922,6 +2933,26 @@ static inline bool f2fs_bio_encrypted(struct bio *bio)
 static inline int f2fs_sb_has_crypto(struct super_block *sb)
 {
 	return F2FS_HAS_FEATURE(sb, F2FS_FEATURE_ENCRYPT);
+}
+
+static inline int f2fs_sb_has_quota_ino(struct super_block *sb)
+{
+	return F2FS_HAS_FEATURE(sb, F2FS_FEATURE_QUOTA_INO);
+}
+
+/* One of the hidden quota files which this kernel maintains? */
+static inline bool f2fs_is_quota_ino(struct f2fs_sb_info *sbi, nid_t ino)
+{
+#ifdef CONFIG_QUOTA
+	int i;
+
+	if (!f2fs_sb_has_quota_ino(sbi->sb))
+		return false;
+	for (i = 0; i < MAXQUOTAS; i++)
+		if (le32_to_cpu(F2FS_RAW_SUPER(sbi)->qf_ino[i]) == ino)
+			return true;
+#endif
+	return false;
 }
 
 static inline int f2fs_sb_mounted_blkzoned(struct super_block *sb)

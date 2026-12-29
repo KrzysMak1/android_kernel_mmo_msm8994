@@ -394,9 +394,14 @@ retry:
 	if (!err) {
 		f2fs_lock_op(sbi);
 		err = remove_inode_page(inode);
-		f2fs_unlock_op(sbi);
 		if (err == -ENOENT)
 			err = 0;
+		/* uncharge in the same transaction which removes the inode */
+		if (!err && !is_inode_flag_set(inode, FI_QUOTA_FREED)) {
+			dquot_free_inode(inode);
+			set_inode_flag(inode, FI_QUOTA_FREED);
+		}
+		f2fs_unlock_op(sbi);
 	}
 
 	/* give more chances, if ENOMEM case */
@@ -407,7 +412,12 @@ retry:
 
 	if (err)
 		update_inode_page(inode);
-	dquot_free_inode(inode);
+	if (!is_inode_flag_set(inode, FI_QUOTA_FREED)) {
+		/* the inode stays on disk as an orphan */
+		if (err && f2fs_sb_has_quota_ino(inode->i_sb))
+			set_sbi_flag(sbi, SBI_QUOTA_NEED_REPAIR);
+		dquot_free_inode(inode);
+	}
 	sb_end_intwrite(inode->i_sb);
 no_delete:
 	dquot_drop(inode);
@@ -480,6 +490,9 @@ void handle_failed_inode(struct inode *inode)
 		}
 		alloc_nid_done(sbi, inode->i_ino);
 	} else {
+		/* nothing to remove later: uncharge with this transaction */
+		dquot_free_inode(inode);
+		set_inode_flag(inode, FI_QUOTA_FREED);
 		set_inode_flag(inode, FI_FREE_NID);
 	}
 

@@ -82,8 +82,15 @@ static struct fsync_inode_entry *get_fsync_inode(struct list_head *head,
 	return NULL;
 }
 
+/* Quota errors never stop recovery: fsck rebuilds the quota files. */
+static void recover_quota_error(struct f2fs_sb_info *sbi, int err)
+{
+	if (err && f2fs_sb_has_quota_ino(sbi->sb))
+		set_sbi_flag(sbi, SBI_QUOTA_NEED_REPAIR);
+}
+
 static struct fsync_inode_entry *add_fsync_inode(struct f2fs_sb_info *sbi,
-					struct list_head *head, nid_t ino)
+			struct list_head *head, nid_t ino, bool new_inode)
 {
 	struct inode *inode;
 	struct fsync_inode_entry *entry;
@@ -91,6 +98,11 @@ static struct fsync_inode_entry *add_fsync_inode(struct f2fs_sb_info *sbi,
 	inode = f2fs_iget_retry(sbi->sb, ino);
 	if (IS_ERR(inode))
 		return ERR_CAST(inode);
+
+	/* recovery changes its block counts, and creates it if new */
+	recover_quota_error(sbi, f2fs_initialize_dquot(inode));
+	if (new_inode)
+		recover_quota_error(sbi, dquot_alloc_inode(inode));
 
 	entry = f2fs_kmem_cache_alloc(fsync_entry_slab, GFP_F2FS_ZERO);
 	entry->inode = inode;
@@ -121,7 +133,8 @@ static int recover_dentry(struct inode *inode, struct page *ipage,
 
 	entry = get_fsync_inode(dir_list, pino);
 	if (!entry) {
-		entry = add_fsync_inode(F2FS_I_SB(inode), dir_list, pino);
+		entry = add_fsync_inode(F2FS_I_SB(inode), dir_list,
+								pino, false);
 		if (IS_ERR(entry)) {
 			dir = ERR_CAST(entry);
 			err = PTR_ERR(entry);
@@ -154,6 +167,8 @@ retry:
 				err = -EEXIST;
 			goto out_unmap_put;
 		}
+		recover_quota_error(F2FS_I_SB(inode),
+					f2fs_initialize_dquot(einode));
 		err = acquire_orphan_inode(F2FS_I_SB(inode));
 		if (err) {
 			iput(einode);
@@ -187,14 +202,37 @@ out:
 	return err;
 }
 
+/* A chown() which was fsynced after the last checkpoint. */
+static void recover_owner(struct inode *inode, struct f2fs_inode *raw)
+{
+	struct iattr attr;
+
+	memset(&attr, 0, sizeof(attr));
+	attr.ia_uid = make_kuid(&init_user_ns, le32_to_cpu(raw->i_uid));
+	attr.ia_gid = make_kgid(&init_user_ns, le32_to_cpu(raw->i_gid));
+	if (!uid_eq(attr.ia_uid, inode->i_uid))
+		attr.ia_valid |= ATTR_UID;
+	if (!gid_eq(attr.ia_gid, inode->i_gid))
+		attr.ia_valid |= ATTR_GID;
+	if (!attr.ia_valid)
+		return;
+
+	recover_quota_error(F2FS_I_SB(inode),
+				f2fs_initialize_dquot(inode));
+	recover_quota_error(F2FS_I_SB(inode),
+				dquot_transfer(inode, &attr));
+	i_uid_write(inode, le32_to_cpu(raw->i_uid));
+	i_gid_write(inode, le32_to_cpu(raw->i_gid));
+	f2fs_mark_inode_dirty_sync(inode, true);
+}
+
 static void recover_inode(struct inode *inode, struct page *page)
 {
 	struct f2fs_inode *raw = F2FS_INODE(page);
 	char *name;
 
 	inode->i_mode = le16_to_cpu(raw->i_mode);
-	i_uid_write(inode, le32_to_cpu(raw->i_uid));
-	i_gid_write(inode, le32_to_cpu(raw->i_gid));
+	recover_owner(inode, raw);
 	f2fs_i_size_write(inode, le64_to_cpu(raw->i_size));
 	inode->i_atime.tv_sec = le64_to_cpu(raw->i_atime);
 	inode->i_ctime.tv_sec = le64_to_cpu(raw->i_ctime);
@@ -260,18 +298,22 @@ static int find_fsync_dnodes(struct f2fs_sb_info *sbi, struct list_head *head,
 
 		entry = get_fsync_inode(head, ino_of_node(page));
 		if (!entry) {
+			bool new_inode = false;
+
 			if (!check_only &&
 					IS_INODE(page) && is_dent_dnode(page)) {
 				err = recover_inode_page(sbi, page);
 				if (err)
 					break;
+				new_inode = true;
 			}
 
 			/*
 			 * CP | dnode(F) | inode(DF)
 			 * For this case, we should not give up now.
 			 */
-			entry = add_fsync_inode(sbi, head, ino_of_node(page));
+			entry = add_fsync_inode(sbi, head, ino_of_node(page),
+								new_inode);
 			if (IS_ERR(entry)) {
 				err = PTR_ERR(entry);
 				if (err == -ENOENT) {
@@ -368,6 +410,7 @@ got_it:
 		inode = f2fs_iget_retry(sbi->sb, ino);
 		if (IS_ERR(inode))
 			return PTR_ERR(inode);
+		recover_quota_error(sbi, f2fs_initialize_dquot(inode));
 	} else {
 		inode = dn->inode;
 	}
