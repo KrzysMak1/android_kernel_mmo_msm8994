@@ -140,8 +140,8 @@ void security_compute_av(u32 ssid, u32 tsid,
 			 u16 tclass, struct av_decision *avd,
 			 struct extended_perms *xperms);
 
-void security_compute_xperms_decision(u32 ssid, u32 tsid, u16 tclass,
-			 u8 driver, u8 base_perm,
+int security_compute_xperms_decision(u32 ssid, u32 tsid, u16 tclass,
+			 u8 driver, u8 base_perm, u32 seqno,
 			 struct extended_perms_decision *xpermd);
 
 void security_compute_av_user(u32 ssid, u32 tsid,

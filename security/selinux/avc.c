@@ -1061,8 +1061,12 @@ int avc_has_extended_perms(u32 ssid, u32 tsid, u16 tclass, u32 requested,
 			goto decision;
 		}
 		rcu_read_unlock();
-		security_compute_xperms_decision(ssid, tsid, tclass, driver,
-						base_perm, &local_xpd);
+		rc = security_compute_xperms_decision(ssid, tsid, tclass,
+							 driver, base_perm,
+							 avd.seqno, &local_xpd);
+		/* A reload raced this lookup; do not cache or audit a mixed AV. */
+		if (rc)
+			return rc;
 		rcu_read_lock();
 		avc_update_node(AVC_CALLBACK_ADD_XPERMS, requested, driver,
 				base_perm, xperm,

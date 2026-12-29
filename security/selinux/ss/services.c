@@ -1005,10 +1005,10 @@ void services_compute_xperms_decision(struct extended_perms_decision *xpermd,
 	}
 }
 
-void security_compute_xperms_decision(u32 ssid,
+int security_compute_xperms_decision(u32 ssid,
 				u32 tsid,
 				u16 orig_tclass,
-				u8 driver, u8 base_perm,
+				u8 driver, u8 base_perm, u32 seqno,
 				struct extended_perms_decision *xpermd)
 {
 	u16 tclass;
@@ -1027,6 +1027,11 @@ void security_compute_xperms_decision(u32 ssid,
 	memset(xpermd->dontaudit->p, 0, sizeof(xpermd->dontaudit->p));
 
 	read_lock(&policy_rwlock);
+	/* Never combine extended permissions with another policy's AV. */
+	if (seqno != latest_granting) {
+		read_unlock(&policy_rwlock);
+		return -EAGAIN;
+	}
 	if (!ss_initialized)
 		goto allow;
 
@@ -1080,7 +1085,7 @@ void security_compute_xperms_decision(u32 ssid,
 	}
 out:
 	read_unlock(&policy_rwlock);
-	return;
+	return 0;
 allow:
 	memset(xpermd->allowed->p, 0xff, sizeof(xpermd->allowed->p));
 	goto out;
