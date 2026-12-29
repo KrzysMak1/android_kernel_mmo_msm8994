@@ -696,6 +696,13 @@ struct hid_ll_driver {
 	int (*wait)(struct hid_device *hdev);
 	int (*idle)(struct hid_device *hdev, int report, int idle, int reqtype);
 
+#ifdef CONFIG_TALKMAN_UHID_CREATE2_INPUT2
+	/* Optional UHID raw GET and interrupt-output transport. */
+	int (*raw_request)(struct hid_device *hdev, unsigned char reportnum,
+			   __u8 *buf, size_t len, unsigned char rtype,
+			   int reqtype);
+	int (*output_report)(struct hid_device *hdev, __u8 *buf, size_t len);
+#endif
 };
 
 #define	PM_HINT_FULLON	1<<5
