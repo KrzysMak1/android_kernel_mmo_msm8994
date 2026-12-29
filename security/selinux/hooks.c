@@ -3196,7 +3196,7 @@ int ioctl_has_perm(const struct cred *cred, struct file *file,
 		return 0;
 
 	rc = avc_has_extended_perms(ssid, isec->sid, isec->sclass,
-			requested, driver, xperm, &ad);
+			requested, driver, AVC_EXT_IOCTL, xperm, &ad);
 out:
 	return rc;
 }

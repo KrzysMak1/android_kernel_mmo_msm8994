@@ -640,6 +640,8 @@ void services_compute_xperms_drivers(
 		return;
 	}
 
+	xperms->base_perms |= AVC_EXT_IOCTL;
+
 	/* If no ioctl commands are allowed, ignore auditallow and auditdeny */
 	if (node->key.specified & AVTAB_XPERMS_ALLOWED)
 		xperms->len = 1;
@@ -668,8 +670,7 @@ static void context_struct_compute_av(struct context *scontext,
 	avd->auditallow = 0;
 	avd->auditdeny = 0xffffffff;
 	if (xperms) {
-		memset(&xperms->drivers, 0, sizeof(xperms->drivers));
-		xperms->len = 0;
+		memset(xperms, 0, sizeof(*xperms));
 	}
 
 	if (unlikely(!tclass || tclass > policydb.p_classes.nprim)) {
@@ -948,6 +949,9 @@ void services_compute_xperms_decision(struct extended_perms_decision *xpermd,
 {
 	unsigned int i;
 
+	if (xpermd->base_perm != AVC_EXT_IOCTL)
+		return;
+
 	if (node->datum.u.xperms->specified == AVTAB_XPERMS_IOCTLFUNCTION) {
 		if (xpermd->driver != node->datum.u.xperms->driver)
 			return;
@@ -1004,7 +1008,7 @@ void services_compute_xperms_decision(struct extended_perms_decision *xpermd,
 void security_compute_xperms_decision(u32 ssid,
 				u32 tsid,
 				u16 orig_tclass,
-				u8 driver,
+				u8 driver, u8 base_perm,
 				struct extended_perms_decision *xpermd)
 {
 	u16 tclass;
@@ -1015,6 +1019,7 @@ void security_compute_xperms_decision(u32 ssid,
 	struct ebitmap_node *snode, *tnode;
 	unsigned int i, j;
 
+	xpermd->base_perm = base_perm;
 	xpermd->driver = driver;
 	xpermd->used = 0;
 	memset(xpermd->allowed->p, 0, sizeof(xpermd->allowed->p));
@@ -1103,7 +1108,7 @@ void security_compute_av(u32 ssid,
 
 	read_lock(&policy_rwlock);
 	avd_init(avd);
-	xperms->len = 0;
+	memset(xperms, 0, sizeof(*xperms));
 	if (!ss_initialized)
 		goto allow;
 
