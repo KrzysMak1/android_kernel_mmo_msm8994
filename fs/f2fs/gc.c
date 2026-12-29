@@ -636,6 +636,12 @@ static void move_encrypted_block(struct inode *inode, block_t bidx,
 	 */
 	f2fs_wait_on_page_writeback(page, DATA, true);
 
+	/*
+	 * An earlier cleaning may still be writing this block, through
+	 * META_MAPPING: reading it now would copy what was there before.
+	 */
+	f2fs_wait_on_encrypted_page_writeback(fio.sbi, dn.data_blkaddr);
+
 	get_node_info(fio.sbi, dn.nid, &ni);
 	set_summary(&sum, dn.nid, dn.ofs_in_node, ni.version);
 
