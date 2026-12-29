@@ -355,12 +355,15 @@ static int hidraw_release(struct inode * inode, struct file * file)
 	unsigned int minor = iminor(inode);
 	struct hidraw_list *list = file->private_data;
 	unsigned long flags;
+	int i;
 
 	mutex_lock(&minors_lock);
 
 	spin_lock_irqsave(&list->hidraw->list_lock, flags);
 	list_del(&list->node);
 	spin_unlock_irqrestore(&list->hidraw->list_lock, flags);
+	for (i = 0; i < HIDRAW_BUFFER_SIZE; ++i)
+		kfree(list->buffer[i].value);
 	kfree(list);
 
 	drop_ref(hidraw_table[minor], 0);
