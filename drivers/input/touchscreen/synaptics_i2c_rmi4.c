@@ -3220,23 +3220,13 @@ static int synaptics_rmi4_reset_command(struct synaptics_rmi4_data *rmi4_data)
 	return retval;
 };
 
-static int synaptics_rmi4_reset_device(struct synaptics_rmi4_data *rmi4_data)
+static void synaptics_rmi4_free_fn_list(struct synaptics_rmi4_data *rmi4_data)
 {
-	int retval;
 	struct synaptics_rmi4_fn *fhandler;
 	struct synaptics_rmi4_fn *next_fhandler;
-	struct synaptics_rmi4_device_info *rmi;
+	struct synaptics_rmi4_device_info *rmi = &(rmi4_data->rmi4_mod_info);
 
-	rmi = &(rmi4_data->rmi4_mod_info);
-
-	retval = synaptics_rmi4_reset_command(rmi4_data);
-	if (retval < 0) {
-		dev_err(&rmi4_data->i2c_client->dev,
-			"%s: Failed to send command reset\n",
-			__func__);
-		return retval;
-	}
-
+	mutex_lock(&rmi->support_fn_list_mutex);
 	if (!list_empty(&rmi->support_fn_list)) {
 		list_for_each_entry_safe(fhandler, next_fhandler,
 					&rmi->support_fn_list, link) {
@@ -3249,8 +3239,23 @@ static int synaptics_rmi4_reset_device(struct synaptics_rmi4_data *rmi4_data)
 			kfree(fhandler);
 		}
 	}
-
 	INIT_LIST_HEAD(&rmi->support_fn_list);
+	mutex_unlock(&rmi->support_fn_list_mutex);
+}
+
+static int synaptics_rmi4_reset_device(struct synaptics_rmi4_data *rmi4_data)
+{
+	int retval;
+
+	retval = synaptics_rmi4_reset_command(rmi4_data);
+	if (retval < 0) {
+		dev_err(&rmi4_data->i2c_client->dev,
+			"%s: Failed to send command reset\n",
+			__func__);
+		return retval;
+	}
+
+	synaptics_rmi4_free_fn_list(rmi4_data);
 
 	retval = synaptics_rmi4_query_device(rmi4_data);
 	if (retval < 0) {
@@ -4452,6 +4457,8 @@ static int synaptics_rmi4_check_configuration(struct synaptics_rmi4_data
 	}
 
 	if (device_status.unconfigured) {
+		/* query_device() adds the function handlers again. */
+		synaptics_rmi4_free_fn_list(rmi4_data);
 		retval = synaptics_rmi4_query_device(rmi4_data);
 		if (retval < 0) {
 			dev_err(&rmi4_data->i2c_client->dev,
@@ -4655,6 +4662,7 @@ err_lpm_regulator:
 static int synaptics_rmi4_resume(struct device *dev)
 {
 	struct synaptics_rmi4_data *rmi4_data = dev_get_drvdata(dev);
+	bool power_lost;
 	int retval;
 
 	if (rmi4_data->staying_awake)
@@ -4678,6 +4686,10 @@ static int synaptics_rmi4_resume(struct device *dev)
 		return 0;
 	}
 
+	/* The supply only goes off when nothing else holds it. */
+	power_lost = rmi4_data->board->power_down_enable &&
+		regulator_is_enabled(rmi4_data->vdd) == 0;
+
 	retval = synaptics_rmi4_regulator_lpm(rmi4_data, false);
 	if (retval < 0) {
 		dev_err(dev, "Failed to enter active power mode\n");
@@ -4697,6 +4709,18 @@ static int synaptics_rmi4_resume(struct device *dev)
 			dev_err(dev, "Failed to put gpios in active state\n");
 			goto err_gpio_configure;
 		}
+	}
+
+	/*
+	 * vcc_i2c keeps the digital part alive while vdd is cut, so the
+	 * controller often sees no power-on reset and answers over I2C but
+	 * no longer senses fingers. Reset it; check_configuration() below
+	 * then finds it unconfigured and sets it up again.
+	 */
+	if (power_lost) {
+		retval = synaptics_rmi4_reset_command(rmi4_data);
+		if (retval < 0)
+			dev_err(dev, "Failed to reset after power loss\n");
 	}
 
 	synaptics_rmi4_sensor_wake(rmi4_data);

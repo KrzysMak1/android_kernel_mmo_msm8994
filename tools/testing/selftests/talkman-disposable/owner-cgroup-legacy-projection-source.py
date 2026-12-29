@@ -17,12 +17,12 @@ BASE = '661287340927de0b0063c9440070f89b229c1ac6'
 OWNER = 'dce19c6e494a80ff8dc3f4f1202c44fe2e1924eb'
 FIXTURES = 'tools/testing/selftests/talkman-disposable'
 PATCHES = {
-    'kernel/cgroup.c': (17, '0fa9d73481457972e4f6ba734afa7477a6b385a6ce17ebb8dfb59bfed8216a46'),
-    'include/linux/cgroup.h': (1, 'c116c546e520ce0c40ff1b838dd7345922db035144b75d01744caa387ff0b589'),
-    'include/linux/cgroup-defs.h': (3, '0c1982b9846b9d2a0287d7e60b0b717d14ef63795b72ce88290047553ea88978'),
-    'kernel/fork.c': (2, '5f0f12b95cfec3f5bb03f4fc7c6fba7e17f44250b4cf4ffbf846b865293fca7b'),
-    'fs/kernfs/file.c': (1, '25d7540fb4c07ccd908ab4f11b2bb51e0e99b8b72bbb5897a2347f61d93b17d3'),
-    'kernel/sched/psi.c': (3, '8d877fbcd17f076b21c3805434e07805f00f5da750888e5e8554fafe147f7cf8'),
+    'kernel/cgroup.c': (17, '501b9019f38e505d061c731928a654bea2e3f8ac3c8f690f966cab4161b265bb'),
+    'include/linux/cgroup.h': (1, 'bf3135802db9f614fe441dfc15a5e305f9d64ed19b2e0317dad0f716809e5890'),
+    'include/linux/cgroup-defs.h': (3, '299108d28a3cc4a23b850016045ec4ca087e55d02db9f182d9d407e58487f4d7'),
+    'kernel/fork.c': (2, '4d0cc0d3c4054430b178c8652f9efe1781cacc4140f57e6f2cbf89b68e10a40f'),
+    'fs/kernfs/file.c': (1, 'f47e30b4635d29474a1e160000ff0eca6c0c9d8eabcf588a772394559a2e2681'),
+    'kernel/sched/psi.c': (3, 'b1706d81dbfd42962475a8823f7e6807cfc607a7f1b606786bae9f29458a077c'),
 }
 TESTS = [s + '-source.py' for s in (
     'cgroup-descendant-count', 'cgroup-task-accounting', 'cgroup-noop-release',
@@ -71,7 +71,12 @@ def projection(root, verbose=False):
         owner = git(root, 'show', OWNER + ':' + path)
         actual = (root/path).read_bytes()
         require(actual == owner, 'unexpected owner source: ' + path)
-        patch = git(root, 'diff', '--no-ext-diff', '--no-renames', '--unified=0', BASE, OWNER, '--', path)
+        # Exact full object IDs keep the pinned diff independent of repository growth.
+        patch = git(root, 'diff', '--no-ext-diff', '--no-renames', '--full-index',
+                    '--no-color', '--no-textconv', '--diff-algorithm=myers',
+                    '--indent-heuristic', '--inter-hunk-context=0',
+                    '--src-prefix=a/', '--dst-prefix=b/',
+                    '--unified=0', BASE, OWNER, '--', path)
         require(hashlib.sha256(patch).hexdigest() == digest, 'unexpected historical patch: ' + path)
         hunks = parse_patch(patch)
         require(len(hunks) == count, 'unexpected number of hunks: ' + path)
