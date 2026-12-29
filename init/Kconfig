@@ -1529,6 +1529,17 @@ config EPOLL_PWAIT2
 	  AArch32 compatibility tasks. Existing epoll interfaces are kept.
 	  Leave this disabled unless testing a userspace that requires it.
 
+config TALKMAN_SCHED_ATTR_BASIC
+	bool "Optional basic sched_attr ABI (Talkman ARM64)"
+	depends on ARM64
+	default n
+	help
+	  Enable native sched_getattr/setattr and strict basic ARM32 compat
+	  handling, including the canonical RESET_ON_FORK flag. The historical
+	  compat policy reset bit remains accepted. Unsupported FIFO requests,
+	  deadline parameters and non-basic flags are rejected; there is no
+	  UClamp or deadline support. Leave disabled for the legacy behavior.
+
 config TALKMAN_CLOSE_RANGE
 	bool "Optional close_range() support (ARM64)"
 	depends on ARM64

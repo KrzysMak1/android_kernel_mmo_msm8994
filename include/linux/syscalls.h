@@ -298,6 +298,12 @@ asmlinkage long sys_sched_setparam(pid_t pid,
 asmlinkage long sys_sched_setattr(pid_t pid,
 					struct sched_attr __user *attr,
 					unsigned int flags);
+asmlinkage long sys_talkman_sched_setattr(pid_t pid,
+					struct sched_attr __user *attr,
+					unsigned int flags);
+asmlinkage long sys_talkman_sched_getattr(pid_t pid,
+					struct sched_attr __user *attr,
+					unsigned int size, unsigned int flags);
 asmlinkage long sys_sched_getscheduler(pid_t pid);
 asmlinkage long sys_sched_getparam(pid_t pid,
 					struct sched_param __user *param);

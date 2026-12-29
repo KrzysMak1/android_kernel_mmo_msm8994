@@ -222,4 +222,6 @@ cond_syscall(sys_pidfd_send_signal);
 cond_syscall(sys_pidfd_open);
 cond_syscall(sys_close_range);
 cond_syscall(sys_process_madvise);
+cond_syscall(sys_talkman_sched_setattr);
+cond_syscall(sys_talkman_sched_getattr);
 cond_syscall(compat_sys_process_madvise);

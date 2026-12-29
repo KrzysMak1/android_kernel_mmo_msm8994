@@ -5695,7 +5695,7 @@ static bool check_same_owner(struct task_struct *p)
 
 static int __sched_setscheduler(struct task_struct *p,
 				const struct sched_attr *attr,
-				bool user)
+				bool user, bool basic_attr)
 {
 	int retval, oldprio, oldpolicy = -1, on_rq, running;
 	int policy = attr->sched_policy;
@@ -5703,6 +5703,7 @@ static int __sched_setscheduler(struct task_struct *p,
 	const struct sched_class *prev_class;
 	struct rq *rq;
 	int reset_on_fork;
+	bool unprivileged;
 
 	/* may grab non-irq protected spin_locks */
 	BUG_ON(in_interrupt());
@@ -5712,8 +5713,12 @@ recheck:
 		reset_on_fork = p->sched_reset_on_fork;
 		policy = oldpolicy = p->policy;
 	} else {
-		reset_on_fork = !!(policy & SCHED_RESET_ON_FORK);
-		policy &= ~SCHED_RESET_ON_FORK;
+		if (basic_attr)
+			reset_on_fork = !!(attr->sched_flags & SCHED_FLAG_RESET_ON_FORK);
+		else {
+			reset_on_fork = !!(policy & SCHED_RESET_ON_FORK);
+			policy &= ~SCHED_RESET_ON_FORK;
+		}
 
 		if (policy != SCHED_FIFO && policy != SCHED_RR &&
 				policy != SCHED_NORMAL && policy != SCHED_BATCH &&
@@ -5736,7 +5741,8 @@ recheck:
 	/*
 	 * Allow unprivileged RT tasks to decrease priority:
 	 */
-	if (user && !capable(CAP_SYS_NICE)) {
+	unprivileged = user && !capable(CAP_SYS_NICE);
+	if (unprivileged) {
 		if (fair_policy(policy)) {
 			if (!can_nice(p, attr->sched_nice))
 				return -EPERM;
@@ -5797,6 +5803,13 @@ recheck:
 		return -EINVAL;
 	}
 
+	/* Do not let a concurrent flag update escape the existing CAP check. */
+	if (basic_attr && unprivileged && p->sched_reset_on_fork &&
+	    !reset_on_fork) {
+		task_rq_unlock(rq, p, &flags);
+		return -EPERM;
+	}
+
 	/*
 	 * If not changing anything there's no need to proceed further:
 	 */
@@ -5806,6 +5819,8 @@ recheck:
 		if (rt_policy(policy) && attr->sched_priority != p->rt_priority)
 			goto change;
 
+		if (basic_attr)
+			p->sched_reset_on_fork = reset_on_fork;
 		task_rq_unlock(rq, p, &flags);
 		return 0;
 	}
@@ -5873,13 +5888,13 @@ int sched_setscheduler(struct task_struct *p, int policy,
 		.sched_policy   = policy,
 		.sched_priority = param->sched_priority
 	};
-	return __sched_setscheduler(p, &attr, true);
+	return __sched_setscheduler(p, &attr, true, false);
 }
 EXPORT_SYMBOL_GPL(sched_setscheduler);
 
 int sched_setattr(struct task_struct *p, const struct sched_attr *attr)
 {
-	return __sched_setscheduler(p, attr, true);
+	return __sched_setscheduler(p, attr, true, false);
 }
 EXPORT_SYMBOL_GPL(sched_setattr);
 
@@ -5901,7 +5916,7 @@ int sched_setscheduler_nocheck(struct task_struct *p, int policy,
 		.sched_policy   = policy,
 		.sched_priority = param->sched_priority
 	};
-	return __sched_setscheduler(p, &attr, false);
+	return __sched_setscheduler(p, &attr, false, false);
 }
 EXPORT_SYMBOL(sched_setscheduler_nocheck);
 
@@ -6031,9 +6046,67 @@ SYSCALL_DEFINE2(sched_setparam, pid_t, pid, struct sched_param __user *, param)
  * @pid: the pid in question.
  * @attr: structure containing the extended parameters.
  */
+#ifdef CONFIG_TALKMAN_SCHED_ATTR_BASIC
+/*
+ * Expose only policies the vendor scheduler implements truthfully.
+ * Compatibility tasks may also use the historical policy reset bit.
+ */
+static int talkman_sched_setattr_basic(pid_t pid, struct sched_attr __user *uattr,
+				      unsigned int flags, bool compat_legacy)
+{
+	struct sched_attr attr;
+	struct task_struct *p;
+	int retval;
+
+	if (!uattr || pid < 0 || flags)
+		return -EINVAL;
+
+	retval = sched_copy_attr(uattr, &attr);
+	if (retval)
+		return retval;
+
+	if ((int)attr.sched_policy < 0 ||
+	    (attr.sched_flags & ~SCHED_FLAG_RESET_ON_FORK))
+		return -EINVAL;
+
+	if (compat_legacy && (attr.sched_policy & SCHED_RESET_ON_FORK)) {
+		attr.sched_policy &= ~SCHED_RESET_ON_FORK;
+		attr.sched_flags |= SCHED_FLAG_RESET_ON_FORK;
+	}
+
+	/* This tree converts FIFO to RR and has no deadline scheduler. */
+	if (attr.sched_policy == SCHED_FIFO || attr.sched_runtime ||
+	    attr.sched_deadline || attr.sched_period)
+		return -EOPNOTSUPP;
+
+	if (attr.sched_policy != SCHED_NORMAL &&
+	    attr.sched_policy != SCHED_BATCH &&
+	    attr.sched_policy != SCHED_IDLE &&
+	    attr.sched_policy != SCHED_RR)
+		return -EINVAL;
+
+	rcu_read_lock();
+	retval = -ESRCH;
+	p = find_process_by_pid(pid);
+	if (p)
+		retval = __sched_setscheduler(p, &attr, true, true);
+	rcu_read_unlock();
+	return retval;
+}
+
+SYSCALL_DEFINE3(talkman_sched_setattr, pid_t, pid,
+		struct sched_attr __user *, uattr, unsigned int, flags)
+{
+	return talkman_sched_setattr_basic(pid, uattr, flags, false);
+}
+#endif
+
 SYSCALL_DEFINE3(sched_setattr, pid_t, pid, struct sched_attr __user *, uattr,
 			       unsigned int, flags)
 {
+#ifdef CONFIG_TALKMAN_SCHED_ATTR_BASIC
+	return talkman_sched_setattr_basic(pid, uattr, flags, true);
+#else
 	struct sched_attr attr;
 	struct task_struct *p;
 	int retval;
@@ -6052,6 +6125,7 @@ SYSCALL_DEFINE3(sched_setattr, pid_t, pid, struct sched_attr __user *, uattr,
 	rcu_read_unlock();
 
 	return retval;
+#endif
 }
 
 /**
@@ -6165,14 +6239,18 @@ err_size:
  * @attr: structure containing the extended parameters.
  * @size: sizeof(attr) for fwd/bwd comp.
  */
-SYSCALL_DEFINE4(sched_getattr, pid_t, pid, struct sched_attr __user *, uattr,
-		unsigned int, size, unsigned int, flags)
+static int do_sched_getattr(pid_t pid, struct sched_attr __user *uattr,
+		unsigned int size, unsigned int flags)
 {
 	struct sched_attr attr = {
 		.size = sizeof(struct sched_attr),
 	};
 	struct task_struct *p;
 	int retval;
+#ifdef CONFIG_TALKMAN_SCHED_ATTR_BASIC
+	struct rq *rq;
+	unsigned long irqflags;
+#endif
 
 	if (!uattr || pid < 0 || size > PAGE_SIZE ||
 	    size < SCHED_ATTR_SIZE_VER0 || flags)
@@ -6188,11 +6266,30 @@ SYSCALL_DEFINE4(sched_getattr, pid_t, pid, struct sched_attr __user *, uattr,
 	if (retval)
 		goto out_unlock;
 
+	/* Snapshot the actual policy and priority under their owner locks. */
+#ifdef CONFIG_TALKMAN_SCHED_ATTR_BASIC
+	rq = task_rq_lock(p, &irqflags);
+#endif
 	attr.sched_policy = p->policy;
+#ifdef CONFIG_TALKMAN_SCHED_ATTR_BASIC
+	if (attr.sched_policy != SCHED_NORMAL &&
+	    attr.sched_policy != SCHED_BATCH &&
+	    attr.sched_policy != SCHED_IDLE &&
+	    attr.sched_policy != SCHED_RR) {
+		task_rq_unlock(rq, p, &irqflags);
+		retval = -EOPNOTSUPP;
+		goto out_unlock;
+	}
+	if (p->sched_reset_on_fork)
+		attr.sched_flags |= SCHED_FLAG_RESET_ON_FORK;
+#endif
 	if (task_has_rt_policy(p))
 		attr.sched_priority = p->rt_priority;
 	else
 		attr.sched_nice = TASK_NICE(p);
+#ifdef CONFIG_TALKMAN_SCHED_ATTR_BASIC
+	task_rq_unlock(rq, p, &irqflags);
+#endif
 
 	rcu_read_unlock();
 
@@ -6203,6 +6300,21 @@ out_unlock:
 	rcu_read_unlock();
 	return retval;
 }
+
+SYSCALL_DEFINE4(sched_getattr, pid_t, pid, struct sched_attr __user *, uattr,
+		unsigned int, size, unsigned int, flags)
+{
+	return do_sched_getattr(pid, uattr, size, flags);
+}
+
+#ifdef CONFIG_TALKMAN_SCHED_ATTR_BASIC
+SYSCALL_DEFINE4(talkman_sched_getattr, pid_t, pid,
+		struct sched_attr __user *, uattr, unsigned int, size,
+		unsigned int, flags)
+{
+	return do_sched_getattr(pid, uattr, size, flags);
+}
+#endif
 
 static int __set_cpus_allowed_ptr(struct task_struct *p,
 				  const struct cpumask *new_mask, bool check);
