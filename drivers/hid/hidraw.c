@@ -150,6 +150,14 @@ static ssize_t hidraw_send_report(struct file *file, const char __user *buffer, 
 		goto out_free;
 	}
 
+#ifdef CONFIG_TALKMAN_UHID_CREATE2_INPUT2
+	/* Feature SET stays on the legacy callback; no UHID_SET_REPORT yet. */
+	if (report_type == HID_OUTPUT_REPORT && dev->ll_driver &&
+	    dev->ll_driver->output_report) {
+		ret = dev->ll_driver->output_report(dev, buf, count);
+		goto out_free;
+	}
+#endif
 	ret = dev->hid_output_raw_report(dev, buf, count, report_type);
 out_free:
 	kfree(buf);
@@ -216,7 +224,17 @@ static ssize_t hidraw_get_report(struct file *file, char __user *buffer, size_t 
 		goto out_free;
 	}
 
+#ifdef CONFIG_TALKMAN_UHID_CREATE2_INPUT2
+	if (dev->ll_driver && dev->ll_driver->raw_request) {
+		ret = dev->ll_driver->raw_request(dev, report_number, buf, count,
+						 report_type, HID_REQ_GET_REPORT);
+		goto got_report;
+	}
+#endif
 	ret = dev->hid_get_raw_report(dev, report_number, buf, count, report_type);
+#ifdef CONFIG_TALKMAN_UHID_CREATE2_INPUT2
+got_report:
+#endif
 
 	if (ret < 0)
 		goto out_free;
