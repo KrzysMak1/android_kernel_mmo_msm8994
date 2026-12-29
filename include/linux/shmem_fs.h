@@ -60,6 +60,16 @@ extern struct page *shmem_read_mapping_page_gfp(struct address_space *mapping,
 extern void shmem_truncate_range(struct inode *inode, loff_t start, loff_t end);
 extern int shmem_unuse(swp_entry_t entry, struct page *page);
 
+#ifdef CONFIG_SHMEM
+extern int shmem_check_mmap_seals(struct file *file, vm_flags_t *vm_flags);
+#else
+static inline int shmem_check_mmap_seals(struct file *file,
+					vm_flags_t *vm_flags)
+{
+	return 0;
+}
+#endif
+
 static inline struct page *shmem_read_mapping_page(
 				struct address_space *mapping, pgoff_t index)
 {
