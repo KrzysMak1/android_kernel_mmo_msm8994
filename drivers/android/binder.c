@@ -40,6 +40,7 @@
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/pid_namespace.h>
 #include <linux/security.h>
 
@@ -336,6 +337,7 @@ struct binder_buffer {
 	size_t extra_buffers_size;
 	void *data;
 	int pid;
+	bool clear_on_free;
 };
 
 enum binder_deferred_state {
@@ -946,6 +948,7 @@ static struct binder_buffer *binder_alloc_buf(struct binder_proc *proc,
 	buffer->async_transaction = is_async;
 	buffer->pid = pid;
 	buffer->oneway_spam_suspect = 0;
+	buffer->clear_on_free = false;
 	if (is_async) {
 		proc->free_async_space -= size + sizeof(struct binder_buffer);
 		binder_debug(BINDER_DEBUG_BUFFER_ALLOC_ASYNC,
@@ -1044,6 +1047,12 @@ static void binder_free_buf(struct binder_proc *proc,
 	BUG_ON(buffer->transaction != NULL);
 	BUG_ON(buffer->data < proc->buffer);
 	BUG_ON(buffer->data > proc->buffer + proc->buffer_size);
+
+	/* Clear this allocation before unmapping its pages or merging it. */
+	if (buffer->clear_on_free) {
+		memzero_explicit(buffer->data, buffer_size);
+		buffer->clear_on_free = false;
+	}
 
 	if (buffer->async_transaction) {
 		proc->free_async_space += size + sizeof(struct binder_buffer);
@@ -2249,6 +2258,7 @@ static void binder_transaction(struct binder_proc *proc,
 		return_error = BR_FAILED_REPLY;
 		goto err_binder_alloc_buf_failed;
 	}
+	t->buffer->clear_on_free = !!(t->flags & TF_CLEAR_BUF);
 	if (secctx) {
 		size_t buf_offset = ALIGN(tr->data_size, sizeof(void *)) +
 				     ALIGN(tr->offsets_size, sizeof(void *)) +
