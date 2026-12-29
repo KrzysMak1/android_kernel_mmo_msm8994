@@ -82,6 +82,19 @@ source "net/netlabel/Kconfig"
 
 endif # if INET
 
+config TALKMAN_FIB_UID_RANGE
+	bool "Experimental modern UID range routing ABI"
+	depends on INET && IP_MULTIPLE_TABLES && IPV6_MULTIPLE_TABLES
+	depends on !USER_NS && !UIDGID_STRICT_TYPE_CHECKS
+	depends on DECNET = n
+	depends on !IP_MROUTE_MULTIPLE_TABLES && !IPV6_MROUTE_MULTIPLE_TABLES
+	default n
+	help
+	  Use the modern combined FRA_UID_RANGE selector for IPv4 and IPv6
+	  policy routing instead of the legacy two-attribute UID selector.
+	  Requires userspace which uses the corresponding modern wire format.
+	  The legacy and modern formats must not be mixed.
+
 config ANDROID_PARANOID_NETWORK
 	bool "Only allow certain groups to create sockets"
 	default y
