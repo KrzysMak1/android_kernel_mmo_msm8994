@@ -293,6 +293,27 @@ errout:
 	return err;
 }
 
+/*
+ * This legacy ABI uses separate 18/19 UID endpoints.  A newer userspace
+ * sends its combined UID range as attribute 20.  Do not silently drop
+ * that selector and install or delete an unrestricted rule.
+ */
+#define FIB_RULES_MODERN_UID_RANGE 20
+
+static int fib_reject_modern_uid_range(const struct nlmsghdr *nlh)
+{
+	const struct nlattr *nla;
+	int rem;
+
+	nlmsg_for_each_attr(nla, nlh, sizeof(struct fib_rule_hdr), rem) {
+		if (nla_type(nla) == FIB_RULES_MODERN_UID_RANGE)
+			return -EOPNOTSUPP;
+	}
+
+	/* Preserve the parser's acceptance of an unpadded final attribute. */
+	return rem > 0 ? -EINVAL : 0;
+}
+
 static int fib_nl_newrule(struct sk_buff *skb, struct nlmsghdr* nlh)
 {
 	struct net *net = sock_net(skb->sk);
@@ -303,6 +324,10 @@ static int fib_nl_newrule(struct sk_buff *skb, struct nlmsghdr* nlh)
 	int err = -EINVAL, unresolved = 0;
 
 	if (nlh->nlmsg_len < nlmsg_msg_size(sizeof(*frh)))
+		goto errout;
+
+	err = fib_reject_modern_uid_range(nlh);
+	if (err < 0)
 		goto errout;
 
 	ops = lookup_rules_ops(net, frh->family);
@@ -465,6 +490,10 @@ static int fib_nl_delrule(struct sk_buff *skb, struct nlmsghdr* nlh)
 	int err = -EINVAL;
 
 	if (nlh->nlmsg_len < nlmsg_msg_size(sizeof(*frh)))
+		goto errout;
+
+	err = fib_reject_modern_uid_range(nlh);
+	if (err < 0)
 		goto errout;
 
 	ops = lookup_rules_ops(net, frh->family);
