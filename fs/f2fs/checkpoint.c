@@ -1014,8 +1014,16 @@ retry_flush_dents:
 		goto retry_flush_dents;
 	}
 
+	/*
+	 * Blocks are charged under f2fs_lock_op() or, when preallocating for a
+	 * buffered write, under node_change alone.  Exclude both from before
+	 * the quota files are written until the node blocks are.
+	 */
+	down_write(&sbi->node_change);
+
 	/* bring hidden quota files up to the counts of this checkpoint */
 	if (f2fs_quota_flush_for_cp(sbi)) {
+		up_write(&sbi->node_change);
 		f2fs_unlock_all(sbi);
 		f2fs_quota_wait_for_cp(sbi);
 		cond_resched();
@@ -1026,8 +1034,6 @@ retry_flush_dents:
 	 * POR: we should ensure that there are no dirty node pages
 	 * until finishing nat/sit flush. inode->i_blocks can be updated.
 	 */
-	down_write(&sbi->node_change);
-
 	if (get_pages(sbi, F2FS_DIRTY_IMETA)) {
 		up_write(&sbi->node_change);
 		f2fs_unlock_all(sbi);
