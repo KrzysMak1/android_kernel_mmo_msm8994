@@ -114,6 +114,19 @@ struct f2fs_mount_info {
 
 #define F2FS_FEATURE_ENCRYPT	0x0001
 #define F2FS_FEATURE_BLKZONED	0x0002
+#define F2FS_FEATURE_QUOTA_INO	0x0080
+#define F2FS_FEATURE_LOST_FOUND	0x0200
+#define F2FS_FEATURE_VERITY	0x0400
+/*
+ * Features that leave the layout known to this version unchanged.  Others
+ * (extra_attr, project_quota, inode_checksum, casefold, compression, ...)
+ * move or reinterpret inode fields: writing to such a volume damages it.
+ */
+#define F2FS_FEATURE_LAYOUT_SAFE	(F2FS_FEATURE_ENCRYPT |		\
+					 F2FS_FEATURE_BLKZONED |	\
+					 F2FS_FEATURE_QUOTA_INO |	\
+					 F2FS_FEATURE_LOST_FOUND |	\
+					 F2FS_FEATURE_VERITY)
 
 #define F2FS_HAS_FEATURE(sb, mask)					\
 	((F2FS_SB(sb)->raw_super->feature & cpu_to_le32(mask)) != 0)
