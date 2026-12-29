@@ -12,6 +12,7 @@
 #include <linux/mm.h>
 #include <linux/vmacache.h>
 #include <linux/shm.h>
+#include <linux/shmem_fs.h>
 #include <linux/mman.h>
 #include <linux/pagemap.h>
 #include <linux/swap.h>
@@ -1542,6 +1543,16 @@ static unsigned long __mmap_region(struct file *file, unsigned long addr,
 	int error;
 	struct rb_node **rb_link, *rb_parent;
 	unsigned long charged = 0;
+
+	/*
+	 * A merged VMA does not call the file's mmap callback.  Apply the
+	 * shmem future-write restrictions before attempting to merge.
+	 */
+	if (file) {
+		error = shmem_check_mmap_seals(file, &vm_flags);
+		if (error)
+			return error;
+	}
 
 	/* Check against address space limit. */
 	if (!may_expand_vm(mm, len >> PAGE_SHIFT)) {

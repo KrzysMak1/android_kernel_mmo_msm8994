@@ -1381,26 +1381,43 @@ out_nomem:
 	return retval;
 }
 
-static int shmem_mmap(struct file *file, struct vm_area_struct *vma)
+/*
+ * Check before a new mapping can be merged into an existing VMA, and
+ * again from the shmem mmap callback for newly allocated VMAs.
+ */
+int shmem_check_mmap_seals(struct file *file, vm_flags_t *vm_flags)
 {
-        struct inode *inode = file->f_path.dentry->d_inode;
-	struct shmem_inode_info *info = SHMEM_I(inode);
+	struct shmem_inode_info *info;
 
-	if (info->seals & F_SEAL_FUTURE_WRITE) {
+	if (file->f_op != &shmem_file_operations)
+		return 0;
+
+	info = SHMEM_I(file_inode(file));
+	if (ACCESS_ONCE(info->seals) & F_SEAL_FUTURE_WRITE) {
 		/*
 		 * New PROT_WRITE and MAP_SHARED mmaps are not allowed when
 		 * "future write" seal active.
 		 */
-		if ((vma->vm_flags & VM_SHARED) && (vma->vm_flags & VM_WRITE))
+		if ((*vm_flags & VM_SHARED) && (*vm_flags & VM_WRITE))
 			return -EPERM;
 
 		/*
-		 * Since the F_SEAL_FUTURE_WRITE seals allow for a MAP_SHARED
-		 * read-only mapping, take care to not allow mprotect to revert
-		 * protections.
+		 * Preserve the existing shmem restriction on VM_MAYWRITE,
+		 * including mappings which are not shared.
 		 */
-		vma->vm_flags &= ~(VM_MAYWRITE);
+		*vm_flags &= ~VM_MAYWRITE;
 	}
+
+	return 0;
+}
+
+static int shmem_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	int error;
+
+	error = shmem_check_mmap_seals(file, &vma->vm_flags);
+	if (error)
+		return error;
 
 	file_accessed(file);
 	vma->vm_ops = &shmem_vm_ops;
