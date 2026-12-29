@@ -42,6 +42,7 @@
 #include <linux/slab.h>
 #include <linux/pid_namespace.h>
 #include <linux/security.h>
+#include <linux/string.h>
 
 #ifdef CONFIG_ANDROID_BINDER_IPC_32BIT
 #define BINDER_IPC_32BIT 1
@@ -323,10 +324,11 @@ struct binder_buffer {
 	struct rb_node rb_node; /* free entry by size or allocated entry */
 				/* by address */
 	unsigned free:1;
+	unsigned clear_on_free:1;
 	unsigned allow_user_free:1;
 	unsigned async_transaction:1;
 	unsigned oneway_spam_suspect:1;
-	unsigned debug_id:28;
+	unsigned debug_id:27;
 
 	struct binder_transaction *transaction;
 
@@ -936,6 +938,7 @@ static struct binder_buffer *binder_alloc_buf(struct binder_proc *proc,
 
 	rb_erase(best_fit, &proc->free_buffers);
 	buffer->free = 0;
+	buffer->clear_on_free = 0;
 	binder_insert_allocated_buffer(proc, buffer);
 	binder_debug(BINDER_DEBUG_BUFFER_ALLOC,
 		     "%d: binder_alloc_buf size %zd got %pK\n",
@@ -1044,6 +1047,12 @@ static void binder_free_buf(struct binder_proc *proc,
 	BUG_ON(buffer->transaction != NULL);
 	BUG_ON(buffer->data < proc->buffer);
 	BUG_ON(buffer->data > proc->buffer + proc->buffer_size);
+
+	/* The allocated extent remains mapped until the page release below. */
+	if (buffer->clear_on_free) {
+		memzero_explicit(buffer->data, buffer_size);
+		buffer->clear_on_free = 0;
+	}
 
 	if (buffer->async_transaction) {
 		proc->free_async_space += size + sizeof(struct binder_buffer);
@@ -2249,6 +2258,7 @@ static void binder_transaction(struct binder_proc *proc,
 		return_error = BR_FAILED_REPLY;
 		goto err_binder_alloc_buf_failed;
 	}
+	t->buffer->clear_on_free = !!(t->flags & TF_CLEAR_BUF);
 	if (secctx) {
 		size_t buf_offset = ALIGN(tr->data_size, sizeof(void *)) +
 				     ALIGN(tr->offsets_size, sizeof(void *)) +
