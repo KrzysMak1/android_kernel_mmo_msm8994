@@ -1531,6 +1531,16 @@ config TALKMAN_MEMBARRIER_TASK_RCU
 	  This is a prerequisite only; it does not add a membarrier
 	  syscall or claim its synchronization semantics.
 
+config TALKMAN_MEMBARRIER_MM_STATE
+	bool "Experimental Talkman scheduler membarrier mm state"
+	depends on ARM64 && SMP && MMU && TALKMAN_MEMBARRIER_TASK_RCU
+	default n
+	help
+	  Carry private mm registration state and a logical current-mm
+	  runqueue cache through fork, exec, scheduling and lazy-mm
+	  transitions. This is a prerequisite only; no registration
+	  interface, scan, IPI or membarrier syscall is provided.
+
 config EPOLL_PWAIT2
 	bool "Optional time64 epoll_pwait2() support (ARM64)"
 	depends on ARM64 && EPOLL

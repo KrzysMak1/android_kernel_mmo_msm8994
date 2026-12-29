@@ -472,6 +472,9 @@ struct rq {
 	unsigned long nr_uninterruptible;
 
 	struct task_struct *curr, *idle, *stop;
+#ifdef CONFIG_TALKMAN_MEMBARRIER_MM_STATE
+	int talkman_membarrier_state;
+#endif
 	unsigned long next_balance;
 	struct mm_struct *prev_mm;
 

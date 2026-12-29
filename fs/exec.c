@@ -839,6 +839,9 @@ static int exec_mmap(struct mm_struct *mm)
 {
 	struct task_struct *tsk;
 	struct mm_struct *old_mm, *active_mm;
+#ifdef CONFIG_TALKMAN_MEMBARRIER_MM_STATE
+	unsigned long flags;
+#endif
 
 	/* Notify parent that we're no longer interested in the old VM */
 	tsk = current;
@@ -860,9 +863,16 @@ static int exec_mmap(struct mm_struct *mm)
 		}
 	}
 	task_lock(tsk);
+#ifdef CONFIG_TALKMAN_MEMBARRIER_MM_STATE
+	local_irq_save(flags);
+	talkman_membarrier_exec_mmap(mm);
+#endif
 	active_mm = tsk->active_mm;
 	tsk->mm = mm;
 	tsk->active_mm = mm;
+#ifdef CONFIG_TALKMAN_MEMBARRIER_MM_STATE
+	local_irq_restore(flags);
+#endif
 	activate_mm(active_mm, mm);
 	tsk->mm->vmacache_seqnum = 0;
 	vmacache_flush(tsk);

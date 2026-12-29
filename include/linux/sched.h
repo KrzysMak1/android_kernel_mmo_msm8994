@@ -2380,6 +2380,10 @@ static inline unsigned long sigsp(unsigned long sp, struct ksignal *ksig)
  * Routines for handling mm_structs
  */
 extern struct mm_struct * mm_alloc(void);
+#ifdef CONFIG_TALKMAN_MEMBARRIER_MM_STATE
+void talkman_membarrier_exec_mmap(struct mm_struct *mm);
+void talkman_membarrier_update_current_mm(struct mm_struct *mm);
+#endif
 
 /* mmdrop drops the mm and the page tables */
 extern void __mmdrop(struct mm_struct *);

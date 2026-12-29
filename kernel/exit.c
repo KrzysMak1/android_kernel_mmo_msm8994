@@ -457,6 +457,9 @@ static void exit_mm(struct task_struct * tsk)
 	struct mm_struct *mm = tsk->mm;
 	struct core_state *core_state;
 	int mm_released;
+#ifdef CONFIG_TALKMAN_MEMBARRIER_MM_STATE
+	unsigned long flags;
+#endif
 
 	mm_release(tsk, mm);
 	if (!mm)
@@ -497,7 +500,16 @@ static void exit_mm(struct task_struct * tsk)
 	BUG_ON(mm != tsk->active_mm);
 	/* more a memory barrier than a real lock */
 	task_lock(tsk);
+#ifdef CONFIG_TALKMAN_MEMBARRIER_MM_STATE
+	/* Order prior user accesses before clearing the logical mm. */
+	smp_mb();
+	local_irq_save(flags);
+#endif
 	tsk->mm = NULL;
+#ifdef CONFIG_TALKMAN_MEMBARRIER_MM_STATE
+	talkman_membarrier_update_current_mm(NULL);
+	local_irq_restore(flags);
+#endif
 	up_read(&mm->mmap_sem);
 	enter_lazy_tlb(mm, current);
 	task_unlock(tsk);

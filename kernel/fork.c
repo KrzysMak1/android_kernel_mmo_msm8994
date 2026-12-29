@@ -634,6 +634,9 @@ struct mm_struct *mm_alloc(void)
 		return NULL;
 
 	memset(mm, 0, sizeof(*mm));
+#ifdef CONFIG_TALKMAN_MEMBARRIER_MM_STATE
+	atomic_set(&mm->talkman_membarrier_state, 0);
+#endif
 	mm_init_cpumask(mm);
 	return mm_init(mm, current);
 }
@@ -883,6 +886,11 @@ struct mm_struct *dup_mm(struct task_struct *tsk)
 		goto fail_nomem;
 
 	memcpy(mm, oldmm, sizeof(*mm));
+#ifdef CONFIG_TALKMAN_MEMBARRIER_MM_STATE
+	/* Like upstream, fork inherits registration; exec clears it. */
+	atomic_set(&mm->talkman_membarrier_state,
+		   atomic_read(&oldmm->talkman_membarrier_state));
+#endif
 	mm_init_cpumask(mm);
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
