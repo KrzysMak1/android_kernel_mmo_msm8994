@@ -2354,6 +2354,13 @@ static int f2fs_move_file_range(struct file *file_in, loff_t pos_in,
 		goto out_unlock;
 	}
 
+	/* a negative pos_out is a huge one here */
+	ret = -EFBIG;
+	if ((u64)pos_out > dst->i_sb->s_maxbytes ||
+			len > dst->i_sb->s_maxbytes - pos_out)
+		goto out_unlock;
+	ret = -EINVAL;
+
 	dst_osize = dst->i_size;
 	if (pos_out + olen > dst->i_size)
 		dst_max_i_size = pos_out + olen;

@@ -1704,8 +1704,14 @@ static const struct export_operations f2fs_export_ops = {
 
 static loff_t max_file_blocks(void)
 {
-	loff_t result = (DEF_ADDRS_PER_INODE - F2FS_INLINE_XATTR_ADDRS);
+	loff_t result = 0;
 	loff_t leaf_count = ADDRS_PER_BLOCK;
+
+	/*
+	 * The addresses held by the inode itself are not counted: how many
+	 * there are depends on the inline xattr and extra attribute sizes.
+	 * This also leaves room for lookups just past the last block.
+	 */
 
 	/* two direct node blocks */
 	result += (leaf_count * 2);
