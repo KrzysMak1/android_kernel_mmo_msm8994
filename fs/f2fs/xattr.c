@@ -466,6 +466,8 @@ static inline int write_all_xattrs(struct inode *inode, __u32 hsize,
 			}
 			inline_addr = inline_xattr_addr(page);
 			f2fs_wait_on_page_writeback(page, NODE, true);
+			/* or the change is lost if the clean page is dropped */
+			set_page_dirty(page);
 		}
 		memcpy(inline_addr, txattr_addr, inline_size);
 		f2fs_put_page(page, 1);
