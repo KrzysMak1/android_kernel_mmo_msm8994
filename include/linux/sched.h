@@ -1531,6 +1531,10 @@ struct task_struct {
 #endif /* CONFIG_NUMA_BALANCING */
 
 	struct rcu_head rcu;
+#ifdef CONFIG_TALKMAN_MEMBARRIER_TASK_RCU
+	/* Separate from the release_task() RCU reference. */
+	struct rcu_head talkman_sched_rcu;
+#endif
 
 	/*
 	 * cache last used pipe for splice

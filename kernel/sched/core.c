@@ -3662,6 +3662,17 @@ prepare_task_switch(struct rq *rq, struct task_struct *prev,
 	prepare_arch_switch(next);
 }
 
+#ifdef CONFIG_TALKMAN_MEMBARRIER_TASK_RCU
+static void talkman_put_sched_task_rcu(struct rcu_head *head)
+{
+	struct task_struct *tsk = container_of(head, struct task_struct,
+					     talkman_sched_rcu);
+
+	/* Drop only the scheduler's existing reference. */
+	put_task_struct(tsk);
+}
+#endif
+
 /**
  * finish_task_switch - clean up after a task-switch
  * @rq: runqueue associated with task-switch
@@ -3712,7 +3723,12 @@ static void finish_task_switch(struct rq *rq, struct task_struct *prev)
 		 * task and put them back on the free list.
 		 */
 		kprobe_flush_task(prev);
+#ifdef CONFIG_TALKMAN_MEMBARRIER_TASK_RCU
+		/* A runqueue RCU reader may still have observed prev. */
+		call_rcu(&prev->talkman_sched_rcu, talkman_put_sched_task_rcu);
+#else
 		put_task_struct(prev);
+#endif
 	}
 
 	tick_nohz_task_switch(current);
@@ -4828,7 +4844,12 @@ need_resched:
 
 	if (likely(prev != next)) {
 		rq->nr_switches++;
+#ifdef CONFIG_TALKMAN_MEMBARRIER_TASK_RCU
+		/* Readers may not observe pick_next_task() updates. */
+		RCU_INIT_POINTER(ACCESS_ONCE(rq->curr), next);
+#else
 		rq->curr = next;
+#endif
 		prev->yield_count = 0;
 		++*switch_count;
 
@@ -6810,7 +6831,12 @@ void __cpuinit init_idle(struct task_struct *idle, int cpu)
 	__set_task_cpu(idle, cpu);
 	rcu_read_unlock();
 
+#ifdef CONFIG_TALKMAN_MEMBARRIER_TASK_RCU
+	rq->idle = idle;
+	rcu_assign_pointer(ACCESS_ONCE(rq->curr), idle);
+#else
 	rq->curr = rq->idle = idle;
+#endif
 #if defined(CONFIG_SMP)
 	idle->on_cpu = 1;
 #endif

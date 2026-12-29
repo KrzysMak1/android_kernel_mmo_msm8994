@@ -364,6 +364,10 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 	 * parent)
 	 */
 	atomic_set(&tsk->usage, 2);
+#ifdef CONFIG_TALKMAN_MEMBARRIER_TASK_RCU
+	tsk->talkman_sched_rcu.next = NULL;
+	tsk->talkman_sched_rcu.func = NULL;
+#endif
 #ifdef CONFIG_BLK_DEV_IO_TRACE
 	tsk->btrace_seq = 0;
 #endif
