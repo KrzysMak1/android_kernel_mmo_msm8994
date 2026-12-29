@@ -701,6 +701,9 @@ static int __f2fs_tmpfile(struct inode *dir, struct dentry *dentry,
 	}
 
 	f2fs_lock_op(sbi);
+	err = dquot_alloc_inode(inode);
+	if (err)
+		goto out_uncharged;
 	err = acquire_orphan_inode(sbi);
 	if (err)
 		goto out;
@@ -733,6 +736,10 @@ release_out:
 	release_orphan_inode(sbi);
 out:
 	handle_failed_inode(inode);
+	return err;
+out_uncharged:
+	f2fs_unlock_op(sbi);
+	f2fs_drop_uncharged_inode(inode);
 	return err;
 }
 

@@ -220,6 +220,20 @@ static int do_read_inode(struct inode *inode)
 
 	get_inline_info(inode, ri);
 
+	/*
+	 * Inline data would be returned without decryption or verification.
+	 * It is never written for such files.
+	 */
+	if (f2fs_has_inline_data(inode) && S_ISREG(inode->i_mode) &&
+			(file_is_encrypt(inode) || f2fs_verity_file(inode))) {
+		f2fs_msg(inode->i_sb, KERN_WARNING,
+			"inode %lu: inline data on an encrypted or verity file, run fsck",
+			inode->i_ino);
+		set_sbi_flag(sbi, SBI_NEED_FSCK);
+		f2fs_put_page(node_page, 1);
+		return -EINVAL;
+	}
+
 	fi->i_extra_isize = 0;
 	if (ri->i_inline & F2FS_EXTRA_ATTR) {
 		unsigned int size = le16_to_cpu(ri->i_extra_isize);

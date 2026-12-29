@@ -137,6 +137,16 @@ static int f2fs_begin_enable_verity(struct file *filp)
 	/* and have the leftovers removed before the file can grow */
 	file_need_truncate(inode);
 
+	/*
+	 * Put both flags into a checkpoint before anything is written there:
+	 * whichever copy of the inode recovery starts from then has them.
+	 */
+	err = f2fs_sync_fs(inode->i_sb, 1);
+	if (err) {
+		file_dont_truncate(inode);
+		return err;
+	}
+
 	set_inode_flag(inode, FI_VERITY_IN_PROGRESS);
 	return 0;
 }
@@ -160,7 +170,11 @@ static int f2fs_end_enable_verity(struct file *filp, const void *desc,
 	if (err)
 		goto cleanup;
 
-	err = filemap_write_and_wait(inode->i_mapping);
+	/*
+	 * filemap_write_and_wait() here waits only up to i_size, and all of
+	 * this is past it.
+	 */
+	err = filemap_write_and_wait_range(inode->i_mapping, 0, LLONG_MAX);
 	if (err)
 		goto cleanup;
 
@@ -171,6 +185,13 @@ static int f2fs_end_enable_verity(struct file *filp, const void *desc,
 	 * which cannot be opened.
 	 */
 	err = f2fs_sync_fs(inode->i_sb, 1);
+	if (err)
+		goto cleanup;
+	/*
+	 * A checkpoint does not wait for data writes, and none is written if
+	 * one has just run: flush the cache of the device in any case.
+	 */
+	err = f2fs_issue_flush(F2FS_I_SB(inode));
 	if (err)
 		goto cleanup;
 

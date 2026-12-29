@@ -1381,6 +1381,15 @@ got_it:
 		}
 
 		/*
+		 * GC moves encrypted and verity blocks through META_MAPPING and
+		 * may still be writing any of them, not only the first one of
+		 * the bio which f2fs_grab_bio() waits for.
+		 */
+		if (f2fs_post_read_required(inode))
+			f2fs_wait_on_encrypted_page_writeback(F2FS_I_SB(inode),
+								block_nr);
+
+		/*
 		 * This page will go to BIO.  Do we need to send this
 		 * BIO off first?
 		 */

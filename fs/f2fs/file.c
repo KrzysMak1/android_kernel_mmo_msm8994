@@ -1628,6 +1628,9 @@ static int f2fs_ioc_getflags(struct file *filp, unsigned long arg)
 	struct inode *inode = file_inode(filp);
 	struct f2fs_inode_info *fi = F2FS_I(inode);
 	unsigned int flags = fi->i_flags & FS_FL_USER_VISIBLE;
+
+	if (f2fs_verity_file(inode))
+		flags |= FS_VERITY_FL;
 	return put_user(flags, (int __user *)arg);
 }
 
@@ -2353,6 +2356,13 @@ static int f2fs_move_file_range(struct file *file_in, loff_t pos_in,
 		ret = 0;
 		goto out_unlock;
 	}
+
+	/* a negative pos_out is a huge one here */
+	ret = -EFBIG;
+	if ((u64)pos_out > dst->i_sb->s_maxbytes ||
+			len > dst->i_sb->s_maxbytes - pos_out)
+		goto out_unlock;
+	ret = -EINVAL;
 
 	dst_osize = dst->i_size;
 	if (pos_out + olen > dst->i_size)

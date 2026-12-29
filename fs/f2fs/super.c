@@ -850,6 +850,7 @@ static int f2fs_remount(struct super_block *sb, int *flags, char *data)
 	int err, active_logs;
 	bool need_restart_gc = false;
 	bool need_stop_gc = false;
+	bool need_resume_quota = false;
 	bool no_extent_cache = !test_opt(sbi, EXTENT_CACHE);
 #ifdef CONFIG_F2FS_FAULT_INJECTION
 	struct f2fs_fault_info ffi = sbi->fault_info;
@@ -897,6 +898,7 @@ static int f2fs_remount(struct super_block *sb, int *flags, char *data)
 	}
 
 	if (!f2fs_readonly(sb) && (*flags & MS_RDONLY)) {
+		need_resume_quota = sb_any_quota_loaded(sb);
 		err = f2fs_quota_remount_ro(sb);
 		if (err < 0)
 			goto restore_opts;
@@ -974,6 +976,9 @@ restore_opts:
 #ifdef CONFIG_F2FS_FAULT_INJECTION
 	sbi->fault_info = ffi;
 #endif
+	/* still mounted rw: the quota suspended above has to work again */
+	if (need_resume_quota)
+		f2fs_quota_remount_rw(sb);
 	return err;
 }
 
@@ -1704,8 +1709,14 @@ static const struct export_operations f2fs_export_ops = {
 
 static loff_t max_file_blocks(void)
 {
-	loff_t result = (DEF_ADDRS_PER_INODE - F2FS_INLINE_XATTR_ADDRS);
+	loff_t result = 0;
 	loff_t leaf_count = ADDRS_PER_BLOCK;
+
+	/*
+	 * The addresses held by the inode itself are not counted: how many
+	 * there are depends on the inline xattr and extra attribute sizes.
+	 * This also leaves room for lookups just past the last block.
+	 */
 
 	/* two direct node blocks */
 	result += (leaf_count * 2);
