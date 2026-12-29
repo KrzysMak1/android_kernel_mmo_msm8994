@@ -143,3 +143,83 @@ unlock:
 	mmput(mm);
 	return ret;
 }
+
+#ifdef CONFIG_TALKMAN_MEMBARRIER_EXECUTION
+static void talkman_membarrier_ipi_mb(void *unused)
+{
+	/* Pair with the caller's full barriers, even after a task switch. */
+	smp_mb();
+}
+
+/*
+ * Internal prerequisite. Only current's own userspace mm in ordinary
+ * IRQ-enabled process context is supported. A future SYNC_CORE entry
+ * point must return to EL0 through ARM64 exception return.
+ */
+int talkman_membarrier_private_expedited(bool sync_core)
+{
+	int ready_state = sync_core ? TALKMAN_MEMBARRIER_SYNC_CORE_READY :
+				     TALKMAN_MEMBARRIER_PRIVATE_READY;
+	struct mm_struct *mm;
+	cpumask_var_t mask;
+	int cpu, ret = 0;
+
+	mm = get_task_mm(current);
+	if (!mm)
+		return -EINVAL;
+
+	mutex_lock(&talkman_membarrier_ipi_mutex);
+	if ((atomic_read(&mm->talkman_membarrier_state) & ready_state) !=
+	    ready_state) {
+		ret = -EPERM;
+		goto unlock;
+	}
+
+	if (!zalloc_cpumask_var(&mask, GFP_KERNEL)) {
+		ret = -ENOMEM;
+		goto unlock;
+	}
+
+	/* System call entry is not a full memory barrier. */
+	smp_mb();
+	get_online_cpus();
+	rcu_read_lock();
+	for_each_online_cpu(cpu) {
+		struct task_struct *p = rcu_dereference(cpu_rq(cpu)->curr);
+
+		/* No dereference of an unowned task mm. */
+		if (p && ACCESS_ONCE(p->mm) == mm)
+			cpumask_set_cpu(cpu, mask);
+	}
+	rcu_read_unlock();
+
+	preempt_disable();
+	if (sync_core) {
+		/*
+		 * Unlike plain expedited, SYNC_CORE cannot skip the
+		 * calling CPU, even for one mm user or one online CPU.
+		 * Include it after any migration between scan and send.
+		 * ARM64 uses ERET context synchronization on remote
+		 * IRQ return and on both native and compat EL0 return.
+		 * The callback provides the full memory barrier; the
+		 * architecture's exception return supplies core sync.
+		 */
+		cpumask_set_cpu(smp_processor_id(), mask);
+		on_each_cpu_mask(mask, talkman_membarrier_ipi_mb, NULL, true);
+	} else {
+		/* The caller and scheduler supply the local ordering. */
+		smp_call_function_many(mask, talkman_membarrier_ipi_mb, NULL, true);
+	}
+	preempt_enable();
+	put_online_cpus();
+	free_cpumask_var(mask);
+
+	/* Waited for the last callback; syscall exit is not a full mb. */
+	smp_mb();
+
+unlock:
+	mutex_unlock(&talkman_membarrier_ipi_mutex);
+	mmput(mm);
+	return ret;
+}
+#endif
