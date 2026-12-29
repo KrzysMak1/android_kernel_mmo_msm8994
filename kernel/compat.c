@@ -783,9 +783,8 @@ long compat_sys_clock_adjtime(clockid_t which_clock,
 	ret = sys_clock_adjtime(which_clock, (struct timex __user *) &txc);
 	set_fs(oldfs);
 
-	err = compat_put_timex(utp, &txc);
-	if (err)
-		return err;
+	if (ret >= 0 && compat_put_timex(utp, &txc))
+		return -EFAULT;
 
 	return ret;
 }
