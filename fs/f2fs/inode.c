@@ -222,14 +222,18 @@ static int do_read_inode(struct inode *inode)
 
 	/*
 	 * Inline data would be returned without decryption or verification.
-	 * It is never written for such files.
+	 * It is never written for such files. Orphans are loaded before the
+	 * root exists and only to be deleted: refusing one would make the
+	 * whole volume unmountable.
 	 */
-	if (f2fs_has_inline_data(inode) && S_ISREG(inode->i_mode) &&
+	if (inode->i_sb->s_root &&
+			f2fs_has_inline_data(inode) && S_ISREG(inode->i_mode) &&
 			(file_is_encrypt(inode) || f2fs_verity_file(inode))) {
 		f2fs_msg(inode->i_sb, KERN_WARNING,
 			"inode %lu: inline data on an encrypted or verity file, run fsck",
 			inode->i_ino);
 		set_sbi_flag(sbi, SBI_NEED_FSCK);
+		fi->flags = 0;	/* not counted in the statistics */
 		f2fs_put_page(node_page, 1);
 		return -EINVAL;
 	}
@@ -247,6 +251,7 @@ static int do_read_inode(struct inode *inode)
 				"inode %lu: bad extra attribute size %u, run fsck",
 				inode->i_ino, size);
 			set_sbi_flag(sbi, SBI_NEED_FSCK);
+			fi->flags = 0;
 			f2fs_put_page(node_page, 1);
 			return -EINVAL;
 		}

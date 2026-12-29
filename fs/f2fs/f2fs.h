@@ -598,6 +598,8 @@ struct f2fs_map_blocks {
 #define FADVISE_KEEP_SIZE_BIT	0x10
 #define FADVISE_VERITY_BIT	0x40
 #define FADVISE_TRUNC_BIT	0x80
+/* the only hint user space may set through system.advise */
+#define FADVISE_MODIFIABLE_BITS	FADVISE_COLD_BIT
 
 #define file_is_cold(inode)	is_file(inode, FADVISE_COLD_BIT)
 #define file_wrong_pino(inode)	is_file(inode, FADVISE_LOST_PINO_BIT)
