@@ -86,6 +86,16 @@ config F2FS_FS_VERITY
 
 	  If unsure, say N.
 
+config F2FS_FS_EXTRA_ATTR
+	bool "F2FS extra inode attributes, inode checksum and creation time"
+	depends on F2FS_FS
+	help
+	  Mount volumes formatted with the extra_attr, inode_checksum and
+	  inode_crtime features.  Without this option such volumes are
+	  refused.
+
+	  If unsure, say N.
+
 config F2FS_FS_ENCRYPTION
 	bool "F2FS Encryption"
 	depends on F2FS_FS

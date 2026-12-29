@@ -115,9 +115,20 @@ struct f2fs_mount_info {
 
 #define F2FS_FEATURE_ENCRYPT	0x0001
 #define F2FS_FEATURE_BLKZONED	0x0002
+#define F2FS_FEATURE_EXTRA_ATTR	0x0008
+#define F2FS_FEATURE_INODE_CHKSUM	0x0020
 #define F2FS_FEATURE_QUOTA_INO	0x0080
 #define F2FS_FEATURE_LOST_FOUND	0x0200
+#define F2FS_FEATURE_INODE_CRTIME	0x0100
 #define F2FS_FEATURE_VERITY	0x0400
+
+#ifdef CONFIG_F2FS_FS_EXTRA_ATTR
+#define F2FS_FEATURE_LAYOUT_EXTRA	(F2FS_FEATURE_EXTRA_ATTR |	\
+					 F2FS_FEATURE_INODE_CHKSUM |	\
+					 F2FS_FEATURE_INODE_CRTIME)
+#else
+#define F2FS_FEATURE_LAYOUT_EXTRA	0
+#endif
 /*
  * Features that leave the layout known to this version unchanged.  Others
  * (extra_attr, project_quota, inode_checksum, casefold, compression, ...)
@@ -127,7 +138,8 @@ struct f2fs_mount_info {
 					 F2FS_FEATURE_BLKZONED |	\
 					 F2FS_FEATURE_QUOTA_INO |	\
 					 F2FS_FEATURE_LOST_FOUND |	\
-					 F2FS_FEATURE_VERITY)
+					 F2FS_FEATURE_VERITY |		\
+					 F2FS_FEATURE_LAYOUT_EXTRA)
 
 #define F2FS_HAS_FEATURE(sb, mask)					\
 	((F2FS_SB(sb)->raw_super->feature & cpu_to_le32(mask)) != 0)
@@ -476,16 +488,6 @@ static inline void make_dentry_ptr_block(struct inode *inode,
 	d->filename = t->filename;
 }
 
-static inline void make_dentry_ptr_inline(struct inode *inode,
-		struct f2fs_dentry_ptr *d, struct f2fs_inline_dentry *t)
-{
-	d->inode = inode;
-	d->max = NR_INLINE_DENTRY;
-	d->bitmap = &t->dentry_bitmap;
-	d->dentry = t->dentry;
-	d->filename = t->filename;
-}
-
 /*
  * XATTR_NODE_OFFSET stores xattrs to one node block per file keeping -1
  * as its node offset to distinguish from index node blocks.
@@ -616,6 +618,8 @@ struct f2fs_inode_info {
 	unsigned long i_flags;		/* keep an inode flags for ioctl */
 	unsigned char i_advise;		/* use to give file attribute hints */
 	unsigned char i_dir_level;	/* use for dentry level for large dir */
+	int i_extra_isize;		/* size of extra space located in i_addr */
+	struct timespec i_crtime;	/* inode creation time */
 	unsigned int i_current_depth;	/* use only in directory structure */
 	unsigned int i_pino;		/* parent inode number */
 	umode_t i_acl_mode;		/* keep file acl mode temporarily */
@@ -1160,6 +1164,7 @@ struct f2fs_sb_info {
 
 	/* Reference to checksum algorithm driver via cryptoapi */
 	struct crypto_shash *s_chksum_driver;
+	__u32 s_chksum_seed;		/* for inode checksums */
 
 	/* For fault injection */
 #ifdef CONFIG_F2FS_FAULT_INJECTION
@@ -1231,8 +1236,8 @@ static inline bool is_idle(struct f2fs_sb_info *sbi)
 		crypto_shash_descsize(ctx)] CRYPTO_MINALIGN_ATTR; \
 	struct shash_desc *shash = (struct shash_desc *)__##shash##_desc
 
-static inline u32 f2fs_crc32(struct f2fs_sb_info *sbi, const void *address,
-			   unsigned int length)
+static inline u32 f2fs_chksum(struct f2fs_sb_info *sbi, u32 crc,
+			      const void *address, unsigned int length)
 {
 	SHASH_DESC_ON_STACK(shash, sbi->s_chksum_driver);
 	u32 *ctx = (u32 *)shash_desc_ctx(shash);
@@ -1240,12 +1245,18 @@ static inline u32 f2fs_crc32(struct f2fs_sb_info *sbi, const void *address,
 
 	shash->tfm = sbi->s_chksum_driver;
 	shash->flags = 0;
-	*ctx = F2FS_SUPER_MAGIC;
+	*ctx = crc;
 
 	err = crypto_shash_update(shash, address, length);
 	BUG_ON(err);
 
 	return *ctx;
+}
+
+static inline u32 f2fs_crc32(struct f2fs_sb_info *sbi, const void *address,
+			   unsigned int length)
+{
+	return f2fs_chksum(sbi, F2FS_SUPER_MAGIC, address, length);
 }
 
 static inline bool f2fs_crc_valid(struct f2fs_sb_info *sbi, __u32 blk_crc,
@@ -1887,9 +1898,32 @@ static inline bool IS_INODE(struct page *page)
 	return RAW_IS_INODE(p);
 }
 
+/* bytes of extra attributes this kernel writes, and the most it accepts */
+#define F2FS_TOTAL_EXTRA_ATTR_SIZE				\
+	(offsetof(struct f2fs_inode, i_extra_end) -		\
+	 offsetof(struct f2fs_inode, i_extra_isize))
+#define F2FS_MIN_EXTRA_ATTR_SIZE	4
+#define F2FS_MAX_EXTRA_ATTR_SIZE	36	/* with compression fields */
+
+#define F2FS_FITS_IN_INODE(inode, extra_isize, field)			\
+	(offsetof(typeof(*(inode)), field) + sizeof((inode)->field)	\
+	 <= offsetof(typeof(*(inode)), i_extra_isize) + (extra_isize))
+
+/* i_addr[] slots taken by the extra attributes of an on-disk inode */
+static inline unsigned int offset_in_addr(struct f2fs_inode *i)
+{
+#ifdef CONFIG_F2FS_FS_EXTRA_ATTR
+	if (i->i_inline & F2FS_EXTRA_ATTR)
+		return min_t(unsigned int, le16_to_cpu(i->i_extra_isize),
+				F2FS_MAX_EXTRA_ATTR_SIZE) / sizeof(__le32);
+#endif
+	return 0;
+}
+
 static inline __le32 *blkaddr_in_node(struct f2fs_node *node)
 {
-	return RAW_IS_INODE(node) ? node->i.i_addr : node->dn.addr;
+	return RAW_IS_INODE(node) ?
+		node->i.i_addr + offset_in_addr(&node->i) : node->dn.addr;
 }
 
 static inline block_t datablock_addr(struct page *node_page,
@@ -2127,6 +2161,12 @@ static inline void set_raw_inline(struct inode *inode, struct f2fs_inode *ri)
 		ri->i_inline |= F2FS_DATA_EXIST;
 	if (is_inode_flag_set(inode, FI_INLINE_DOTS))
 		ri->i_inline |= F2FS_INLINE_DOTS;
+#ifdef CONFIG_F2FS_FS_EXTRA_ATTR
+	if (F2FS_I(inode)->i_extra_isize) {
+		ri->i_inline |= F2FS_EXTRA_ATTR;
+		ri->i_extra_isize = cpu_to_le16(F2FS_I(inode)->i_extra_isize);
+	}
+#endif
 }
 
 static inline int f2fs_has_inline_xattr(struct inode *inode)
@@ -2134,11 +2174,23 @@ static inline int f2fs_has_inline_xattr(struct inode *inode)
 	return is_inode_flag_set(inode, FI_INLINE_XATTR);
 }
 
+/* the same for an in-core inode */
+static inline int get_extra_isize(struct inode *inode)
+{
+#ifdef CONFIG_F2FS_FS_EXTRA_ATTR
+	return F2FS_I(inode)->i_extra_isize / sizeof(__le32);
+#else
+	return 0;
+#endif
+}
+
 static inline unsigned int addrs_per_inode(struct inode *inode)
 {
+	unsigned int addrs = DEF_ADDRS_PER_INODE - get_extra_isize(inode);
+
 	if (f2fs_has_inline_xattr(inode))
-		return DEF_ADDRS_PER_INODE - F2FS_INLINE_XATTR_ADDRS;
-	return DEF_ADDRS_PER_INODE;
+		return addrs - F2FS_INLINE_XATTR_ADDRS;
+	return addrs;
 }
 
 static inline void *inline_xattr_addr(struct page *page)
@@ -2197,11 +2249,26 @@ static inline bool f2fs_is_drop_cache(struct inode *inode)
 	return is_inode_flag_set(inode, FI_DROP_CACHE);
 }
 
-static inline void *inline_data_addr(struct page *page)
+static inline void make_dentry_ptr_inline(struct inode *inode,
+		struct f2fs_dentry_ptr *d, void *t)
+{
+	int entry_cnt = NR_INLINE_DENTRY(inode);
+	int bitmap_size = INLINE_DENTRY_BITMAP_SIZE(inode);
+	int reserved_size = INLINE_RESERVED_SIZE(inode);
+
+	d->inode = inode;
+	d->max = entry_cnt;
+	d->bitmap = t;
+	d->dentry = t + bitmap_size + reserved_size;
+	d->filename = t + bitmap_size + reserved_size +
+					SIZE_OF_DIR_ENTRY * entry_cnt;
+}
+
+static inline void *inline_data_addr(struct inode *inode, struct page *page)
 {
 	struct f2fs_inode *ri = F2FS_INODE(page);
 
-	return (void *)&(ri->i_addr[1]);
+	return (void *)&(ri->i_addr[1 + get_extra_isize(inode)]);
 }
 
 static inline int f2fs_has_inline_dentry(struct inode *inode)
@@ -2417,6 +2484,8 @@ int f2fs_commit_super(struct f2fs_sb_info *sbi, bool recover);
 int f2fs_sync_fs(struct super_block *sb, int sync);
 extern __printf(3, 4)
 void f2fs_msg(struct super_block *sb, const char *level, const char *fmt, ...);
+bool f2fs_inode_chksum_verify(struct f2fs_sb_info *sbi, struct page *page);
+void f2fs_inode_chksum_set(struct f2fs_sb_info *sbi, struct page *page);
 extern const struct fsverity_operations f2fs_verityops;
 #ifdef CONFIG_F2FS_FS_VERITY
 int __init f2fs_init_verity(void);
@@ -2986,6 +3055,21 @@ static inline bool f2fs_post_read_required(struct inode *inode)
 static inline int f2fs_sb_has_crypto(struct super_block *sb)
 {
 	return F2FS_HAS_FEATURE(sb, F2FS_FEATURE_ENCRYPT);
+}
+
+static inline int f2fs_sb_has_extra_attr(struct super_block *sb)
+{
+	return F2FS_HAS_FEATURE(sb, F2FS_FEATURE_EXTRA_ATTR);
+}
+
+static inline int f2fs_sb_has_inode_chksum(struct super_block *sb)
+{
+	return F2FS_HAS_FEATURE(sb, F2FS_FEATURE_INODE_CHKSUM);
+}
+
+static inline int f2fs_sb_has_inode_crtime(struct super_block *sb)
+{
+	return F2FS_HAS_FEATURE(sb, F2FS_FEATURE_INODE_CRTIME);
 }
 
 static inline int f2fs_sb_has_quota_ino(struct super_block *sb)

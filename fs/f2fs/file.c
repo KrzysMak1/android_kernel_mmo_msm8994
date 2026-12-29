@@ -843,7 +843,7 @@ int f2fs_setattr(struct dentry *dentry, struct iattr *attr)
 			 * Convert inline data before publishing a size beyond
 			 * its capacity, retaining the existing inline policy.
 			 */
-			if (attr->ia_size > MAX_INLINE_DATA ||
+			if (attr->ia_size > MAX_INLINE_DATA(inode) ||
 					!f2fs_may_inline_data(inode)) {
 				err = f2fs_convert_inline_inode(inode);
 				if (err)

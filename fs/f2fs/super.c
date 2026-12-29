@@ -432,6 +432,7 @@ static struct inode *f2fs_alloc_inode(struct super_block *sb)
 #ifdef CONFIG_QUOTA
 	fi->i_reserved_quota = 0;
 #endif
+	fi->i_extra_isize = 0;
 	/* Will be used by directory only */
 	fi->i_dir_level = F2FS_SB(sb)->dir_level;
 	return &fi->vfs_inode;
@@ -2329,6 +2330,10 @@ try_onemore:
 								&recovery);
 	if (err)
 		goto free_sbi;
+
+	/* needed as soon as the first node block is read */
+	sbi->s_chksum_seed = f2fs_chksum(sbi, ~0, raw_super->uuid,
+						sizeof(raw_super->uuid));
 
 	sb->s_fs_info = sbi;
 	sbi->raw_super = raw_super;

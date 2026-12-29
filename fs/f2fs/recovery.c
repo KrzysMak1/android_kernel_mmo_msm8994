@@ -290,7 +290,9 @@ static int find_fsync_dnodes(struct f2fs_sb_info *sbi, struct list_head *head,
 		if (IS_ERR(page))
 			return PTR_ERR(page);
 
-		if (!is_recoverable_dnode(page))
+		/* a damaged inode block ends the log like a stale one */
+		if (!is_recoverable_dnode(page) ||
+				!f2fs_inode_chksum_verify(sbi, page))
 			break;
 
 		if (!is_fsync_dnode(page))
@@ -596,7 +598,8 @@ static int recover_data(struct f2fs_sb_info *sbi, struct list_head *inode_list,
 			break;
 		}
 
-		if (!is_recoverable_dnode(page)) {
+		if (!is_recoverable_dnode(page) ||
+				!f2fs_inode_chksum_verify(sbi, page)) {
 			f2fs_put_page(page, 1);
 			break;
 		}

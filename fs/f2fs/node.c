@@ -1067,6 +1067,13 @@ struct page *new_node_page(struct dnode_of_data *dn,
 	f2fs_wait_on_page_writeback(page, NODE, true);
 	fill_node_footer(page, dn->nid, dn->inode->i_ino, ofs, true);
 	set_cold_node(dn->inode, page);
+	if (ofs == 0 && get_extra_isize(dn->inode)) {
+		struct f2fs_inode *ri = F2FS_INODE(page);
+
+		ri->i_inline |= F2FS_EXTRA_ATTR;
+		ri->i_extra_isize =
+			cpu_to_le16(F2FS_I(dn->inode)->i_extra_isize);
+	}
 	if (!PageUptodate(page))
 		SetPageUptodate(page);
 	if (set_page_dirty(page))
@@ -1103,8 +1110,14 @@ static int read_node_page(struct page *page, int op_flags)
 		.encrypted_page = NULL,
 	};
 
-	if (PageUptodate(page))
+	if (PageUptodate(page)) {
+		/* it may have come from readahead, not checked yet */
+		if (!f2fs_inode_chksum_verify(sbi, page)) {
+			ClearPageUptodate(page);
+			return -EBADMSG;
+		}
 		return LOCKED_PAGE;
+	}
 
 	get_node_info(sbi, page->index, &ni);
 
@@ -1178,6 +1191,12 @@ repeat:
 
 	if (unlikely(!PageUptodate(page))) {
 		err = -EIO;
+		goto out_err;
+	}
+
+	if (!f2fs_inode_chksum_verify(sbi, page)) {
+		ClearPageUptodate(page);
+		err = -EBADMSG;
 		goto out_err;
 	}
 page_hit:
@@ -2283,6 +2302,20 @@ retry:
 	dst->i_links = cpu_to_le32(1);
 	dst->i_xattr_nid = 0;
 	dst->i_inline = src->i_inline & F2FS_INLINE_XATTR;
+	if (offset_in_addr(src) && f2fs_sb_has_extra_attr(sbi->sb) &&
+			le16_to_cpu(src->i_extra_isize) <=
+						F2FS_MAX_EXTRA_ATTR_SIZE) {
+		unsigned int size = le16_to_cpu(src->i_extra_isize);
+
+		dst->i_inline |= F2FS_EXTRA_ATTR;
+		dst->i_extra_isize = src->i_extra_isize;
+		if (F2FS_FITS_IN_INODE(src, size, i_projid))
+			dst->i_projid = src->i_projid;
+		if (F2FS_FITS_IN_INODE(src, size, i_crtime_nsec)) {
+			dst->i_crtime = src->i_crtime;
+			dst->i_crtime_nsec = src->i_crtime_nsec;
+		}
+	}
 
 	new_ni = old_ni;
 	new_ni.ino = ino;
