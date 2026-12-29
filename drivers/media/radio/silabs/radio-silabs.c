@@ -140,6 +140,13 @@ struct silabs_fm_device {
 };
 
 static int silabs_fm_request_irq(struct silabs_fm_device *radio);
+#ifdef CONFIG_TALKMAN_FM_EXPLICIT_OPEN
+/* Admission only: changing this does not revoke an existing open. */
+static bool enable_radio;
+module_param_named(enable, enable_radio, bool, 0644);
+MODULE_PARM_DESC(enable, "Permit SiLabs radio open (default: 0)");
+#endif
+
 static int tune(struct silabs_fm_device *radio, u32 freq);
 static int silabs_seek(struct silabs_fm_device *radio, int dir, int wrap);
 static int cancel_seek(struct silabs_fm_device *radio);
@@ -2462,6 +2469,11 @@ static int silabs_fm_fops_open(struct file *file)
 		FMDERR("%s:radio is null", __func__);
 		return -EINVAL;
 	}
+
+#ifdef CONFIG_TALKMAN_FM_EXPLICIT_OPEN
+	if (!READ_ONCE(enable_radio))
+		return -ENODEV;
+#endif
 
 	INIT_DELAYED_WORK(&radio->work, read_int_stat);
 	INIT_DELAYED_WORK(&radio->work_scan, silabs_scan);

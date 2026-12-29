@@ -525,4 +525,13 @@ config RADIO_SILABS
           Say Y here if you want to use the SiLabs' FM chip
           with I2C as transport.
 
+config TALKMAN_FM_EXPLICIT_OPEN
+        bool "Require explicit SiLabs FM open permission (experimental)"
+        depends on RADIO_SILABS
+        default n
+        ---help---
+          Reject radio opens until the enable module parameter is true.
+          This only gates new opens; it does
+          not revoke existing opens or change radio hardware configuration.
+
 endif # RADIO_ADAPTERS
