@@ -1520,6 +1520,17 @@ config TALKMAN_WIPEONFORK
 	  inherited contents for subsequent forks. Keep this disabled
 	  for the legacy product until runtime validation is complete.
 
+config TALKMAN_MEMBARRIER_TASK_RCU
+	bool "Experimental Talkman scheduler task RCU lifetime"
+	depends on ARM64 && SMP
+	default n
+	help
+	  Keep a task reference through an RCU grace period after its
+	  final scheduler switch, separately from the existing reaping
+	  callback. Publish current runqueue tasks as RCU pointers.
+	  This is a prerequisite only; it does not add a membarrier
+	  syscall or claim its synchronization semantics.
+
 config EPOLL_PWAIT2
 	bool "Optional time64 epoll_pwait2() support (ARM64)"
 	depends on ARM64 && EPOLL
