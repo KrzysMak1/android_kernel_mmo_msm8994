@@ -719,6 +719,17 @@ static void alarm_timer_get(struct k_itimer *timr,
 
 	cur_setting->it_interval =
 			ktime_to_timespec(timr->it.alarm.interval);
+	if (timr->it_clock == CLOCK_REALTIME_ALARM ||
+	    timr->it_clock == CLOCK_BOOTTIME_ALARM) {
+		ktime_t remaining =
+			alarm_expires_remaining(&timr->it.alarm.alarmtimer);
+
+		if (ktime_to_ns(remaining) > 0)
+			cur_setting->it_value = ktime_to_timespec(remaining);
+		return;
+	}
+
+	/* Keep the legacy vendor power-off alarm query unchanged. */
 	cur_setting->it_value =
 		ktime_to_timespec(timr->it.alarm.alarmtimer.node.expires);
 	return;
