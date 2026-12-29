@@ -1853,6 +1853,9 @@ static void talkman_drop_floor(struct regulator_dev *rdev)
 		return;
 
 	list_for_each_entry(reg, &rdev->consumer_list, list) {
+		/* Consumer of reg_debugfs: no device, never enabled by itself. */
+		if (!reg->dev && !reg->enabled && !reg->uA_load)
+			continue;
 		if (reg->enabled || reg->uA_load != idle_load || !reg->dev ||
 		    !reg->dev->of_node)
 			return;
