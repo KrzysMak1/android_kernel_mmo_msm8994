@@ -3795,6 +3795,32 @@ asmlinkage void schedule_tail(struct task_struct *prev)
 		put_user(task_pid_vnr(current), current->set_child_tid);
 }
 
+#ifdef CONFIG_TALKMAN_MEMBARRIER_MM_STATE
+/* Caller holds the local rq lock or has pinned current with IRQs off. */
+static inline void talkman_membarrier_update_rq_state(struct rq *rq,
+						      struct mm_struct *mm)
+{
+	int state = mm ? atomic_read(&mm->talkman_membarrier_state) : 0;
+
+	if (ACCESS_ONCE(rq->talkman_membarrier_state) != state)
+		ACCESS_ONCE(rq->talkman_membarrier_state) = state;
+}
+
+/* Called at a current-mm transition, with task_lock and IRQs off. */
+void talkman_membarrier_update_current_mm(struct mm_struct *mm)
+{
+	talkman_membarrier_update_rq_state(this_rq(), mm);
+}
+
+void talkman_membarrier_exec_mmap(struct mm_struct *mm)
+{
+	/* Prior user accesses precede clearing the registration at exec. */
+	smp_mb();
+	atomic_set(&mm->talkman_membarrier_state, 0);
+	talkman_membarrier_update_current_mm(mm);
+}
+#endif
+
 /*
  * context_switch - switch to the new MM and the new
  * thread's register state.
@@ -3824,6 +3850,10 @@ context_switch(struct rq *rq, struct task_struct *prev,
 	 */
 	arch_start_context_switch(prev);
 
+#ifdef CONFIG_TALKMAN_MEMBARRIER_MM_STATE
+	/* Use the logical next mm, not a borrowed lazy active_mm. */
+	talkman_membarrier_update_rq_state(rq, mm);
+#endif
 	if (!mm) {
 		next->active_mm = oldmm;
 		atomic_inc(&oldmm->mm_count);
@@ -6836,6 +6866,9 @@ void __cpuinit init_idle(struct task_struct *idle, int cpu)
 	rcu_assign_pointer(ACCESS_ONCE(rq->curr), idle);
 #else
 	rq->curr = rq->idle = idle;
+#endif
+#ifdef CONFIG_TALKMAN_MEMBARRIER_MM_STATE
+	talkman_membarrier_update_rq_state(rq, NULL);
 #endif
 #if defined(CONFIG_SMP)
 	idle->on_cpu = 1;
