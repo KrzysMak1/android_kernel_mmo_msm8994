@@ -195,27 +195,28 @@ SYSCALL_DEFINE2(process_mrelease, int, pidfd, unsigned int, flags)
 		goto put_task;
 	}
 	reap = process_mrelease_will_free_mem(p);
-	task_unlock(p);
-	if (!reap) {
-		ret = -EINVAL;
-		goto put_mm;
-	}
 
-	/* Never discard memory still used by another live process. */
-	if (atomic_read(&mm->mm_users) > 2) {
+	/*
+	 * Count and check sharers while p still owns mm.  Otherwise p can
+	 * exit, leaving one live owner plus our pin and skipping this scan.
+	 */
+	if (reap && atomic_read(&mm->mm_users) > 2) {
 		rcu_read_lock();
 		for_each_process(other) {
 			if (same_thread_group(task, other) ||
 			    !process_mrelease_shares_mm(other, mm))
 				continue;
 			if (!process_mrelease_will_free_mem(other)) {
-				ret = -EINVAL;
+				reap = false;
 				break;
 			}
 		}
 		rcu_read_unlock();
-		if (ret)
-			goto put_mm;
+	}
+	task_unlock(p);
+	if (!reap) {
+		ret = -EINVAL;
+		goto put_mm;
 	}
 
 	if (!down_read_trylock(&mm->mmap_sem)) {
