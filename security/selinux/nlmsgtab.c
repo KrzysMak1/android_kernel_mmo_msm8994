@@ -28,7 +28,7 @@ struct nlmsg_perm {
 	u32	perm;
 };
 
-static struct nlmsg_perm nlmsg_route_perms[] =
+static const struct nlmsg_perm nlmsg_route_perms[] =
 {
 	{ RTM_NEWLINK,		NETLINK_ROUTE_SOCKET__NLMSG_WRITE },
 	{ RTM_DELLINK,		NETLINK_ROUTE_SOCKET__NLMSG_WRITE },
@@ -75,7 +75,7 @@ static struct nlmsg_perm nlmsg_route_perms[] =
 	{ RTM_GETMDB,		NETLINK_ROUTE_SOCKET__NLMSG_READ  },
 };
 
-static struct nlmsg_perm nlmsg_tcpdiag_perms[] =
+static const struct nlmsg_perm nlmsg_tcpdiag_perms[] =
 {
 	{ TCPDIAG_GETSOCK,		NETLINK_TCPDIAG_SOCKET__NLMSG_READ },
 	{ DCCPDIAG_GETSOCK,		NETLINK_TCPDIAG_SOCKET__NLMSG_READ },
@@ -83,7 +83,7 @@ static struct nlmsg_perm nlmsg_tcpdiag_perms[] =
 	{ SOCK_DESTROY_BACKPORT,	NETLINK_TCPDIAG_SOCKET__NLMSG_WRITE },
 };
 
-static struct nlmsg_perm nlmsg_xfrm_perms[] =
+static const struct nlmsg_perm nlmsg_xfrm_perms[] =
 {
 	{ XFRM_MSG_NEWSA,	NETLINK_XFRM_SOCKET__NLMSG_WRITE },
 	{ XFRM_MSG_DELSA,	NETLINK_XFRM_SOCKET__NLMSG_WRITE },
@@ -110,7 +110,7 @@ static struct nlmsg_perm nlmsg_xfrm_perms[] =
 	{ XFRM_MSG_MAPPING,	NETLINK_XFRM_SOCKET__NLMSG_READ  },
 };
 
-static struct nlmsg_perm nlmsg_audit_perms[] =
+static const struct nlmsg_perm nlmsg_audit_perms[] =
 {
 	{ AUDIT_GET,		NETLINK_AUDIT_SOCKET__NLMSG_READ     },
 	{ AUDIT_SET,		NETLINK_AUDIT_SOCKET__NLMSG_WRITE    },
@@ -129,7 +129,8 @@ static struct nlmsg_perm nlmsg_audit_perms[] =
 };
 
 
-static int nlmsg_perm(u16 nlmsg_type, u32 *perm, struct nlmsg_perm *tab, size_t tabsize)
+static int nlmsg_perm(u16 nlmsg_type, u32 *perm,
+		      const struct nlmsg_perm *tab, size_t tabsize)
 {
 	int i, err = -EINVAL;
 
@@ -143,7 +144,8 @@ static int nlmsg_perm(u16 nlmsg_type, u32 *perm, struct nlmsg_perm *tab, size_t 
 	return err;
 }
 
-int selinux_nlmsg_lookup(u16 sclass, u16 nlmsg_type, u32 *perm)
+int selinux_nlmsg_lookup(u16 sclass, u16 nlmsg_type, u32 *perm,
+			 const struct selinux_nlmsg_policy *mode)
 {
 	int err = 0;
 
@@ -151,6 +153,11 @@ int selinux_nlmsg_lookup(u16 sclass, u16 nlmsg_type, u32 *perm)
 	case SECCLASS_NETLINK_ROUTE_SOCKET:
 		err = nlmsg_perm(nlmsg_type, perm, nlmsg_route_perms,
 				 sizeof(nlmsg_route_perms));
+		if (!err && mode->route && nlmsg_type == RTM_GETLINK)
+			*perm = NETLINK_ROUTE_SOCKET__NLMSG_READPRIV;
+		if (!err && mode->getneigh &&
+		    (nlmsg_type == RTM_GETNEIGH || nlmsg_type == RTM_GETNEIGHTBL))
+			*perm = NETLINK_ROUTE_SOCKET__NLMSG_GETNEIGH;
 		break;
 
 	case SECCLASS_NETLINK_TCPDIAG_SOCKET:
@@ -182,44 +189,4 @@ int selinux_nlmsg_lookup(u16 sclass, u16 nlmsg_type, u32 *perm)
 	}
 
 	return err;
-}
-
-static void nlmsg_set_perm_for_type(u32 perm, u16 type)
-{
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(nlmsg_route_perms); i++) {
-		if (nlmsg_route_perms[i].nlmsg_type == type) {
-			nlmsg_route_perms[i].perm = perm;
-			break;
-		}
-	}
-}
-
-/**
- * Use nlmsg_readpriv as the permission for RTM_GETLINK messages if the
- * netlink_route_getlink policy capability is set. Otherwise use nlmsg_read.
- * Similarly, use nlmsg_getneigh for RTM_GETNEIGH and RTM_GETNEIGHTBL if the
- * netlink_route_getneigh policy capability is set. Otherwise use nlmsg_read.
- */
-void selinux_nlmsg_init(void)
-{
-	if (selinux_android_netlink_route)
-		nlmsg_set_perm_for_type(NETLINK_ROUTE_SOCKET__NLMSG_READPRIV,
-					RTM_GETLINK);
-	else
-		nlmsg_set_perm_for_type(NETLINK_ROUTE_SOCKET__NLMSG_READ,
-					RTM_GETLINK);
-
-	if (selinux_android_netlink_getneigh) {
-		nlmsg_set_perm_for_type(NETLINK_ROUTE_SOCKET__NLMSG_GETNEIGH,
-					RTM_GETNEIGH);
-		nlmsg_set_perm_for_type(NETLINK_ROUTE_SOCKET__NLMSG_GETNEIGH,
-					RTM_GETNEIGHTBL);
-	} else {
-		nlmsg_set_perm_for_type(NETLINK_ROUTE_SOCKET__NLMSG_READ,
-					RTM_GETNEIGH);
-		nlmsg_set_perm_for_type(NETLINK_ROUTE_SOCKET__NLMSG_READ,
-					RTM_GETNEIGHTBL);
-	}
 }

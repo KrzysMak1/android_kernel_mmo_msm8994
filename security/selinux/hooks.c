@@ -4006,7 +4006,8 @@ static int socket_sockcreate_sid(const struct task_security_struct *tsec,
 				       socksid);
 }
 
-static int sock_has_perm(struct task_struct *task, struct sock *sk, u32 perms)
+static int sock_has_perm_seqno(struct task_struct *task, struct sock *sk,
+			       u32 perms, const u32 *seqno)
 {
 	struct sk_security_struct *sksec = sk->sk_security;
 	struct common_audit_data ad;
@@ -4025,7 +4026,13 @@ static int sock_has_perm(struct task_struct *task, struct sock *sk, u32 perms)
 	ad.u.net = &net;
 	ad.u.net->sk = sk;
 
-	return avc_has_perm(tsid, sksec->sid, sksec->sclass, perms, &ad);
+	return avc_has_perm_seqno(tsid, sksec->sid, sksec->sclass, perms,
+				  &ad, seqno);
+}
+
+static int sock_has_perm(struct task_struct *task, struct sock *sk, u32 perms)
+{
+	return sock_has_perm_seqno(task, sk, perms, NULL);
 }
 
 static int selinux_socket_create(int family, int type,
@@ -4775,23 +4782,23 @@ static int selinux_nlmsg_perm(struct sock *sk, struct sk_buff *skb)
 {
 	int err = 0;
 	u32 perm;
+	struct selinux_nlmsg_policy mode;
 	struct nlmsghdr *nlh;
 	struct sk_security_struct *sksec = sk->sk_security;
 
-	if (skb->len < NLMSG_HDRLEN) {
-		err = -EINVAL;
-		goto out;
-	}
+	if (skb->len < NLMSG_HDRLEN)
+		return -EINVAL;
 	nlh = nlmsg_hdr(skb);
 
-	err = selinux_nlmsg_lookup(sksec->sclass, nlh->nlmsg_type, &perm);
+	security_nlmsg_policy(&mode);
+	err = selinux_nlmsg_lookup(sksec->sclass, nlh->nlmsg_type, &perm, &mode);
 	if (err) {
 		if (err == -EINVAL) {
 			printk(KERN_WARNING
 			       "SELinux: unrecognized netlink message:"
 			       " protocol=%hu nlmsg_type=%hu sclass=%hu\n",
 			       sk->sk_protocol, nlh->nlmsg_type, sksec->sclass);
-			if (!selinux_enforcing || security_get_allow_unknown())
+			if (!selinux_enforcing || mode.allow_unknown)
 				err = 0;
 		}
 
@@ -4801,8 +4808,11 @@ static int selinux_nlmsg_perm(struct sock *sk, struct sk_buff *skb)
 		goto out;
 	}
 
-	err = sock_has_perm(current, sk, perm);
+	err = sock_has_perm_seqno(current, sk, perm, &mode.seqno);
 out:
+	/* Include successful unknown-class and kernel-socket paths. */
+	if (!err && !security_av_seqno_matches(mode.seqno))
+		return -EAGAIN;
 	return err;
 }
 

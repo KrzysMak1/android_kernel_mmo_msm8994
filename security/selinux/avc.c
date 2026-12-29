@@ -1121,6 +1121,40 @@ decision:
 	return rc;
 }
 
+static inline int avc_check_av(u32 ssid, u32 tsid, u16 tclass, u32 requested,
+			       unsigned flags, struct av_decision *avd,
+			       const u32 *seqno)
+{
+	struct avc_node *node;
+	struct avc_xperms_node xp_node;
+	int rc = 0;
+	u32 denied;
+
+	BUG_ON(!requested);
+
+	rcu_read_lock();
+
+	node = avc_lookup(ssid, tsid, tclass);
+	if (unlikely(!node))
+		node = avc_compute_av(ssid, tsid, tclass, avd, &xp_node);
+	else
+		memcpy(avd, &node->ae.avd, sizeof(*avd));
+
+	/* Check hits and freshly computed AVs before any permissive update. */
+	if (seqno && (avd->seqno != *seqno ||
+		      !security_av_seqno_matches(*seqno))) {
+		rcu_read_unlock();
+		return -EAGAIN;
+	}
+
+	denied = requested & ~(avd->allowed);
+	if (unlikely(denied))
+		rc = avc_denied(ssid, tsid, tclass, requested, 0, 0, 0, flags, avd);
+
+	rcu_read_unlock();
+	return rc;
+}
+
 /**
  * avc_has_perm_noaudit - Check permissions but perform no auditing.
  * @ssid: source security identifier
@@ -1146,27 +1180,7 @@ inline int avc_has_perm_noaudit(u32 ssid, u32 tsid,
 			 unsigned flags,
 			 struct av_decision *avd)
 {
-	struct avc_node *node;
-	struct avc_xperms_node xp_node;
-	int rc = 0;
-	u32 denied;
-
-	BUG_ON(!requested);
-
-	rcu_read_lock();
-
-	node = avc_lookup(ssid, tsid, tclass);
-	if (unlikely(!node))
-		node = avc_compute_av(ssid, tsid, tclass, avd, &xp_node);
-	else
-		memcpy(avd, &node->ae.avd, sizeof(*avd));
-
-	denied = requested & ~(avd->allowed);
-	if (unlikely(denied))
-		rc = avc_denied(ssid, tsid, tclass, requested, 0, 0, 0, flags, avd);
-
-	rcu_read_unlock();
-	return rc;
+	return avc_check_av(ssid, tsid, tclass, requested, flags, avd, NULL);
 }
 
 /**
@@ -1188,10 +1202,18 @@ inline int avc_has_perm_noaudit(u32 ssid, u32 tsid,
 int avc_has_perm(u32 ssid, u32 tsid, u16 tclass,
 		 u32 requested, struct common_audit_data *auditdata)
 {
+	return avc_has_perm_seqno(ssid, tsid, tclass, requested, auditdata, NULL);
+}
+
+int avc_has_perm_seqno(u32 ssid, u32 tsid, u16 tclass, u32 requested,
+		       struct common_audit_data *auditdata, const u32 *seqno)
+{
 	struct av_decision avd;
 	int rc, rc2;
 
-	rc = avc_has_perm_noaudit(ssid, tsid, tclass, requested, 0, &avd);
+	rc = avc_check_av(ssid, tsid, tclass, requested, 0, &avd, seqno);
+	if (rc == -EAGAIN)
+		return rc;
 
 	rc2 = avc_audit(ssid, tsid, tclass, requested, &avd, rc, auditdata);
 	if (rc2)

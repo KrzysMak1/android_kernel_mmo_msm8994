@@ -151,6 +151,8 @@ int avc_has_perm_noaudit(u32 ssid, u32 tsid,
 int avc_has_perm(u32 ssid, u32 tsid,
 		 u16 tclass, u32 requested,
 		 struct common_audit_data *auditdata);
+int avc_has_perm_seqno(u32 ssid, u32 tsid, u16 tclass, u32 requested,
+		       struct common_audit_data *auditdata, const u32 *seqno);
 
 #define AVC_EXT_IOCTL (1 << 0) /* ioctl extended permission cache key */
 int avc_has_extended_perms(u32 ssid, u32 tsid, u16 tclass, u32 requested,

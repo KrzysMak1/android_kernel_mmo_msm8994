@@ -70,8 +70,6 @@
 #include "ebitmap.h"
 #include "audit.h"
 
-int selinux_android_netlink_route;
-int selinux_android_netlink_getneigh;
 int selinux_policycap_netpeer;
 int selinux_policycap_openperm;
 
@@ -2005,15 +2003,33 @@ bad:
 	goto out;
 }
 
+void security_nlmsg_policy(struct selinux_nlmsg_policy *mode)
+{
+	read_lock(&policy_rwlock);
+	mode->seqno = latest_granting;
+	/* Initial policy parsing precedes publication under the write lock. */
+	mode->route = ss_initialized && policydb.android_netlink_route;
+	mode->getneigh = ss_initialized && policydb.android_netlink_getneigh;
+	mode->allow_unknown = ss_initialized && policydb.allow_unknown;
+	read_unlock(&policy_rwlock);
+}
+
+bool security_av_seqno_matches(u32 seqno)
+{
+	bool matches;
+
+	read_lock(&policy_rwlock);
+	matches = seqno == latest_granting;
+	read_unlock(&policy_rwlock);
+	return matches;
+}
+
 static void security_load_policycaps(void)
 {
 	selinux_policycap_netpeer = ebitmap_get_bit(&policydb.policycaps,
 						  POLICYDB_CAPABILITY_NETPEER);
 	selinux_policycap_openperm = ebitmap_get_bit(&policydb.policycaps,
 						  POLICYDB_CAPABILITY_OPENPERM);
-	selinux_android_netlink_route = policydb.android_netlink_route;
-	selinux_android_netlink_getneigh = policydb.android_netlink_getneigh;
-	selinux_nlmsg_init();
 }
 
 static int security_preserve_bools(struct policydb *p);
@@ -2071,9 +2087,11 @@ int security_load_policy(void *data, size_t len)
 			goto out;
 		}
 
+		write_lock_irq(&policy_rwlock);
 		security_load_policycaps();
 		ss_initialized = 1;
 		seqno = ++latest_granting;
+		write_unlock_irq(&policy_rwlock);
 		selinux_complete_init();
 		avc_ss_reset(seqno);
 		selnl_notify_policyload(seqno);
