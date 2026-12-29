@@ -103,6 +103,7 @@ struct silabs_fm_device {
 	wait_queue_head_t read_queue;
 	int irq;
 	int status_irq;
+	bool status_irq_owned;
 	int tuned_freq_khz;
 	int dwell_time_sec;
 	u16 pi; /* PI of tuned channel */
@@ -1993,7 +1994,8 @@ static int enable(struct silabs_fm_device *radio)
 	/* initialize with default configuration */
 	retval = initialize_recv(radio);
 	reset_rds(radio); /* Clear the existing RDS data */
-	init_ssr(radio);
+	if (radio->status_irq_owned)
+		init_ssr(radio);
 	if (retval >= 0) {
 		if (radio->mode == FM_RECV_TURNING_ON) {
 			FMDBG("In %s, posting SILABS_EVT_RADIO_READY event\n",
@@ -2349,9 +2351,12 @@ static void silabs_fm_disable_irq(struct silabs_fm_device *radio)
 	disable_irq_wake(irq);
 	free_irq(irq, radio);
 
-	irq = radio->status_irq;
-	disable_irq_wake(irq);
-	free_irq(irq, radio);
+	if (radio->status_irq_owned) {
+		irq = radio->status_irq;
+		disable_irq_wake(irq);
+		free_irq(irq, radio);
+		radio->status_irq_owned = false;
+	}
 
 	cancel_work_sync(&radio->rds_worker);
 	flush_workqueue(radio->wqueue_rds);
@@ -2420,6 +2425,10 @@ static int silabs_fm_request_irq(struct silabs_fm_device *radio)
 		return retval;
 	}
 
+	/* The status IRQ is optional; the main IRQ remains owned. */
+	if (radio->status_gpio <= 0)
+		return 0;
+
 	irq = radio->status_irq;
 
 	retval = request_any_context_irq(irq, silabs_fm_status_isr,
@@ -2440,6 +2449,7 @@ static int silabs_fm_request_irq(struct silabs_fm_device *radio)
 		return 0;
 	}
 
+	radio->status_irq_owned = true;
 	return retval;
 }
 
@@ -2475,6 +2485,7 @@ static int silabs_fm_fops_open(struct file *file)
 
 	if (radio->irq < 0) {
 		FMDERR("%s: gpio_to_irq returned %d\n", __func__, radio->irq);
+		retval = radio->irq;
 		goto open_err_req_irq;
 	}
 
@@ -2485,7 +2496,8 @@ static int silabs_fm_fops_open(struct file *file)
 
 		if (radio->status_irq < 0) {
 			FMDERR("%s: gpio_to_irq returned %d for status gpio\n",
-				__func__, radio->irq);
+				__func__, radio->status_irq);
+			retval = radio->status_irq;
 			goto open_err_req_irq;
 		}
 

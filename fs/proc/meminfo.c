@@ -29,6 +29,7 @@ static int meminfo_proc_show(struct seq_file *m, void *v)
 	long cached;
 	long available;
 	unsigned long pagecache;
+	unsigned long sreclaimable, sunreclaim;
 	unsigned long wmark_low = 0;
 	unsigned long pages[NR_LRU_LISTS];
 	struct zone *zone;
@@ -74,8 +75,9 @@ static int meminfo_proc_show(struct seq_file *m, void *v)
 	 * Part of the reclaimable swap consists of items that are in use,
 	 * and cannot be freed. Cap this estimate at the low watermark.
 	 */
-	available += global_page_state(NR_SLAB_RECLAIMABLE) -
-		     min(global_page_state(NR_SLAB_RECLAIMABLE) / 2, wmark_low);
+	sreclaimable = global_page_state(NR_SLAB_RECLAIMABLE);
+	sunreclaim = global_page_state(NR_SLAB_UNRECLAIMABLE);
+	available += sreclaimable - min(sreclaimable / 2, wmark_low);
 
 	/*
 	 * Part of the kernel memory, which can be released under memory
@@ -180,10 +182,9 @@ static int meminfo_proc_show(struct seq_file *m, void *v)
 #endif
 		K(global_page_state(NR_FILE_MAPPED)),
 		K(global_page_state(NR_SHMEM)),
-		K(global_page_state(NR_SLAB_RECLAIMABLE) +
-				global_page_state(NR_SLAB_UNRECLAIMABLE)),
-		K(global_page_state(NR_SLAB_RECLAIMABLE)),
-		K(global_page_state(NR_SLAB_UNRECLAIMABLE)),
+		K(sreclaimable + sunreclaim),
+		K(sreclaimable),
+		K(sunreclaim),
 		global_page_state(NR_KERNEL_STACK) * THREAD_SIZE / 1024,
 		K(global_page_state(NR_PAGETABLE)),
 #ifdef CONFIG_QUICKLIST
