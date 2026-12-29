@@ -1079,6 +1079,28 @@ static int z_erofs_mapped_index(struct inode *inode,
 }
 
 /*
+ * Packed pages share physical clusters, and every cache miss reads and decodes
+ * a whole cluster.  Fill a window at once instead of a page at a time.
+ */
+#define Z_EROFS_FRAGMENT_RA_PAGES	32
+
+static void z_erofs_fragment_readahead(struct address_space *mapping,
+				       pgoff_t index)
+{
+	struct file_ra_state ra = {};
+	struct page *page = find_get_page(mapping, index);
+
+	if (page) {
+		put_page(page);
+		return;
+	}
+	file_ra_state_init(&ra, mapping);
+	page_cache_sync_readahead(mapping, &ra, NULL,
+			round_down(index, Z_EROFS_FRAGMENT_RA_PAGES),
+			Z_EROFS_FRAGMENT_RA_PAGES);
+}
+
+/*
  * Copy part of a tail or whole-file fragment out of the packed inode's page
  * cache.  The packed inode has no fragments, so this recurses only once.
  */
@@ -1103,6 +1125,7 @@ static int z_erofs_read_fragment(struct inode *inode, struct page *page,
 		struct page *src;
 		char *from, *to;
 
+		z_erofs_fragment_readahead(mapping, pos >> PAGE_SHIFT);
 		src = read_cache_page_gfp(mapping, pos >> PAGE_SHIFT,
 				mapping_gfp_mask(mapping) & ~__GFP_FS);
 		if (IS_ERR(src))
