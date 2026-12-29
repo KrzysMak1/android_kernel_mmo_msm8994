@@ -374,7 +374,7 @@ static uint16_t spec_order[] = {
 int avtab_read_item(struct avtab *a, void *fp, struct policydb *pol,
 		    int (*insertf)(struct avtab *a, struct avtab_key *k,
 				   struct avtab_datum *d, void *p),
-		    void *p)
+		    void *p, bool conditional)
 {
 	__le16 buf16[4];
 	u16 enabled;
@@ -504,6 +504,11 @@ int avtab_read_item(struct avtab *a, void *fp, struct policydb *pol,
 				"support extended permissions rules and one "
 				"was specified\n", vers);
 		return -EINVAL;
+	} else if (conditional && (key.specified & AVTAB_XPERMS)) {
+		/* No policy version supported here permits conditional xperms. */
+		printk(KERN_ERR "SELinux: avtab: conditional extended permissions "
+		       "are not supported in policy version %u\n", vers);
+		return -EINVAL;
 	} else if (key.specified & AVTAB_XPERMS) {
 		memset(&xperms, 0, sizeof(struct avtab_extended_perms));
 		rc = next_entry(&xperms.specified, fp, sizeof(u8));
@@ -583,7 +588,7 @@ int avtab_read(struct avtab *a, void *fp, struct policydb *pol)
 		goto bad;
 
 	for (i = 0; i < nel; i++) {
-		rc = avtab_read_item(a, fp, pol, avtab_insertf, NULL);
+		rc = avtab_read_item(a, fp, pol, avtab_insertf, NULL, false);
 		if (rc) {
 			if (rc == -ENOMEM)
 				printk(KERN_ERR "SELinux: avtab: out of memory\n");

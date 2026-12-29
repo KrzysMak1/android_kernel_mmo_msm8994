@@ -373,9 +373,11 @@ static int cond_read_av_list(struct policydb *p, void *fp, struct cond_av_list *
 	data.tail = NULL;
 	for (i = 0; i < len; i++) {
 		rc = avtab_read_item(&p->te_cond_avtab, fp, p, cond_insertf,
-				     &data);
-		if (rc)
+				     &data, true);
+		if (rc) {
+			cond_av_list_destroy(data.head);
 			return rc;
+		}
 	}
 
 	*ret_list = data.head;
