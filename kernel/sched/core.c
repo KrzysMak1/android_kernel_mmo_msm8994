@@ -6041,8 +6041,14 @@ SYSCALL_DEFINE3(sched_setattr, pid_t, pid, struct sched_attr __user *, uattr,
 	if (!uattr || pid < 0 || flags)
 		return -EINVAL;
 
+#ifdef CONFIG_TALKMAN_SCHED_ATTR_COPY_ERRNO
+	retval = sched_copy_attr(uattr, &attr);
+	if (retval)
+		return retval;
+#else
 	if (sched_copy_attr(uattr, &attr))
 		return -EFAULT;
+#endif
 
 	rcu_read_lock();
 	retval = -ESRCH;
