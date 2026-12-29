@@ -160,8 +160,17 @@ static int f2fs_end_enable_verity(struct file *filp, const void *desc,
 	if (err)
 		goto cleanup;
 
-	/* all of it must be on disk before the file says it is verity */
 	err = filemap_write_and_wait(inode->i_mapping);
+	if (err)
+		goto cleanup;
+
+	/*
+	 * The tree, the descriptor and the pointers to them must be durable
+	 * before the file says it is verity.  Otherwise a power cut during
+	 * the next fsync() can keep the inode and lose them, leaving a file
+	 * which cannot be opened.
+	 */
+	err = f2fs_sync_fs(inode->i_sb, 1);
 	if (err)
 		goto cleanup;
 
