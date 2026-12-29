@@ -8,6 +8,16 @@ config SECURITY_SELINUX
 	  You will also need a policy configuration and a labeled filesystem.
 	  If you are unsure how to answer this question, answer N.
 
+config TALKMAN_SELINUX_NLMSG_ALL
+	bool "Optional SELinux check of every netlink message (Talkman ARM64)"
+	depends on SECURITY_SELINUX && ARM64
+	default n
+	help
+	  Apply the existing SELinux netlink permission checks to each
+	  complete message in a send, rather than only the initial header.
+	  Reject malformed message lengths. This does not add policy
+	  capabilities or new permissions. Leave disabled until qualified.
+
 config SECURITY_SELINUX_BOOTPARAM
 	bool "NSA SELinux boot parameter"
 	depends on SECURITY_SELINUX

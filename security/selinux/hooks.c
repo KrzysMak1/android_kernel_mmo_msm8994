@@ -4771,18 +4771,12 @@ static int selinux_tun_dev_open(void *security)
 	return 0;
 }
 
-static int selinux_nlmsg_perm(struct sock *sk, struct sk_buff *skb)
+static int selinux_nlmsg_perm_one(struct sock *sk,
+				 const struct nlmsghdr *nlh)
 {
 	int err = 0;
 	u32 perm;
-	struct nlmsghdr *nlh;
 	struct sk_security_struct *sksec = sk->sk_security;
-
-	if (skb->len < NLMSG_HDRLEN) {
-		err = -EINVAL;
-		goto out;
-	}
-	nlh = nlmsg_hdr(skb);
 
 	err = selinux_nlmsg_lookup(sksec->sclass, nlh->nlmsg_type, &perm);
 	if (err) {
@@ -4803,6 +4797,58 @@ static int selinux_nlmsg_perm(struct sock *sk, struct sk_buff *skb)
 
 	err = sock_has_perm(current, sk, perm);
 out:
+	return err;
+}
+
+#ifdef CONFIG_TALKMAN_SELINUX_NLMSG_ALL
+/*
+ * The send paths pass private, linear data.  The first header has
+ * already undergone the legacy permission check, even for an invalid
+ * length.  Check every further header before permitting the send.
+ */
+static int selinux_nlmsg_perm_rest(struct sock *sk, struct sk_buff *skb)
+{
+	const struct nlmsghdr *nlh = nlmsg_hdr(skb);
+	unsigned int remaining = skb->len;
+	unsigned int len, step;
+	int err;
+
+	for (;;) {
+		len = nlh->nlmsg_len;
+		if (len < NLMSG_HDRLEN || len > remaining ||
+		    len > U32_MAX - (NLMSG_ALIGNTO - 1))
+			return -EINVAL;
+
+		step = NLMSG_ALIGN(len);
+		/* The receive paths clamp final padding and ignore a short tail. */
+		if (step >= remaining)
+			return 0;
+		remaining -= step;
+		if (remaining < NLMSG_HDRLEN)
+			return 0;
+		nlh = (const struct nlmsghdr *)((const unsigned char *)nlh + step);
+		err = selinux_nlmsg_perm_one(sk, nlh);
+		if (err)
+			return err;
+	}
+}
+#endif
+
+static int selinux_nlmsg_perm(struct sock *sk, struct sk_buff *skb)
+{
+	int err;
+
+	if (skb->len < NLMSG_HDRLEN)
+		return -EINVAL;
+#ifdef CONFIG_TALKMAN_SELINUX_NLMSG_ALL
+	if (unlikely(skb_headlen(skb) != skb->len))
+		return -EINVAL;
+#endif
+	err = selinux_nlmsg_perm_one(sk, nlmsg_hdr(skb));
+#ifdef CONFIG_TALKMAN_SELINUX_NLMSG_ALL
+	if (!err)
+		err = selinux_nlmsg_perm_rest(sk, skb);
+#endif
 	return err;
 }
 
