@@ -304,7 +304,8 @@ static int uhid_event_from_user(const char __user *buffer, size_t len,
 	if (is_compat_task()) {
 		u32 type;
 
-		if (get_user(type, buffer))
+		/* The event type is a full 32-bit value, even for compat tasks. */
+		if (copy_from_user(&type, buffer, sizeof(type)))
 			return -EFAULT;
 
 		if (type == UHID_CREATE) {
