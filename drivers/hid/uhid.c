@@ -271,6 +271,24 @@ static int uhid_hid_output_raw(struct hid_device *hid, __u8 *buf, size_t count,
 	return count;
 }
 
+#ifdef CONFIG_TALKMAN_UHID_CREATE2_INPUT2
+static int uhid_hid_raw_request(struct hid_device *hid, unsigned char reportnum,
+				__u8 *buf, size_t len, unsigned char rtype,
+				int reqtype)
+{
+	if (reqtype != HID_REQ_GET_REPORT)
+		return -EOPNOTSUPP;
+
+	return uhid_hid_get_raw(hid, reportnum, buf, len, rtype);
+}
+
+static int uhid_hid_output_report(struct hid_device *hid, __u8 *buf,
+				  size_t len)
+{
+	return uhid_hid_output_raw(hid, buf, len, HID_OUTPUT_REPORT);
+}
+#endif
+
 static struct hid_ll_driver uhid_hid_driver = {
 	.start = uhid_hid_start,
 	.stop = uhid_hid_stop,
@@ -278,6 +296,10 @@ static struct hid_ll_driver uhid_hid_driver = {
 	.close = uhid_hid_close,
 	.hidinput_input_event = uhid_hid_input,
 	.parse = uhid_hid_parse,
+#ifdef CONFIG_TALKMAN_UHID_CREATE2_INPUT2
+	.raw_request = uhid_hid_raw_request,
+	.output_report = uhid_hid_output_report,
+#endif
 };
 
 #ifdef CONFIG_COMPAT
