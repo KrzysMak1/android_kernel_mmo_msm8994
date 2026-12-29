@@ -1902,11 +1902,11 @@ static int adreno_dispatch_process_cmdqueue(struct adreno_device *adreno_dev,
 
 /**
  * adreno_dispatcher_work() - Master work handler for the dispatcher
- * @work: Pointer to the work struct for the current work queue
+ * @work: Pointer to the dispatcher's kthread work
  *
  * Process expired commands and send new ones.
  */
-static void adreno_dispatcher_work(struct work_struct *work)
+static void adreno_dispatcher_work(struct kthread_work *work)
 {
 	struct adreno_dispatcher *dispatcher =
 		container_of(work, struct adreno_dispatcher, work);
