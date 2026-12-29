@@ -1082,6 +1082,12 @@ static int z_erofs_do_read_page(struct z_erofs_decompress_frontend *fe,
 
 	/* register locked file pages as online pages in pack */
 	z_erofs_onlinepage_init(page);
+	/*
+	 * A retry must not inherit an earlier failure: read_cache_page(), used
+	 * for the packed inode, leaves PG_error set and the page would then
+	 * never become uptodate again.
+	 */
+	ClearPageError(page);
 
 	spiltted = 0;
 	end = PAGE_SIZE;
