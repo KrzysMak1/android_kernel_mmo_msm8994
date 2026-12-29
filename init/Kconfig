@@ -1541,6 +1541,16 @@ config TALKMAN_MEMBARRIER_MM_STATE
 	  transitions. This is a prerequisite only; no registration
 	  interface, scan, IPI or membarrier syscall is provided.
 
+config TALKMAN_MEMBARRIER_REGISTRATION
+	bool "Experimental Talkman private membarrier registration"
+	depends on ARM64 && SMP && MMU && TALKMAN_MEMBARRIER_MM_STATE
+	default n
+	help
+	  Implement internal registration and synchronization of the
+	  private and sync-core intent state. This is a prerequisite
+	  only; no userspace syscall or architecture capability is
+	  provided.
+
 config EPOLL_PWAIT2
 	bool "Optional time64 epoll_pwait2() support (ARM64)"
 	depends on ARM64 && EPOLL
