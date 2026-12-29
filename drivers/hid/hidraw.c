@@ -43,20 +43,34 @@ static struct class *hidraw_class;
 static struct hidraw *hidraw_table[HIDRAW_MAX_DEVICES];
 static DEFINE_MUTEX(minors_lock);
 
+/* The producer publishes and reuses ring slots under list_lock. */
+static bool hidraw_report_pending(struct hidraw_list *list)
+{
+	unsigned long flags;
+	bool pending;
+
+	spin_lock_irqsave(&list->hidraw->list_lock, flags);
+	pending = list->head != list->tail;
+	spin_unlock_irqrestore(&list->hidraw->list_lock, flags);
+	return pending;
+}
+
 static ssize_t hidraw_read(struct file *file, char __user *buffer, size_t count, loff_t *ppos)
 {
 	struct hidraw_list *list = file->private_data;
-	int ret = 0, len;
+	struct hidraw_report report;
+	unsigned long flags;
+	int ret = 0, len, tail;
 	DECLARE_WAITQUEUE(wait, current);
 
 	mutex_lock(&list->read_mutex);
 
 	while (ret == 0) {
-		if (list->head == list->tail) {
+		if (!hidraw_report_pending(list)) {
 			add_wait_queue(&list->hidraw->wait, &wait);
 			set_current_state(TASK_INTERRUPTIBLE);
 
-			while (list->head == list->tail) {
+			while (!hidraw_report_pending(list)) {
 				if (signal_pending(current)) {
 					ret = -ERESTARTSYS;
 					break;
@@ -84,20 +98,31 @@ static ssize_t hidraw_read(struct file *file, char __user *buffer, size_t count,
 		if (ret)
 			goto out;
 
-		len = list->buffer[list->tail].len > count ?
-			count : list->buffer[list->tail].len;
+		/*
+		 * read_mutex owns the tail; the producer cannot reuse this slot
+		 * until we advance it. Do not hold list_lock across usercopy.
+		 */
+		spin_lock_irqsave(&list->hidraw->list_lock, flags);
+		tail = list->tail;
+		report = list->buffer[tail];
+		spin_unlock_irqrestore(&list->hidraw->list_lock, flags);
 
-		if (list->buffer[list->tail].value) {
-			if (copy_to_user(buffer, list->buffer[list->tail].value, len)) {
+		len = report.len > count ? count : report.len;
+
+		if (report.value) {
+			if (copy_to_user(buffer, report.value, len)) {
 				ret = -EFAULT;
 				goto out;
 			}
 			ret = len;
 		}
 
-		kfree(list->buffer[list->tail].value);
-		list->buffer[list->tail].value = NULL;
-		list->tail = (list->tail + 1) & (HIDRAW_BUFFER_SIZE - 1);
+		/* Retire the slot atomically with respect to the producer. */
+		spin_lock_irqsave(&list->hidraw->list_lock, flags);
+		list->buffer[tail].value = NULL;
+		list->tail = (tail + 1) & (HIDRAW_BUFFER_SIZE - 1);
+		spin_unlock_irqrestore(&list->hidraw->list_lock, flags);
+		kfree(report.value);
 	}
 out:
 	mutex_unlock(&list->read_mutex);
@@ -259,7 +284,7 @@ static unsigned int hidraw_poll(struct file *file, poll_table *wait)
 	struct hidraw_list *list = file->private_data;
 
 	poll_wait(file, &list->hidraw->wait, wait);
-	if (list->head != list->tail)
+	if (hidraw_report_pending(list))
 		return POLLIN | POLLRDNORM;
 	if (!list->hidraw->exist)
 		return POLLERR | POLLHUP;
