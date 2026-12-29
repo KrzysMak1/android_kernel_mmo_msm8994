@@ -74,6 +74,7 @@ struct avc_cache {
 	atomic_t		lru_hint;	/* LRU hint for reclaim scan */
 	atomic_t		active_nodes;
 	u32			latest_notif;	/* latest revocation notification */
+	u32			insert_floor;	/* oldest cacheable AV sequence */
 };
 
 struct avc_callback_node {
@@ -622,26 +623,43 @@ static struct avc_node *avc_lookup(u32 ssid, u32 tsid, u16 tclass)
 	return NULL;
 }
 
-static int avc_latest_notif_update(int seqno, int is_insert)
+static DEFINE_SPINLOCK(avc_notif_lock);
+
+static int avc_check_insert_seqno(u32 seqno, bool warn)
 {
 	int ret = 0;
-	static DEFINE_SPINLOCK(notif_lock);
 	unsigned long flag;
 
-	spin_lock_irqsave(&notif_lock, flag);
-	if (is_insert) {
-		if (seqno < avc_cache.latest_notif) {
-			printk(KERN_WARNING "SELinux: avc:  seqno %d < latest_notif %d\n",
-			       seqno, avc_cache.latest_notif);
-			ret = -EAGAIN;
-		}
-	} else {
-		if (seqno > avc_cache.latest_notif)
-			avc_cache.latest_notif = seqno;
+	spin_lock_irqsave(&avc_notif_lock, flag);
+	if (seqno < avc_cache.insert_floor) {
+		if (warn)
+			printk(KERN_WARNING "SELinux: avc: seqno %u < insert_floor %u\n",
+			       seqno, avc_cache.insert_floor);
+		ret = -EAGAIN;
 	}
-	spin_unlock_irqrestore(&notif_lock, flag);
+	spin_unlock_irqrestore(&avc_notif_lock, flag);
 
 	return ret;
+}
+
+static void avc_begin_reset(u32 seqno)
+{
+	unsigned long flag;
+
+	spin_lock_irqsave(&avc_notif_lock, flag);
+	if (seqno > avc_cache.insert_floor)
+		avc_cache.insert_floor = seqno;
+	spin_unlock_irqrestore(&avc_notif_lock, flag);
+}
+
+static void avc_complete_reset(u32 seqno)
+{
+	unsigned long flag;
+
+	spin_lock_irqsave(&avc_notif_lock, flag);
+	if (seqno > avc_cache.latest_notif)
+		avc_cache.latest_notif = seqno;
+	spin_unlock_irqrestore(&avc_notif_lock, flag);
 }
 
 /**
@@ -670,7 +688,7 @@ static struct avc_node *avc_insert(u32 ssid, u32 tsid, u16 tclass,
 	int hvalue;
 	unsigned long flag;
 
-	if (avc_latest_notif_update(avd->seqno, 1))
+	if (avc_check_insert_seqno(avd->seqno, true))
 		goto out;
 
 	node = avc_alloc_node();
@@ -690,6 +708,12 @@ static struct avc_node *avc_insert(u32 ssid, u32 tsid, u16 tclass,
 		lock = &avc_cache.slots_lock[hvalue];
 
 		spin_lock_irqsave(lock, flag);
+		/* A reset may have passed the first check while we allocated. */
+		if (avc_check_insert_seqno(avd->seqno, false)) {
+			spin_unlock_irqrestore(lock, flag);
+			avc_node_kill(node);
+			return NULL;
+		}
 		hlist_for_each_entry(pos, head, list) {
 			if (pos->ae.ssid == ssid &&
 			    pos->ae.tsid == tsid &&
@@ -953,6 +977,8 @@ int avc_ss_reset(u32 seqno)
 	struct avc_callback_node *c;
 	int rc = 0, tmprc;
 
+	/* Block stale inserts before flushing any cache bucket. */
+	avc_begin_reset(seqno);
 	avc_flush();
 
 	for (c = avc_callbacks; c; c = c->next) {
@@ -965,7 +991,7 @@ int avc_ss_reset(u32 seqno)
 		}
 	}
 
-	avc_latest_notif_update(seqno, 0);
+	avc_complete_reset(seqno);
 	return rc;
 }
 
