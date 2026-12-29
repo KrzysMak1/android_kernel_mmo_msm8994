@@ -1371,8 +1371,14 @@ static int netlink_bind(struct socket *sock, struct sockaddr *addr,
 		int i;
 
 		for (i=0; i<nlk->ngroups; i++) {
-			if (test_bit(i, nlk->groups))
-				nlk->netlink_bind(i);
+			if (test_bit(i, nlk->groups)) {
+				/* SOCK_DIAG callback uses 1-based group IDs. */
+				int group = i;
+
+				if (sk->sk_protocol == NETLINK_SOCK_DIAG)
+					group++;
+				nlk->netlink_bind(group);
+			}
 		}
 	}
 
@@ -1984,7 +1990,10 @@ static int netlink_setsockopt(struct socket *sock, int level, int optname,
 					 optname == NETLINK_ADD_MEMBERSHIP);
 		netlink_table_ungrab();
 
-		if (nlk->netlink_bind)
+		/* SOCK_DIAG binds new subscriptions, not dropped ones. */
+		if (nlk->netlink_bind &&
+		    (sk->sk_protocol != NETLINK_SOCK_DIAG ||
+		     optname == NETLINK_ADD_MEMBERSHIP))
 			nlk->netlink_bind(val);
 
 		err = 0;

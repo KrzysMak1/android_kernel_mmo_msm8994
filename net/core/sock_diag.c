@@ -291,7 +291,7 @@ int sock_diag_destroy(struct sock *sk, int err)
 }
 EXPORT_SYMBOL_GPL(sock_diag_destroy);
 
-static int sock_diag_bind(struct net *net, int group)
+static void sock_diag_bind(int group)
 {
 	switch (group) {
 	case SKNLGRP_INET_TCP_DESTROY:
@@ -307,7 +307,6 @@ static int sock_diag_bind(struct net *net, int group)
 				       NETLINK_SOCK_DIAG, AF_INET);
 		break;
 	}
-	return 0;
 }
 
 static int __net_init diag_net_init(struct net *net)
