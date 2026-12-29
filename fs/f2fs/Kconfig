@@ -96,6 +96,16 @@ config F2FS_FS_EXTRA_ATTR
 
 	  If unsure, say N.
 
+config F2FS_FS_SB_CHECKSUM
+	bool "F2FS superblock checksum"
+	depends on F2FS_FS
+	help
+	  Mount volumes formatted with the sb_checksum feature and check the
+	  checksum of each superblock copy.  Without this option such volumes
+	  are refused.
+
+	  If unsure, say N.
+
 config F2FS_FS_ENCRYPTION
 	bool "F2FS Encryption"
 	depends on F2FS_FS

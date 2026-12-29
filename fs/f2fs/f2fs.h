@@ -121,6 +121,7 @@ struct f2fs_mount_info {
 #define F2FS_FEATURE_LOST_FOUND	0x0200
 #define F2FS_FEATURE_INODE_CRTIME	0x0100
 #define F2FS_FEATURE_VERITY	0x0400
+#define F2FS_FEATURE_SB_CHKSUM	0x0800
 
 #ifdef CONFIG_F2FS_FS_EXTRA_ATTR
 #define F2FS_FEATURE_LAYOUT_EXTRA	(F2FS_FEATURE_EXTRA_ATTR |	\
@@ -128,6 +129,11 @@ struct f2fs_mount_info {
 					 F2FS_FEATURE_INODE_CRTIME)
 #else
 #define F2FS_FEATURE_LAYOUT_EXTRA	0
+#endif
+#ifdef CONFIG_F2FS_FS_SB_CHECKSUM
+#define F2FS_FEATURE_LAYOUT_SB		F2FS_FEATURE_SB_CHKSUM
+#else
+#define F2FS_FEATURE_LAYOUT_SB		0
 #endif
 /*
  * Features that leave the layout known to this version unchanged.  Others
@@ -139,7 +145,8 @@ struct f2fs_mount_info {
 					 F2FS_FEATURE_QUOTA_INO |	\
 					 F2FS_FEATURE_LOST_FOUND |	\
 					 F2FS_FEATURE_VERITY |		\
-					 F2FS_FEATURE_LAYOUT_EXTRA)
+					 F2FS_FEATURE_LAYOUT_EXTRA |	\
+					 F2FS_FEATURE_LAYOUT_SB)
 
 #define F2FS_HAS_FEATURE(sb, mask)					\
 	((F2FS_SB(sb)->raw_super->feature & cpu_to_le32(mask)) != 0)
@@ -3070,6 +3077,11 @@ static inline int f2fs_sb_has_inode_chksum(struct super_block *sb)
 static inline int f2fs_sb_has_inode_crtime(struct super_block *sb)
 {
 	return F2FS_HAS_FEATURE(sb, F2FS_FEATURE_INODE_CRTIME);
+}
+
+static inline int f2fs_sb_has_sb_chksum(struct super_block *sb)
+{
+	return F2FS_HAS_FEATURE(sb, F2FS_FEATURE_SB_CHKSUM);
 }
 
 static inline int f2fs_sb_has_quota_ino(struct super_block *sb)
