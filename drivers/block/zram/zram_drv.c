@@ -682,9 +682,8 @@ static int zram_bvec_write(struct zram *zram, struct bio_vec *bvec, u32 index,
 		bit_spin_lock(ZRAM_ACCESS, &meta->table[index].value);
 		zram_free_page(zram, index);
 		zram_set_flag(meta, index, ZRAM_ZERO);
-		bit_spin_unlock(ZRAM_ACCESS, &meta->table[index].value);
-
 		atomic64_inc(&zram->stats.zero_pages);
+		bit_spin_unlock(ZRAM_ACCESS, &meta->table[index].value);
 		ret = 0;
 		goto out;
 	}
@@ -693,9 +692,11 @@ static int zram_bvec_write(struct zram *zram, struct bio_vec *bvec, u32 index,
 	 * zram_slot_free_notify could miss free so that let's
 	 * double check.
 	 */
+	bit_spin_lock(ZRAM_ACCESS, &meta->table[index].value);
 	if (unlikely(meta->table[index].handle ||
 			zram_test_flag(meta, index, ZRAM_ZERO)))
 		zram_free_page(zram, index);
+	bit_spin_unlock(ZRAM_ACCESS, &meta->table[index].value);
 
 	ret = zcomp_compress(zram->comp, zstrm, uncmem, &clen);
 	if (!is_partial_io(bvec)) {
@@ -757,11 +758,10 @@ static int zram_bvec_write(struct zram *zram, struct bio_vec *bvec, u32 index,
 
 	meta->table[index].handle = handle;
 	zram_set_obj_size(meta, index, clen);
-	bit_spin_unlock(ZRAM_ACCESS, &meta->table[index].value);
-
-	/* Update stats */
+	/* Charge this slot before another owner can free it. */
 	atomic64_add(clen, &zram->stats.compr_data_size);
 	atomic64_inc(&zram->stats.pages_stored);
+	bit_spin_unlock(ZRAM_ACCESS, &meta->table[index].value);
 out:
 	if (locked)
 		zcomp_strm_release(zram->comp, zstrm);
