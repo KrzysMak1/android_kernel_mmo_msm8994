@@ -14,6 +14,8 @@
 
 #include <linux/types.h>
 #include <linux/list.h>
+#include <linux/kref.h>
+#include <linux/completion.h>
 
 /**
  * struct hwrng - Hardware Random Number Generator driver
@@ -41,6 +43,8 @@ struct hwrng {
 
 	/* internal. */
 	struct list_head list;
+	struct kref refs;
+	struct completion idle;
 };
 
 /** Register a new Hardware Random Number Generator driver. */

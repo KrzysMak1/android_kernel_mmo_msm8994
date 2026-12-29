@@ -53,7 +53,16 @@
 static struct hwrng *current_rng;
 static struct task_struct *hwrng_fill;
 static LIST_HEAD(rng_list);
+/* Control paths take lifecycle then rng_mutex. Readers and the worker
+ * never take lifecycle. Never nest reading_mutex with rng_mutex.
+ */
+static DEFINE_MUTEX(lifecycle);
 static DEFINE_MUTEX(rng_mutex);
+static DEFINE_MUTEX(reading_mutex);
+static DECLARE_WAIT_QUEUE_HEAD(provider_wait);
+static bool core_ready;
+static u64 selection;
+static u64 buffer_selection;
 static int data_avail;
 static u8 *rng_buffer, *rng_fillbuf;
 static unsigned short current_quality = 700; /* an arbitrary 70% */
@@ -69,26 +78,61 @@ static size_t rng_buffer_size(void)
 	return SMP_CACHE_BYTES < 32 ? 32 : SMP_CACHE_BYTES;
 }
 
-static inline int hwrng_init(struct hwrng *rng)
+/* All generation changes and final cleanup run under rng_mutex. */
+static void release_provider(struct kref *ref)
 {
-	int err;
+	struct hwrng *rng = container_of(ref, struct hwrng, refs);
 
-	if (rng->init) {
-		err = rng->init(rng);
-		if (err)
-			return err;
-	}
-
-	if (current_quality > 0 && !hwrng_fill)
-		start_khwrngd();
-
-	return 0;
+	if (rng->cleanup)
+		rng->cleanup(rng);
+	complete(&rng->idle);
 }
 
-static inline void hwrng_cleanup(struct hwrng *rng)
+static void put_provider(struct hwrng *rng)
 {
-	if (rng && rng->cleanup)
-		rng->cleanup(rng);
+	mutex_lock(&rng_mutex);
+	kref_put(&rng->refs, release_provider);
+	mutex_unlock(&rng_mutex);
+}
+
+static struct hwrng *get_provider(u64 *generation)
+{
+	struct hwrng *rng;
+
+	if (mutex_lock_interruptible(&rng_mutex))
+		return ERR_PTR(-ERESTARTSYS);
+	rng = current_rng;
+	if (rng) {
+		kref_get(&rng->refs);
+		if (generation)
+			*generation = selection;
+	}
+	mutex_unlock(&rng_mutex);
+	return rng;
+}
+
+/* Caller holds both control locks. A failed explicit switch keeps old. */
+static int select_provider(struct hwrng *rng)
+{
+	struct hwrng *old = current_rng;
+	int err;
+
+	if (old == rng)
+		return 0;
+	if (rng && !kref_get_unless_zero(&rng->refs)) {
+		if (rng->init) {
+			err = rng->init(rng);
+			if (err)
+				return err;
+		}
+		reinit_completion(&rng->idle);
+		kref_init(&rng->refs);
+	}
+	++selection;
+	ACCESS_ONCE(current_rng) = rng;
+	if (old)
+		kref_put(&old->refs, release_provider);
+	return 0;
 }
 
 static int rng_dev_open(struct inode *inode, struct file *filp)
@@ -98,6 +142,9 @@ static int rng_dev_open(struct inode *inode, struct file *filp)
 		return -EINVAL;
 	if (filp->f_mode & FMODE_WRITE)
 		return -EINVAL;
+	/* The permanent misc node is not evidence of a live provider. */
+	if (!ACCESS_ONCE(current_rng))
+		return -ENODEV;
 	return 0;
 }
 
@@ -122,71 +169,66 @@ static inline int rng_get_data(struct hwrng *rng, u8 *buffer, size_t size,
 static ssize_t rng_dev_read(struct file *filp, char __user *buf,
 			    size_t size, loff_t *offp)
 {
+	u8 tmp[SMP_CACHE_BYTES < 32 ? 32 : SMP_CACHE_BYTES];
 	ssize_t ret = 0;
 	int err = 0;
-	int bytes_read, len;
 
 	while (size) {
-		if (mutex_lock_interruptible(&rng_mutex)) {
+		u64 generation;
+		struct hwrng *rng = get_provider(&generation);
+		int len = 0;
+
+		if (IS_ERR_OR_NULL(rng)) {
+			err = rng ? PTR_ERR(rng) : -ENODEV;
+			break;
+		}
+		if (mutex_lock_interruptible(&reading_mutex)) {
+			put_provider(rng);
 			err = -ERESTARTSYS;
-			goto out;
+			break;
 		}
-
-		if (!current_rng) {
-			err = -ENODEV;
-			goto out_unlock;
+		if (generation != buffer_selection) {
+			buffer_selection = generation;
+			data_avail = 0;
 		}
-
 		if (!data_avail) {
-			bytes_read = rng_get_data(current_rng, rng_buffer,
-				rng_buffer_size(),
-				!(filp->f_flags & O_NONBLOCK));
-			if (bytes_read < 0) {
-				err = bytes_read;
-				goto out_unlock;
-			}
-			data_avail = bytes_read;
-		}
+			int n = rng_get_data(rng, rng_buffer, rng_buffer_size(),
+					     !(filp->f_flags & O_NONBLOCK));
 
-		if (!data_avail) {
-			if (filp->f_flags & O_NONBLOCK) {
+			if (n < 0)
+				err = n;
+			else if (n > sizeof(tmp))
+				err = -EIO;
+			else if (!n && (filp->f_flags & O_NONBLOCK))
 				err = -EAGAIN;
-				goto out_unlock;
-			}
-		} else {
-			len = data_avail;
-			if (len > size)
-				len = size;
-
-			data_avail -= len;
-
-			if (copy_to_user(buf + ret, rng_buffer + data_avail,
-								len)) {
-				err = -EFAULT;
-				goto out_unlock;
-			}
-
-			size -= len;
-			ret += len;
+			else
+				data_avail = n;
 		}
-
-		mutex_unlock(&rng_mutex);
-
+		if (data_avail) {
+			len = min_t(size_t, data_avail, size);
+			data_avail -= len;
+			memcpy(tmp, rng_buffer + data_avail, len);
+		}
+		mutex_unlock(&reading_mutex);
+		put_provider(rng);
+		if (err)
+			break;
+		if (len && copy_to_user(buf + ret, tmp, len)) {
+			err = -EFAULT;
+			break;
+		}
+		size -= len;
+		ret += len;
 		if (need_resched())
 			schedule_timeout_interruptible(1);
-
 		if (signal_pending(current)) {
 			err = -ERESTARTSYS;
-			goto out;
+			break;
 		}
 	}
-out:
+	memzero_explicit(tmp, sizeof(tmp));
 	return ret ? : err;
-out_unlock:
-	mutex_unlock(&rng_mutex);
-	goto out;
 }
-
 
 static const struct file_operations rng_chrdev_ops = {
 	.owner		= THIS_MODULE,
@@ -209,28 +251,23 @@ static ssize_t hwrng_attr_current_store(struct device *dev,
 {
 	int err;
 	struct hwrng *rng;
+	bool changed = false;
 
-	err = mutex_lock_interruptible(&rng_mutex);
-	if (err)
+	if (mutex_lock_interruptible(&lifecycle))
 		return -ERESTARTSYS;
+	mutex_lock(&rng_mutex);
 	err = -ENODEV;
 	list_for_each_entry(rng, &rng_list, list) {
-		if (strcmp(rng->name, buf) == 0) {
-			if (rng == current_rng) {
-				err = 0;
-				break;
-			}
-			err = hwrng_init(rng);
-			if (err)
-				break;
-			hwrng_cleanup(current_rng);
-			current_rng = rng;
-			err = 0;
+		if (!strcmp(rng->name, buf)) {
+			changed = rng != current_rng;
+			err = select_provider(rng);
 			break;
 		}
 	}
 	mutex_unlock(&rng_mutex);
-
+	if (!err && changed)
+		start_khwrngd();
+	mutex_unlock(&lifecycle);
 	return err ? : len;
 }
 
@@ -320,27 +357,43 @@ err_misc_dereg:
 
 static int hwrng_fillfn(void *unused)
 {
-	long rc;
-
 	while (!kthread_should_stop()) {
-		if (!current_rng)
+		struct hwrng *rng;
+		long rc;
+
+		wait_event_interruptible(provider_wait,
+				kthread_should_stop() || ACCESS_ONCE(current_rng));
+		if (kthread_should_stop())
 			break;
-		rc = rng_get_data(current_rng, rng_fillbuf,
-				  rng_buffer_size(), 1);
-		if (rc <= 0) {
+		rng = get_provider(NULL);
+		if (IS_ERR_OR_NULL(rng))
+			continue;
+		mutex_lock(&reading_mutex);
+		rc = rng_get_data(rng, rng_fillbuf, rng_buffer_size(), 1);
+		mutex_unlock(&reading_mutex);
+		put_provider(rng);
+		if (rc <= 0 || rc > rng_buffer_size()) {
 			pr_warn("hwrng: no data available\n");
-			msleep_interruptible(10000);
+			wait_event_interruptible_timeout(provider_wait,
+				kthread_should_stop() || !ACCESS_ONCE(current_rng),
+				10 * HZ);
 			continue;
 		}
+		/* Sole fill buffer writer. No provider or mutex held here. */
 		add_hwgenerator_randomness((void *)rng_fillbuf, rc,
 					   rc * current_quality * 8 >> 10);
 	}
-	hwrng_fill = 0;
 	return 0;
 }
 
+/* lifecycle stabilizes current_rng and owns the only task pointer. */
 static void start_khwrngd(void)
 {
+	if (!current_rng)
+		return;
+	wake_up_all(&provider_wait);
+	if (!current_quality || hwrng_fill)
+		return;
 	hwrng_fill = kthread_run(hwrng_fillfn, NULL, "hwrng");
 	if (IS_ERR(hwrng_fill)) {
 		pr_err("hwrng_fill thread creation failed");
@@ -348,104 +401,127 @@ static void start_khwrngd(void)
 	}
 }
 
+static void stop_khwrngd(void)
+{
+	struct task_struct *task = hwrng_fill;
+
+	hwrng_fill = NULL;
+	if (task)
+		kthread_stop(task);
+}
+
 int hwrng_register(struct hwrng *rng)
 {
-	int must_register_misc;
-	int err = -EINVAL;
-	struct hwrng *old_rng, *tmp;
+	struct hwrng *tmp;
+	int err = -ENODEV;
 
-	if (rng->name == NULL ||
-	    (rng->data_read == NULL && rng->read == NULL))
+	if (!rng->name || (!rng->data_read && !rng->read))
+		return -EINVAL;
+	mutex_lock(&lifecycle);
+	if (!core_ready)
 		goto out;
-
 	mutex_lock(&rng_mutex);
-
-	/* kmalloc makes this safe for virt_to_page() in virtio_rng.c */
-	err = -ENOMEM;
-	if (!rng_buffer) {
-		rng_buffer = kmalloc(rng_buffer_size(), GFP_KERNEL);
-		if (!rng_buffer)
-			goto out_unlock;
-	}
-	if (!rng_fillbuf) {
-		rng_fillbuf = kmalloc(rng_buffer_size(), GFP_KERNEL);
-		if (!rng_fillbuf) {
-			kfree(rng_buffer);
-			rng_buffer = NULL;
-			goto out_unlock;
-		}
-	}
-
-	/* Must not register two RNGs with the same name. */
 	err = -EEXIST;
-	list_for_each_entry(tmp, &rng_list, list) {
-		if (strcmp(tmp->name, rng->name) == 0)
-			goto out_unlock;
-	}
+	list_for_each_entry(tmp, &rng_list, list)
+		if (tmp == rng || !strcmp(tmp->name, rng->name))
+			goto unlock;
 
-	must_register_misc = (current_rng == NULL);
-	old_rng = current_rng;
-	if (!old_rng) {
-		err = hwrng_init(rng);
-		if (err)
-			goto out_unlock;
-		current_rng = rng;
-	}
+	/* Not selected yet: no generation to drain. */
+	init_completion(&rng->idle);
+	atomic_set(&rng->refs.refcount, 0);
+	complete(&rng->idle);
 	err = 0;
-	if (must_register_misc) {
-		err = register_miscdev();
-		if (err) {
-			if (!old_rng) {
-				hwrng_cleanup(rng);
-				current_rng = NULL;
-			}
-			goto out_unlock;
-		}
+	if (!current_rng) {
+		err = select_provider(rng);
+		if (err)
+			goto unlock;
 	}
-	INIT_LIST_HEAD(&rng->list);
 	list_add_tail(&rng->list, &rng_list);
-out_unlock:
+unlock:
 	mutex_unlock(&rng_mutex);
+	if (!err && rng == current_rng)
+		start_khwrngd();
 out:
+	mutex_unlock(&lifecycle);
 	return err;
 }
 EXPORT_SYMBOL_GPL(hwrng_register);
 
 void hwrng_unregister(struct hwrng *rng)
 {
-	int err;
+	struct hwrng *tmp;
+	bool replaced = false;
 
+	mutex_lock(&lifecycle);
 	mutex_lock(&rng_mutex);
-
-	list_del(&rng->list);
+	list_for_each_entry(tmp, &rng_list, list)
+		if (tmp == rng)
+			goto found;
+	mutex_unlock(&rng_mutex);
+	mutex_unlock(&lifecycle);
+	return;
+found:
+	list_del_init(&rng->list);
 	if (current_rng == rng) {
-		hwrng_cleanup(rng);
-		if (list_empty(&rng_list)) {
-			current_rng = NULL;
-		} else {
-			current_rng = list_entry(rng_list.prev, struct hwrng, list);
-			err = hwrng_init(current_rng);
-			if (err)
-				current_rng = NULL;
+		select_provider(NULL);
+		if (!list_empty(&rng_list)) {
+			tmp = list_entry(rng_list.prev, struct hwrng, list);
+			replaced = !select_provider(tmp);
 		}
 	}
-	if (list_empty(&rng_list)) {
-		unregister_miscdev();
-		if (hwrng_fill)
-			kthread_stop(hwrng_fill);
-	}
-
 	mutex_unlock(&rng_mutex);
+	wake_up_all(&provider_wait);
+	if (list_empty(&rng_list))
+		stop_khwrngd();
+	else if (replaced)
+		start_khwrngd();
+	wait_for_completion(&rng->idle);
+	mutex_unlock(&lifecycle);
 }
 EXPORT_SYMBOL_GPL(hwrng_unregister);
 
+static void free_buffers(void)
+{
+	kfree(rng_fillbuf);
+	kfree(rng_buffer);
+	rng_fillbuf = rng_buffer = NULL;
+}
+
+static int __init hwrng_core_init(void)
+{
+	int err = -ENOMEM;
+
+	rng_buffer = kmalloc(rng_buffer_size(), GFP_KERNEL);
+	if (!rng_buffer)
+		return err;
+	rng_fillbuf = kmalloc(rng_buffer_size(), GFP_KERNEL);
+	if (!rng_fillbuf)
+		goto fail;
+	/* misc_init is subsys_initcall. No provider until both attrs exist. */
+	err = register_miscdev();
+	if (err)
+		goto fail;
+	mutex_lock(&lifecycle);
+	core_ready = true;
+	mutex_unlock(&lifecycle);
+	return 0;
+fail:
+	free_buffers();
+	return err;
+}
+fs_initcall(hwrng_core_init);
+
 static void __exit hwrng_exit(void)
 {
-	mutex_lock(&rng_mutex);
-	BUG_ON(current_rng);
-	kfree(rng_buffer);
-	kfree(rng_fillbuf);
-	mutex_unlock(&rng_mutex);
+	/* Providers pin the module through its exported symbols. Open files
+	 * pin it through fops.owner. Drain active sysfs users without locks. */
+	mutex_lock(&lifecycle);
+	core_ready = false;
+	BUG_ON(current_rng || !list_empty(&rng_list));
+	stop_khwrngd();
+	mutex_unlock(&lifecycle);
+	unregister_miscdev();
+	free_buffers();
 }
 
 module_exit(hwrng_exit);

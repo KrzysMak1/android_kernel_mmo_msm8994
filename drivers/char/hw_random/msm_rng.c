@@ -81,11 +81,54 @@ struct msm_rng_device msm_rng_device_info;
 static int fips_mode_enabled = FIPS_NOT_STARTED;
 #endif
 
+#ifndef CONFIG_FIPS_ENABLE
+/* Serialize singleton binding. Open files carry only a generation, never
+ * a pointer into a removed platform device. Drain ioctl before bus release.
+ */
+static DEFINE_MUTEX(binding_lock);
+static DEFINE_MUTEX(endpoint_lock);
+static bool endpoint_live;
+static u64 endpoint_generation;
+
+static int msm_endpoint_open(struct inode *inode, struct file *file)
+{
+	u64 *generation = kmalloc(sizeof(*generation), GFP_KERNEL);
+
+	if (!generation)
+		return -ENOMEM;
+	mutex_lock(&endpoint_lock);
+	if (!endpoint_live) {
+		mutex_unlock(&endpoint_lock);
+		kfree(generation);
+		return -ENODEV;
+	}
+	*generation = endpoint_generation;
+	file->private_data = generation;
+	mutex_unlock(&endpoint_lock);
+	return 0;
+}
+
+static int msm_endpoint_release(struct inode *inode, struct file *file)
+{
+	kfree(file->private_data);
+	return 0;
+}
+#endif
+
 static long msm_rng_ioctl(struct file *filp, unsigned int cmd,
 				unsigned long arg)
 {
 	long ret = 0;
 
+#ifndef CONFIG_FIPS_ENABLE
+	mutex_lock(&endpoint_lock);
+	if (!endpoint_live ||
+	    *(u64 *)filp->private_data != endpoint_generation ||
+	    !msm_rng_device_info.qrng_perf_client) {
+		mutex_unlock(&endpoint_lock);
+		return -ENODEV;
+	}
+#endif
 	pr_debug("ioctl: cmd = %d\n", cmd);
 	switch (cmd) {
 	case QRNG_IOCTL_RESET_BUS_BANDWIDTH:
@@ -99,6 +142,9 @@ static long msm_rng_ioctl(struct file *filp, unsigned int cmd,
 		pr_err("Unsupported IOCTL call");
 		break;
 	}
+#ifndef CONFIG_FIPS_ENABLE
+	mutex_unlock(&endpoint_lock);
+#endif
 	return ret;
 }
 
@@ -423,10 +469,17 @@ static int msm_rng_enable_hw(struct msm_rng_device *msm_rng_dev)
 }
 
 static const struct file_operations msm_rng_fops = {
+#ifndef CONFIG_FIPS_ENABLE
+	.owner = THIS_MODULE,
+	.open = msm_endpoint_open,
+	.release = msm_endpoint_release,
+#endif
 	.unlocked_ioctl = msm_rng_ioctl,
 };
 static struct class *msm_rng_class;
+#ifdef CONFIG_FIPS_ENABLE
 static struct cdev msm_rng_cdev;
+#endif
 
 #ifdef CONFIG_FIPS_ENABLE
 
@@ -442,13 +495,15 @@ static void _first_msm_drbg_init(struct msm_rng_device *msm_rng_dev)
 }
 #endif
 
-static int msm_rng_probe(struct platform_device *pdev)
+static int msm_rng_bind(struct platform_device *pdev)
 {
 	struct resource *res;
 	struct msm_rng_device *msm_rng_dev = NULL;
 	void __iomem *base = NULL;
 	int error = 0;
+#ifdef CONFIG_FIPS_ENABLE
 	int ret = 0;
+#endif
 	struct device *dev;
 
 	struct msm_bus_scale_pdata *qrng_platform_support = NULL;
@@ -505,8 +560,10 @@ static int msm_rng_probe(struct platform_device *pdev)
 		qrng_platform_support = msm_bus_cl_get_pdata(pdev);
 		msm_rng_dev->qrng_perf_client = msm_bus_scale_register_client(
 						qrng_platform_support);
+#ifdef CONFIG_FIPS_ENABLE
 		msm_rng_device_info.qrng_perf_client =
 					msm_rng_dev->qrng_perf_client;
+#endif
 		if (!msm_rng_dev->qrng_perf_client)
 			pr_err("Unable to register bus client\n");
 	}
@@ -519,6 +576,43 @@ static int msm_rng_probe(struct platform_device *pdev)
 
 	mutex_init(&msm_rng_dev->rng_lock);
 
+#ifndef CONFIG_FIPS_ENABLE
+	error = register_chrdev(QRNG_IOC_MAGIC, DRIVER_NAME, &msm_rng_fops);
+	if (error < 0)
+		goto rollback_clk;
+	msm_rng_class = class_create(THIS_MODULE, "msm-rng");
+	if (IS_ERR(msm_rng_class)) {
+		error = PTR_ERR(msm_rng_class);
+		msm_rng_class = NULL;
+		goto unregister_chrdev;
+	}
+	dev = device_create(msm_rng_class, NULL, MKDEV(QRNG_IOC_MAGIC, 0),
+			    NULL, "msm-rng");
+	if (IS_ERR(dev)) {
+		error = PTR_ERR(dev);
+		goto destroy_class;
+	}
+
+	/* Keep the endpoint closed until the last fallible operation. */
+	_first_msm_drbg_init(msm_rng_dev);
+	msm_rng.priv = (unsigned long)msm_rng_dev;
+	error = hwrng_register(&msm_rng);
+	if (error) {
+		msm_rng.priv = 0;
+		device_destroy(msm_rng_class, MKDEV(QRNG_IOC_MAGIC, 0));
+		goto destroy_class;
+	}
+	mutex_lock(&endpoint_lock);
+	msm_rng_device_info.qrng_perf_client = msm_rng_dev->qrng_perf_client;
+	++endpoint_generation;
+	endpoint_live = true;
+	mutex_unlock(&endpoint_lock);
+	return 0;
+
+destroy_class:
+	class_destroy(msm_rng_class);
+	msm_rng_class = NULL;
+#else
 	/* register with hwrng framework */
 	msm_rng.priv = (unsigned long) msm_rng_dev;
 	error = hwrng_register(&msm_rng);
@@ -548,9 +642,15 @@ static int msm_rng_probe(struct platform_device *pdev)
 
 	return error;
 
+#endif
 unregister_chrdev:
 	unregister_chrdev(QRNG_IOC_MAGIC, DRIVER_NAME);
 rollback_clk:
+#ifndef CONFIG_FIPS_ENABLE
+	platform_set_drvdata(pdev, NULL);
+	if (msm_rng_dev->qrng_perf_client)
+		msm_bus_scale_unregister_client(msm_rng_dev->qrng_perf_client);
+#endif
 	clk_put(msm_rng_dev->prng_clk);
 err_clk_get:
 	iounmap(msm_rng_dev->base);
@@ -561,12 +661,39 @@ err_exit:
 	return error;
 }
 
+static int msm_rng_probe(struct platform_device *pdev)
+{
+#ifdef CONFIG_FIPS_ENABLE
+	return msm_rng_bind(pdev);
+#else
+	int ret;
+
+	mutex_lock(&binding_lock);
+	ret = msm_rng.priv ? -EBUSY : msm_rng_bind(pdev);
+	mutex_unlock(&binding_lock);
+	return ret;
+#endif
+}
+
 static int msm_rng_remove(struct platform_device *pdev)
 {
 	struct msm_rng_device *msm_rng_dev = platform_get_drvdata(pdev);
 
+#ifndef CONFIG_FIPS_ENABLE
+	mutex_lock(&binding_lock);
+	mutex_lock(&endpoint_lock);
+	endpoint_live = false;
+	msm_rng_device_info.qrng_perf_client = 0;
+	mutex_unlock(&endpoint_lock);
+	device_destroy(msm_rng_class, MKDEV(QRNG_IOC_MAGIC, 0));
+	class_destroy(msm_rng_class);
+	msm_rng_class = NULL;
+#endif
 	unregister_chrdev(QRNG_IOC_MAGIC, DRIVER_NAME);
 	hwrng_unregister(&msm_rng);
+#ifndef CONFIG_FIPS_ENABLE
+	msm_rng.priv = 0;
+#endif
 	clk_put(msm_rng_dev->prng_clk);
 	iounmap(msm_rng_dev->base);
 	platform_set_drvdata(pdev, NULL);
@@ -579,6 +706,9 @@ static int msm_rng_remove(struct platform_device *pdev)
 		msm_rng_dev->drbg_ctx = NULL;
 	}
 	kzfree(msm_rng_dev);
+#ifndef CONFIG_FIPS_ENABLE
+	mutex_unlock(&binding_lock);
+#endif
 	return 0;
 }
 
