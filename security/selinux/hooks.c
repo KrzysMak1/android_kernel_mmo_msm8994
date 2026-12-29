@@ -4778,27 +4778,22 @@ static int selinux_tun_dev_open(void *security)
 	return 0;
 }
 
-static int selinux_nlmsg_perm(struct sock *sk, struct sk_buff *skb)
+static int selinux_nlmsg_perm_one(struct sock *sk,
+				 const struct nlmsghdr *nlh,
+				 const struct selinux_nlmsg_policy *mode)
 {
 	int err = 0;
 	u32 perm;
-	struct selinux_nlmsg_policy mode;
-	struct nlmsghdr *nlh;
 	struct sk_security_struct *sksec = sk->sk_security;
 
-	if (skb->len < NLMSG_HDRLEN)
-		return -EINVAL;
-	nlh = nlmsg_hdr(skb);
-
-	security_nlmsg_policy(&mode);
-	err = selinux_nlmsg_lookup(sksec->sclass, nlh->nlmsg_type, &perm, &mode);
+	err = selinux_nlmsg_lookup(sksec->sclass, nlh->nlmsg_type, &perm, mode);
 	if (err) {
 		if (err == -EINVAL) {
 			printk(KERN_WARNING
 			       "SELinux: unrecognized netlink message:"
 			       " protocol=%hu nlmsg_type=%hu sclass=%hu\n",
 			       sk->sk_protocol, nlh->nlmsg_type, sksec->sclass);
-			if (!selinux_enforcing || mode.allow_unknown)
+			if (!selinux_enforcing || mode->allow_unknown)
 				err = 0;
 		}
 
@@ -4808,11 +4803,71 @@ static int selinux_nlmsg_perm(struct sock *sk, struct sk_buff *skb)
 		goto out;
 	}
 
-	err = sock_has_perm_seqno(current, sk, perm, &mode.seqno);
+	err = sock_has_perm_seqno(current, sk, perm, &mode->seqno);
 out:
 	/* Include successful unknown-class and kernel-socket paths. */
+	if (!err && !security_av_seqno_matches(mode->seqno))
+		return -EAGAIN;
+	return err;
+}
+
+#ifdef CONFIG_TALKMAN_SELINUX_NLMSG_ALL
+/*
+ * Both send paths supply private linear skb data. Keep the initial legacy
+ * check even on malformed lengths, then check every complete further
+ * header using the same installed-policy snapshot.
+ */
+static int selinux_nlmsg_perm_rest(struct sock *sk, struct sk_buff *skb,
+				  const struct selinux_nlmsg_policy *mode)
+{
+	const struct nlmsghdr *nlh = nlmsg_hdr(skb);
+	unsigned int remaining = skb->len;
+	unsigned int len, step;
+	int err;
+
+	for (;;) {
+		len = nlh->nlmsg_len;
+		if (len < NLMSG_HDRLEN || len > remaining ||
+		    len > U32_MAX - (NLMSG_ALIGNTO - 1))
+			return -EINVAL;
+
+		step = NLMSG_ALIGN(len);
+		/* Match the receiver's final padding clamp and short tail. */
+		if (step >= remaining)
+			return 0;
+		remaining -= step;
+		if (remaining < NLMSG_HDRLEN)
+			return 0;
+		nlh = (const struct nlmsghdr *)((const unsigned char *)nlh + step);
+		err = selinux_nlmsg_perm_one(sk, nlh, mode);
+		if (err)
+			return err;
+	}
+}
+#endif
+
+static int selinux_nlmsg_perm(struct sock *sk, struct sk_buff *skb)
+{
+	int err;
+	struct selinux_nlmsg_policy mode;
+	const struct nlmsghdr *nlh;
+
+	if (skb->len < NLMSG_HDRLEN)
+		return -EINVAL;
+#ifdef CONFIG_TALKMAN_SELINUX_NLMSG_ALL
+	if (unlikely(skb_headlen(skb) != skb->len))
+		return -EINVAL;
+#endif
+	nlh = nlmsg_hdr(skb);
+	security_nlmsg_policy(&mode);
+	err = selinux_nlmsg_perm_one(sk, nlh, &mode);
+#ifdef CONFIG_TALKMAN_SELINUX_NLMSG_ALL
+	if (!err)
+		err = selinux_nlmsg_perm_rest(sk, skb, &mode);
+	/* A successful traversal is tied to one installed generation. */
 	if (!err && !security_av_seqno_matches(mode.seqno))
 		return -EAGAIN;
+#endif
 	return err;
 }
 
