@@ -1402,10 +1402,12 @@ int shmem_check_mmap_seals(struct file *file, vm_flags_t *vm_flags)
 			return -EPERM;
 
 		/*
-		 * Preserve the existing shmem restriction on VM_MAYWRITE,
-		 * including mappings which are not shared.
+		 * A shared read-only mapping must not regain write access
+		 * through mprotect. Private mappings still need VM_MAYWRITE
+		 * for copy-on-write, including across fork.
 		 */
-		*vm_flags &= ~VM_MAYWRITE;
+		if (*vm_flags & VM_SHARED)
+			*vm_flags &= ~VM_MAYWRITE;
 	}
 
 	return 0;
