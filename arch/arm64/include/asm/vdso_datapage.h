@@ -34,6 +34,9 @@ struct vdso_data {
 	__u32 tz_minuteswest;	/* Whacky timezone stuff */
 	__u32 tz_dsttime;
 	__u32 use_syscall;
+	/* Normalized wall-to-boottime offset; protected by tb_seq_count. */
+	__u64 wtb_clock_sec;
+	__u64 wtb_clock_nsec;
 };
 
 #endif /* !__ASSEMBLY__ */
