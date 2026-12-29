@@ -9,6 +9,7 @@
 #include <linux/parser.h>
 #include <linux/seq_file.h>
 #include <linux/crc32c.h>
+#include <asm/unaligned.h>
 #include "xattr.h"
 #include "compress.h"
 #include "bounded_geometry.h"
@@ -123,26 +124,34 @@ static bool check_layout_compatibility(struct super_block *sb,
 				       struct erofs_super_block *dsb)
 {
 	const unsigned int feature = le32_to_cpu(dsb->feature_incompat);
+	const unsigned int fragments =
+		feature & EROFS_FEATURE_INCOMPAT_FRAGMENTS;
+	const unsigned int supported = EROFS_ALL_FEATURE_INCOMPAT |
+		(IS_ENABLED(CONFIG_EROFS_FS_FRAGMENTS) ?
+		 EROFS_FEATURE_INCOMPAT_FRAGMENTS : 0);
 
 	EROFS_SB(sb)->feature_incompat = feature;
 
 	/* check if current kernel meets all mandatory requirements */
-	if (feature & (~EROFS_ALL_FEATURE_INCOMPAT)) {
+	if (feature & ~supported) {
 		erofs_err(sb,
 			  "unidentified incompatible feature %x, please upgrade kernel version",
-			   feature & ~EROFS_ALL_FEATURE_INCOMPAT);
+			   feature & ~supported);
 		return false;
 	}
 	/*
 	 * Inline compressed-file tails are separately selected, only with
 	 * the qualified single-device 4 KiB LZ4 format (0x10 or 0x11).
+	 * Fragment images additionally allow them next to big pclusters.
 	 * Do not infer support for combinations with other format features.
 	 */
 	if (feature & EROFS_FEATURE_INCOMPAT_ZTAILPACKING) {
 		if (!IS_ENABLED(CONFIG_EROFS_FS_ZTAILPACKING) ||
 		    dsb->sb_extslots ||
 		    (feature & ~(EROFS_FEATURE_INCOMPAT_ZTAILPACKING |
-				 EROFS_FEATURE_INCOMPAT_LZ4_0PADDING))) {
+				 EROFS_FEATURE_INCOMPAT_LZ4_0PADDING |
+				 (fragments ? fragments |
+				  EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER : 0)))) {
 			erofs_err(sb, "inline tails outside selected profile");
 			return false;
 		}
@@ -157,8 +166,9 @@ static bool check_layout_compatibility(struct super_block *sb,
 	 */
 	if (feature & EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER) {
 		if ((!IS_ENABLED(CONFIG_EROFS_FS_LZ4_8K_PCLUSTER) &&
-		     !(feature == (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
-				   EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) &&
+		     !((feature & ~fragments) ==
+				(EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+				 EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) &&
 		       ((IS_ENABLED(CONFIG_EROFS_FS_ZIP_DEFLATE_SINGLE) &&
 			 le16_to_cpu(dsb->u1.available_compr_algs) ==
 				   Z_EROFS_DEFLATE_DISK_MASK) ||
@@ -177,6 +187,23 @@ static bool check_layout_compatibility(struct super_block *sb,
 }
 
 #ifdef CONFIG_EROFS_FS_ZIP
+/* The bounded codec profiles accept packed_nid and no other extension. */
+static bool erofs_single_codec_sb_valid(struct erofs_sb_info *sbi,
+				       const struct erofs_super_block *dsb)
+{
+	u8 reserved[sizeof(dsb->reserved2)];
+
+	memcpy(reserved, dsb->reserved2, sizeof(reserved));
+	if (erofs_sb_has_fragments(sbi))
+		memset(reserved + EROFS_SB_PACKED_NID_OFFSET, 0, sizeof(__le64));
+
+	return (sbi->feature_incompat & ~EROFS_FEATURE_INCOMPAT_FRAGMENTS) ==
+			(EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+			 EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) &&
+		sbi->sb_size == sizeof(*dsb) &&
+		!memchr_inv(reserved, 0, sizeof(reserved));
+}
+
 /*
  * The standard name filter occupies the existing xattr ibody header
  * and is only an optional lookup acceleration. Our xattr reader still
@@ -250,10 +277,7 @@ static int erofs_load_deflate_profile(struct super_block *sb,
 	if (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_DEFLATE_SINGLE) ||
 	    !erofs_single_codec_compat(sbi) ||
 	    le16_to_cpu(dsb->u1.available_compr_algs) != Z_EROFS_DEFLATE_DISK_MASK ||
-	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
-				     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) ||
-	    sbi->sb_size != sizeof(*dsb) ||
-	    memchr_inv(dsb->reserved2, 0, sizeof(dsb->reserved2)))
+	    !erofs_single_codec_sb_valid(sbi, dsb))
 		return -EOPNOTSUPP;
 	memcpy(&len, record, sizeof(len));
 	if (le16_to_cpu(len) != sizeof(cfg))
@@ -283,10 +307,7 @@ static int erofs_load_microlzma_profile(struct super_block *sb,
 	if (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_MICROLZMA_SINGLE) ||
 	    !erofs_single_codec_compat(sbi) ||
 	    le16_to_cpu(dsb->u1.available_compr_algs) != Z_EROFS_MICROLZMA_DISK_MASK ||
-	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
-				     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) ||
-	    sbi->sb_size != sizeof(*dsb) ||
-	    memchr_inv(dsb->reserved2, 0, sizeof(dsb->reserved2)))
+	    !erofs_single_codec_sb_valid(sbi, dsb))
 		return -EOPNOTSUPP;
 	memcpy(&len, record, sizeof(len));
 	if (le16_to_cpu(len) != sizeof(cfg))
@@ -318,10 +339,7 @@ static int erofs_load_zstd_profile(struct super_block *sb,
 	if (!IS_ENABLED(CONFIG_EROFS_FS_ZIP_ZSTD_SINGLE) ||
 	    !erofs_single_codec_compat(sbi) ||
 	    le16_to_cpu(dsb->u1.available_compr_algs) != Z_EROFS_ZSTD_DISK_MASK ||
-	    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
-				     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) ||
-	    sbi->sb_size != sizeof(*dsb) ||
-	    memchr_inv(dsb->reserved2, 0, sizeof(dsb->reserved2)))
+	    !erofs_single_codec_sb_valid(sbi, dsb))
 		return -EOPNOTSUPP;
 	memcpy(&len, record, sizeof(len));
 	if (le16_to_cpu(len) != sizeof(cfg))
@@ -479,6 +497,12 @@ static int erofs_read_superblock(struct super_block *sb)
 	}
 
 	memcpy(sbi->volume_name, dsb->volume_name, ret + 1);
+
+#ifdef CONFIG_EROFS_FS_ZIP
+	if (erofs_sb_has_fragments(sbi))
+		sbi->packed_nid = get_unaligned_le64(dsb->reserved2 +
+						     EROFS_SB_PACKED_NID_OFFSET);
+#endif
 
 	/* parse on-disk compression configurations */
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_ADMISSION
@@ -762,6 +786,34 @@ static int erofs_init_managed_cache(struct super_block *sb)
 static int erofs_init_managed_cache(struct super_block *sb) { return 0; }
 #endif
 
+#ifdef CONFIG_EROFS_FS_ZIP
+/* Pin the packed inode for the whole lifetime of the mount. */
+static int erofs_load_packed_inode(struct super_block *sb)
+{
+	struct erofs_sb_info *const sbi = EROFS_SB(sb);
+	struct inode *inode;
+
+	/* dedupe-only images have the feature bit but no packed inode */
+	if (!erofs_sb_has_fragments(sbi) || !sbi->packed_nid)
+		return 0;
+
+	inode = erofs_iget(sb, sbi->packed_nid, false);
+	if (IS_ERR(inode))
+		return PTR_ERR(inode);
+
+	if (!S_ISREG(inode->i_mode)) {
+		erofs_err(sb, "packed nid %llu is not a regular file",
+			  sbi->packed_nid);
+		iput(inode);
+		return -EFSCORRUPTED;
+	}
+	sbi->packed_inode = inode;
+	return 0;
+}
+#else
+static int erofs_load_packed_inode(struct super_block *sb) { return 0; }
+#endif
+
 static int erofs_fill_super(struct super_block *sb, void *data, int silent)
 {
 	struct inode *inode;
@@ -851,6 +903,10 @@ static int erofs_fill_super(struct super_block *sb, void *data, int silent)
 	if (err)
 		return err;
 
+	err = erofs_load_packed_inode(sb);
+	if (err)
+		return err;
+
 	erofs_info(sb, "mounted with opts: %s, root inode @ nid %llu.",
 		   (char *)data, ROOT_NID(sbi));
 	return 0;
@@ -925,6 +981,8 @@ static void erofs_put_super(struct super_block *sb)
 
 	erofs_shrinker_unregister(sb);
 #ifdef CONFIG_EROFS_FS_ZIP
+	iput(sbi->packed_inode);
+	sbi->packed_inode = NULL;
 	iput(sbi->managed_cache);
 	sbi->managed_cache = NULL;
 #endif

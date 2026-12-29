@@ -25,6 +25,8 @@
 #define EROFS_FEATURE_INCOMPAT_CHUNKED_FILE	0x00000004
 /* Recognized format bit; selected explicitly by the superblock policy. */
 #define EROFS_FEATURE_INCOMPAT_ZTAILPACKING	0x00000010
+/* One bit for both: tails in the packed inode and shared compressed extents. */
+#define EROFS_FEATURE_INCOMPAT_FRAGMENTS	0x00000020
 #define EROFS_ALL_FEATURE_INCOMPAT		\
 	(EROFS_FEATURE_INCOMPAT_LZ4_0PADDING | \
 	 EROFS_FEATURE_INCOMPAT_COMPR_CFGS | \
@@ -61,6 +63,9 @@ struct erofs_super_block {
 	} __packed u1;
 	__u8 reserved2[42];
 };
+
+/* __le64 packed_nid at disk offset 96, valid with INCOMPAT_FRAGMENTS */
+#define EROFS_SB_PACKED_NID_OFFSET	10	/* within reserved2[] */
 
 /*
  * erofs inode datalayout (i_format in on-disk inode):
@@ -295,6 +300,13 @@ struct z_erofs_lz4_cfgs {
 #define Z_EROFS_ADVISE_BIG_PCLUSTER_1		0x0002
 #define Z_EROFS_ADVISE_BIG_PCLUSTER_2		0x0004
 #define Z_EROFS_ADVISE_INLINE_PCLUSTER		0x0008
+/* literal blocks keep every byte at its logical offset modulo the block size */
+#define Z_EROFS_ADVISE_INTERLACED_PCLUSTER	0x0010
+/* the final extent is stored in the packed inode */
+#define Z_EROFS_ADVISE_FRAGMENT_PCLUSTER	0x0020
+
+/* h_clusterbits bit 7: the header is (__le64)fragmentoff of the whole file */
+#define Z_EROFS_FRAGMENT_INODE_BIT		7
 
 struct z_erofs_map_header {
 	__le16	h_reserved1;
@@ -356,6 +368,9 @@ enum {
  * block count of a pcluster).
  */
 #define Z_EROFS_VLE_DI_D0_CBLKCNT		(1 << 11)
+
+/* di_advise of a full-index head: the extent is a prefix of its pcluster */
+#define Z_EROFS_VLE_DI_PARTIAL_REF		(1 << 15)
 
 struct z_erofs_vle_decompressed_index {
 	__le16 di_advise;
