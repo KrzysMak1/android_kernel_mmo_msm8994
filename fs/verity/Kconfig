@@ -1,0 +1,11 @@
+config FS_VERITY
+	bool
+	depends on BLOCK
+	select CRYPTO
+	select CRYPTO_HASH
+	select CRYPTO_SHA256
+	select CRYPTO_SHA512
+	help
+	  fs-verity: a file is made read-only and every page read from it is
+	  checked against a Merkle tree whose root identifies the file.
+	  Builtin signature verification is not supported.
