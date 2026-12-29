@@ -1833,6 +1833,9 @@ static inline void account_reset_rq(struct rq *rq)
 /* Internal self-mm registration, not a syscall or feature query. */
 int talkman_membarrier_register_private(bool sync_core);
 #endif
+#ifdef CONFIG_TALKMAN_MEMBARRIER_EXECUTION
+int talkman_membarrier_private_expedited(bool sync_core);
+#endif
 
 #ifdef arch_scale_freq_capacity
 #ifndef arch_scale_freq_invariant

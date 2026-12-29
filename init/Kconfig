@@ -1551,6 +1551,16 @@ config TALKMAN_MEMBARRIER_REGISTRATION
 	  only; no userspace syscall or architecture capability is
 	  provided.
 
+config TALKMAN_MEMBARRIER_EXECUTION
+	bool "Experimental Talkman private membarrier execution"
+	depends on ARM64 && SMP && MMU && TALKMAN_MEMBARRIER_REGISTRATION
+	default n
+	help
+	  Implement internal private memory-barrier and core-sync
+	  command execution on the registered current mm. This
+	  is a prerequisite only; no userspace syscall or feature
+	  capability is exposed.
+
 config EPOLL_PWAIT2
 	bool "Optional time64 epoll_pwait2() support (ARM64)"
 	depends on ARM64 && EPOLL
