@@ -3316,7 +3316,7 @@ static inline void update_entity_load_avg(struct sched_entity *se,
 		 * See cpu_util().
 		 */
 		cpufreq_update_util(rq->clock,
-				    min(cfs_rq->runnable_load_avg, max), max);
+				    min_t(u64, cfs_rq->runnable_load_avg, max), max);
 	}
 }
 
