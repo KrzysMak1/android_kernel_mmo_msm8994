@@ -437,6 +437,99 @@ SYSCALL_DEFINE4(fstatat64, int, dfd, const char __user *, filename,
 }
 #endif /* __ARCH_WANT_STAT64 || __ARCH_WANT_COMPAT_STAT64 */
 
+#ifdef CONFIG_TALKMAN_STATX_BASIC
+/*
+ * Bounded statx support for old getattr providers: retain their existing
+ * security checks and default stat synchronisation.  Do not advertise
+ * attributes or extended fields that this interface cannot obtain.
+ */
+static int talkman_statx_basic_path(int dfd, const char __user *filename,
+				   unsigned int flags, struct kstat *stat)
+{
+	struct path path;
+	unsigned int lookup_flags = LOOKUP_FOLLOW | LOOKUP_AUTOMOUNT;
+	int error;
+
+	if (!filename) {
+		/* Match the fd-only NULL path form of modern statx. */
+		if ((flags & ~AT_NO_AUTOMOUNT) != AT_EMPTY_PATH || dfd < 0)
+			return -EFAULT;
+		return vfs_fstat(dfd, stat);
+	}
+	if (flags & AT_SYMLINK_NOFOLLOW)
+		lookup_flags &= ~LOOKUP_FOLLOW;
+	if (flags & AT_NO_AUTOMOUNT)
+		lookup_flags &= ~LOOKUP_AUTOMOUNT;
+	if (flags & AT_EMPTY_PATH)
+		lookup_flags |= LOOKUP_EMPTY;
+retry:
+	error = user_path_at(dfd, filename, lookup_flags, &path);
+	if (error)
+		return error;
+	error = vfs_getattr(&path, stat);
+	path_put(&path);
+	if (retry_estale(error, lookup_flags)) {
+		lookup_flags |= LOOKUP_REVAL;
+		goto retry;
+	}
+	return error;
+}
+
+SYSCALL_DEFINE5(statx, int, dfd, const char __user *, filename,
+		unsigned int, flags, unsigned int, mask,
+		struct statx __user *, buffer)
+{
+	struct kstat stat;
+	struct statx tmp;
+	int error;
+
+	BUILD_BUG_ON(sizeof(struct statx) != 256);
+	BUILD_BUG_ON(offsetof(struct statx, stx_attributes_mask) != 56);
+	BUILD_BUG_ON(offsetof(struct statx, stx_atime) != 64);
+	BUILD_BUG_ON(offsetof(struct statx, stx_mnt_id) != 144);
+
+	if ((mask & STATX__RESERVED) ||
+	    (flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT |
+		       AT_EMPTY_PATH | AT_STATX_SYNC_TYPE)) ||
+	    (flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE)
+		return -EINVAL;
+	/* The old getattr operation cannot carry explicit sync requests. */
+	if (flags & AT_STATX_SYNC_TYPE)
+		return -EOPNOTSUPP;
+
+	memset(&stat, 0, sizeof(stat));
+	error = talkman_statx_basic_path(dfd, filename, flags, &stat);
+	if (error)
+		return error;
+	if (stat.blksize > U32_MAX)
+		return -EOVERFLOW;
+
+	/* All basic values come from the same existing stat contract. */
+	memset(&tmp, 0, sizeof(tmp));
+	tmp.stx_mask = STATX_BASIC_STATS;
+	tmp.stx_blksize = stat.blksize;
+	tmp.stx_nlink = stat.nlink;
+	tmp.stx_uid = from_kuid_munged(current_user_ns(), stat.uid);
+	tmp.stx_gid = from_kgid_munged(current_user_ns(), stat.gid);
+	tmp.stx_mode = stat.mode;
+	tmp.stx_ino = stat.ino;
+	tmp.stx_size = stat.size;
+	tmp.stx_blocks = stat.blocks;
+	tmp.stx_atime.tv_sec = stat.atime.tv_sec;
+	tmp.stx_atime.tv_nsec = stat.atime.tv_nsec;
+	tmp.stx_mtime.tv_sec = stat.mtime.tv_sec;
+	tmp.stx_mtime.tv_nsec = stat.mtime.tv_nsec;
+	tmp.stx_ctime.tv_sec = stat.ctime.tv_sec;
+	tmp.stx_ctime.tv_nsec = stat.ctime.tv_nsec;
+	tmp.stx_rdev_major = MAJOR(stat.rdev);
+	tmp.stx_rdev_minor = MINOR(stat.rdev);
+	tmp.stx_dev_major = MAJOR(stat.dev);
+	tmp.stx_dev_minor = MINOR(stat.dev);
+	/* Attributes, birth time, mount ID and newer fields remain unavailable. */
+	return copy_to_user(buffer, &tmp, sizeof(tmp)) ? -EFAULT : 0;
+}
+#endif
+
 /* Caller is here responsible for sufficient locking (ie. inode->i_lock) */
 void __inode_add_bytes(struct inode *inode, loff_t bytes)
 {
