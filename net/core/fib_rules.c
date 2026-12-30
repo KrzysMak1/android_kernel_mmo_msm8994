@@ -13,6 +13,9 @@
 #include <linux/slab.h>
 #include <linux/list.h>
 #include <linux/module.h>
+#ifdef CONFIG_TALKMAN_FIB_UID_RANGE
+#include <linux/cred.h>
+#endif
 #include <net/net_namespace.h>
 #include <net/sock.h>
 #include <net/fib_rules.h>
@@ -186,6 +189,7 @@ void fib_rules_unregister(struct fib_rules_ops *ops)
 }
 EXPORT_SYMBOL_GPL(fib_rules_unregister);
 
+#ifndef CONFIG_TALKMAN_FIB_UID_RANGE
 static inline uid_t fib_nl_uid(struct nlattr *nla)
 {
 	return nla_get_u32(nla);
@@ -195,6 +199,50 @@ static int nla_put_uid(struct sk_buff *skb, int idx, uid_t uid)
 {
 	return nla_put_u32(skb, idx, uid);
 }
+#else
+static int fib_nl_uid_range(struct net *net, struct nlattr *nla,
+			    uid_t *start, uid_t *end)
+{
+	struct fib_rule_uid_range in;
+	uid_t first, last;
+
+	*start = *end = INVALID_UID;
+	if (!nla)
+		return 0;
+
+	if (current_user_ns() != net->user_ns)
+		return -EPERM;
+	if (nla_len(nla) != sizeof(in))
+		return -EINVAL;
+
+	memcpy(&in, nla_data(nla), sizeof(in));
+	first = __kuid_val(make_kuid(current_user_ns(), in.start));
+	last = __kuid_val(make_kuid(current_user_ns(), in.end));
+	if (!uid_valid(first) || !uid_valid(last) || !uid_lte(first, last))
+		return -EINVAL;
+
+	*start = first;
+	*end = last;
+	return 0;
+}
+
+static int fib_nl_put_uid_range(struct sk_buff *skb, struct fib_rule *rule)
+{
+	struct fib_rule_uid_range out;
+
+	if (!uid_valid(rule->uid_start) && !uid_valid(rule->uid_end))
+		return 0;
+	if (!uid_valid(rule->uid_start) || !uid_valid(rule->uid_end) ||
+	    !uid_lte(rule->uid_start, rule->uid_end))
+		return -EINVAL;
+
+	out.start = from_kuid_munged(current_user_ns(),
+				   KUIDT_INIT(rule->uid_start));
+	out.end = from_kuid_munged(current_user_ns(),
+				 KUIDT_INIT(rule->uid_end));
+	return nla_put(skb, FRA_UID_RANGE, sizeof(out), &out);
+}
+#endif
 
 static int fib_uid_range_match(struct flowi *fl, struct fib_rule *rule)
 {
@@ -293,6 +341,62 @@ errout:
 	return err;
 }
 
+/*
+ * The legacy ABI uses 18/19 as separate UID endpoints while the modern
+ * ABI uses 20 for its combined range.  Never silently discard a selector
+ * from the other ABI.  This selected modern subset does not support PAD
+ * or L3MDEV attributes, whose values overlap the legacy endpoints.
+ */
+static int fib_validate_uid_range_attrs(const struct nlmsghdr *nlh)
+{
+	const struct nlattr *nla;
+	int rem;
+#ifdef CONFIG_TALKMAN_FIB_UID_RANGE
+#ifdef CONFIG_IP_ROUTE_CLASSID
+	const struct fib_rule_hdr *frh = nlmsg_data(nlh);
+#endif
+	bool seen_range = false;
+#endif
+
+	nlmsg_for_each_attr(nla, nlh, sizeof(struct fib_rule_hdr), rem) {
+#ifdef CONFIG_TALKMAN_FIB_UID_RANGE
+		switch (nla_type(nla)) {
+		case FRA_DST:
+		case FRA_SRC:
+		case FRA_IIFNAME:
+		case FRA_GOTO:
+		case FRA_PRIORITY:
+		case FRA_FWMARK:
+		case FRA_TABLE:
+		case FRA_FWMASK:
+		case FRA_OIFNAME:
+			break;
+#ifdef CONFIG_IP_ROUTE_CLASSID
+		case FRA_FLOW:
+			if (frh->family != AF_INET)
+				return -EOPNOTSUPP;
+			break;
+#endif
+		case FRA_UID_RANGE:
+			if (seen_range || nla->nla_type != FRA_UID_RANGE ||
+			    nla_len(nla) != sizeof(struct fib_rule_uid_range))
+				return -EINVAL;
+			seen_range = true;
+			break;
+		default:
+			/* Includes legacy 18/19 and unimplemented modern selectors. */
+			return -EOPNOTSUPP;
+		}
+#else
+		if (nla_type(nla) == FRA_UID_RANGE)
+			return -EOPNOTSUPP;
+#endif
+	}
+
+	/* Preserve the parser's acceptance of an unpadded final attribute. */
+	return rem > 0 ? -EINVAL : 0;
+}
+
 static int fib_nl_newrule(struct sk_buff *skb, struct nlmsghdr* nlh)
 {
 	struct net *net = sock_net(skb->sk);
@@ -303,6 +407,10 @@ static int fib_nl_newrule(struct sk_buff *skb, struct nlmsghdr* nlh)
 	int err = -EINVAL, unresolved = 0;
 
 	if (nlh->nlmsg_len < nlmsg_msg_size(sizeof(*frh)))
+		goto errout;
+
+	err = fib_validate_uid_range_attrs(nlh);
+	if (err < 0)
 		goto errout;
 
 	ops = lookup_rules_ops(net, frh->family);
@@ -390,6 +498,12 @@ static int fib_nl_newrule(struct sk_buff *skb, struct nlmsghdr* nlh)
 	} else if (rule->action == FR_ACT_GOTO)
 		goto errout_free;
 
+#ifdef CONFIG_TALKMAN_FIB_UID_RANGE
+	err = fib_nl_uid_range(net, tb[FRA_UID_RANGE],
+			       &rule->uid_start, &rule->uid_end);
+	if (err < 0)
+		goto errout_free;
+#else
 	/* UID start and end must either both be valid or both unspecified. */
 	rule->uid_start = rule->uid_end = INVALID_UID;
 	if (tb[FRA_UID_START] || tb[FRA_UID_END]) {
@@ -402,6 +516,7 @@ static int fib_nl_newrule(struct sk_buff *skb, struct nlmsghdr* nlh)
 		    !uid_lte(rule->uid_start, rule->uid_end))
 		goto errout_free;
 	}
+#endif
 
 	err = ops->configure(rule, skb, frh, tb);
 	if (err < 0)
@@ -462,9 +577,16 @@ static int fib_nl_delrule(struct sk_buff *skb, struct nlmsghdr* nlh)
 	struct fib_rules_ops *ops = NULL;
 	struct fib_rule *rule, *tmp;
 	struct nlattr *tb[FRA_MAX+1];
+#ifdef CONFIG_TALKMAN_FIB_UID_RANGE
+	uid_t uid_start, uid_end;
+#endif
 	int err = -EINVAL;
 
 	if (nlh->nlmsg_len < nlmsg_msg_size(sizeof(*frh)))
+		goto errout;
+
+	err = fib_validate_uid_range_attrs(nlh);
+	if (err < 0)
 		goto errout;
 
 	ops = lookup_rules_ops(net, frh->family);
@@ -480,6 +602,12 @@ static int fib_nl_delrule(struct sk_buff *skb, struct nlmsghdr* nlh)
 	err = validate_rulemsg(frh, tb, ops);
 	if (err < 0)
 		goto errout;
+
+#ifdef CONFIG_TALKMAN_FIB_UID_RANGE
+	err = fib_nl_uid_range(net, tb[FRA_UID_RANGE], &uid_start, &uid_end);
+	if (err < 0)
+		goto errout;
+#endif
 
 	list_for_each_entry(rule, &ops->rules_list, list) {
 		if (frh->action && (frh->action != rule->action))
@@ -509,6 +637,12 @@ static int fib_nl_delrule(struct sk_buff *skb, struct nlmsghdr* nlh)
 		    (rule->mark_mask != nla_get_u32(tb[FRA_FWMASK])))
 			continue;
 
+#ifdef CONFIG_TALKMAN_FIB_UID_RANGE
+		if (tb[FRA_UID_RANGE] &&
+		    (!uid_eq(rule->uid_start, uid_start) ||
+		     !uid_eq(rule->uid_end, uid_end)))
+			continue;
+#else
 		if (tb[FRA_UID_START] &&
 		    !uid_eq(rule->uid_start, fib_nl_uid(tb[FRA_UID_START])))
 			continue;
@@ -516,6 +650,7 @@ static int fib_nl_delrule(struct sk_buff *skb, struct nlmsghdr* nlh)
 		if (tb[FRA_UID_END] &&
 		    !uid_eq(rule->uid_end, fib_nl_uid(tb[FRA_UID_END])))
 			continue;
+#endif
 
 		if (!ops->compare(rule, frh, tb))
 			continue;
@@ -574,8 +709,13 @@ static inline size_t fib_rule_nlmsg_size(struct fib_rules_ops *ops,
 			 + nla_total_size(4) /* FRA_TABLE */
 			 + nla_total_size(4) /* FRA_FWMARK */
 			 + nla_total_size(4) /* FRA_FWMASK */
+#ifdef CONFIG_TALKMAN_FIB_UID_RANGE
+			 + nla_total_size(4) /* FRA_GOTO */
+			 + nla_total_size(sizeof(struct fib_rule_uid_range));
+#else
 			 + nla_total_size(4) /* FRA_UID_START */
 			 + nla_total_size(4); /* FRA_UID_END */
+#endif
 
 	if (ops->nlmsg_payload)
 		payload += ops->nlmsg_payload(rule);
@@ -632,11 +772,16 @@ static int fib_nl_fill_rule(struct sk_buff *skb, struct fib_rule *rule,
 	     nla_put_u32(skb, FRA_GOTO, rule->target)))
 		goto nla_put_failure;
 
+#ifdef CONFIG_TALKMAN_FIB_UID_RANGE
+	if (fib_nl_put_uid_range(skb, rule))
+		goto nla_put_failure;
+#else
 	if (uid_valid(rule->uid_start))
 	     nla_put_uid(skb, FRA_UID_START, rule->uid_start);
 
 	if (uid_valid(rule->uid_end))
 	     nla_put_uid(skb, FRA_UID_END, rule->uid_end);
+#endif
 
 	if (ops->fill(rule, skb, frh) < 0)
 		goto nla_put_failure;

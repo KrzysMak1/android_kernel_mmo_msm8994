@@ -1529,6 +1529,16 @@ config EPOLL_PWAIT2
 	  AArch32 compatibility tasks. Existing epoll interfaces are kept.
 	  Leave this disabled unless testing a userspace that requires it.
 
+config TALKMAN_STATX_BASIC
+	bool "Optional default-sync basic statx() (Talkman ARM64)"
+	depends on ARM64
+	default n
+	help
+	  Provide the fixed-width statx ABI for the existing basic stat fields
+	  on native ARM64 and AArch32 compatibility tasks. Explicit sync
+	  modes and extended filesystem attributes are not supported.
+	  Leave disabled unless testing a userspace that requires this subset.
+
 config TALKMAN_CLOSE_RANGE
 	bool "Optional close_range() support (ARM64)"
 	depends on ARM64
