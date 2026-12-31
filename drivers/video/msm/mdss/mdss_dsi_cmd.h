@@ -103,6 +103,8 @@ struct dsi_cmd_desc {
 #define CMD_REQ_NO_MAX_PKT_SIZE 0x0008
 #define CMD_REQ_LP_MODE 0x0010
 #define CMD_REQ_HS_MODE 0x0020
+#define CMD_REQ_LP_WAKE 0x0080 /* order 3 only, synchronous, never leave queued */
+#define CMD_REQ_LP_FALLBACK 0x0100 /* ordinary exit ahead of pending MDP commands */
 
 struct dcs_cmd_req {
 	struct dsi_cmd_desc *cmds;
@@ -118,6 +120,7 @@ struct dcs_cmd_list {
 	int get;
 	int tot;
 	struct dcs_cmd_req list[CMD_REQ_MAX];
+	struct dcs_cmd_req *immediate;
 };
 
 char *mdss_dsi_buf_reserve(struct dsi_buf *dp, int len);

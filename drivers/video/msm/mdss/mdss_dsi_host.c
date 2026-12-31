@@ -2032,6 +2032,7 @@ void mdss_dsi_cmd_mdp_start(struct mdss_dsi_ctrl_pdata *ctrl)
 	spin_lock_irqsave(&ctrl->mdp_lock, flag);
 	mdss_dsi_enable_irq(ctrl, DSI_MDP_TERM);
 	ctrl->mdp_busy = true;
+	mdss_dsi_lp_frame(ctrl, true);
 	INIT_COMPLETION(ctrl->mdp_comp);
 	MDSS_XLOG(ctrl->ndx, ctrl->mdp_busy, current->pid);
 	spin_unlock_irqrestore(&ctrl->mdp_lock, flag);
@@ -2237,6 +2238,13 @@ int mdss_dsi_cmdlist_commit(struct mdss_dsi_ctrl_pdata *ctrl, int from_mdp)
 			rc = ctrl->mdss_util->iommu_ctrl(1);
 			if (IS_ERR_VALUE(rc)) {
 				pr_err("IOMMU attach failed\n");
+				/* NOT 1:1 with Windows. A retry must not leak
+				 * bandwidth or HS votes. The synchronous wake
+				 * caller owns and releases cmd_mutex. */
+				if (req->flags & CMD_REQ_LP_WAKE) {
+					ret = rc;
+					goto release_bus;
+				}
 				mutex_unlock(&ctrl->cmd_mutex);
 				return rc;
 			}
@@ -2257,6 +2265,7 @@ int mdss_dsi_cmdlist_commit(struct mdss_dsi_ctrl_pdata *ctrl, int from_mdp)
 	if (req->flags & CMD_REQ_HS_MODE)
 		mdss_dsi_set_tx_power_mode(1, &ctrl->panel_data);
 
+release_bus:
 	if (!(req->flags & CMD_REQ_DMA_TPG)) {
 		if (use_iommu)
 			ctrl->mdss_util->iommu_ctrl(0);
@@ -2267,7 +2276,8 @@ int mdss_dsi_cmdlist_commit(struct mdss_dsi_ctrl_pdata *ctrl, int from_mdp)
 			ctrl->mdss_util->bus_bandwidth_ctrl(0);
 	}
 
-	mdss_dsi_clk_ctrl(ctrl, DSI_ALL_CLKS, 0);
+	if (!(req->flags & CMD_REQ_LP_WAKE) || !IS_ERR_VALUE(rc))
+		mdss_dsi_clk_ctrl(ctrl, DSI_ALL_CLKS, 0);
 need_lock:
 
 	MDSS_XLOG(ctrl->ndx, from_mdp, ctrl->mdp_busy, current->pid,
@@ -2633,6 +2643,7 @@ irqreturn_t mdss_dsi_isr(int irq, void *ptr)
 
 	if (isr & DSI_INTR_ERROR) {
 		MDSS_XLOG(ctrl->ndx, ctrl->mdp_busy, isr, 0x97);
+		mdss_dsi_lp_frame_error(ctrl);
 		mdss_dsi_error(ctrl);
 	}
 
@@ -2662,6 +2673,8 @@ irqreturn_t mdss_dsi_isr(int irq, void *ptr)
 			dsi_send_events(ctrl, DSI_EV_STOP_HS_CLK_LANE,
 							DSI_MDP_TERM);
 		}
+		if (ctrl->mdp_busy && !(isr & DSI_INTR_ERROR))
+			mdss_dsi_lp_frame(ctrl, false);
 		ctrl->mdp_busy = false;
 		complete_all(&ctrl->mdp_comp);
 		spin_unlock(&ctrl->mdp_lock);

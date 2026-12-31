@@ -643,6 +643,7 @@ static inline int mdss_panel_get_htotal(struct mdss_panel_info *pinfo, bool
 		pinfo->lcdc.h_pulse_width;
 }
 
+void mdss_fb_lp_recover(struct mdss_panel_data *panel);
 int mdss_register_panel(struct platform_device *pdev,
 	struct mdss_panel_data *pdata);
 

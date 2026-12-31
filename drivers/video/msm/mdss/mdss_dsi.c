@@ -947,6 +947,7 @@ static int mdss_dsi_blank(struct mdss_panel_data *pdata, int power_state)
 			ctrl_pdata->low_power_config && ctrl_pdata->lp_cmds_sent) {
 		/* Leave panel idle/partial cleanly before normal off */
 		ctrl_pdata->low_power_config(pdata, false);
+		mdss_dsi_lp_finish(true);
 	}
 
 	if (pdata->panel_info.type == MIPI_VIDEO_PANEL &&
@@ -1493,13 +1494,24 @@ static int mdss_dsi_event_handler(struct mdss_panel_data *pdata,
 			rc = mdss_dsi_unblank(pdata);
 		pdata->panel_info.esd_rdy = true;
 		break;
+	/* NOT 1:1 with Windows. Drain an order-3 wake before suspend or
+	 * blank. Do not enter LP with a failed display-on still pending. */
+	case MDSS_EVENT_SUSPEND:
+		rc = mdss_dsi_lp_finish(false);
+		break;
 	case MDSS_EVENT_BLANK:
 		power_state = (int) (unsigned long) arg;
+		rc = mdss_dsi_lp_finish(!mdss_panel_is_power_on_lp(power_state));
+		if (rc && mdss_panel_is_power_on_lp(power_state))
+			break;
 		if (ctrl_pdata->off_cmds.link_state == DSI_HS_MODE)
 			rc = mdss_dsi_blank(pdata, power_state);
 		break;
 	case MDSS_EVENT_PANEL_OFF:
 		power_state = (int) (unsigned long) arg;
+		rc = mdss_dsi_lp_finish(!mdss_panel_is_power_on_lp(power_state));
+		if (rc && mdss_panel_is_power_on_lp(power_state))
+			break;
 		pdata->panel_info.esd_rdy = false;
 		ctrl_pdata->ctrl_state &= ~CTRL_STATE_MDP_ACTIVE;
 		if (ctrl_pdata->off_cmds.link_state == DSI_LP_MODE)
@@ -1880,6 +1892,7 @@ static int mdss_dsi_ctrl_remove(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
+	mdss_dsi_lp_finish(true);
 	for (i = DSI_MAX_PM - 1; i >= 0; i--) {
 		if (msm_dss_config_vreg(&pdev->dev,
 				ctrl_pdata->power_data[i].vreg_config,

@@ -41,7 +41,7 @@ DEFINE_LED_TRIGGER(bl_led_trigger);
  */
 static int lp_exit_order;
 module_param(lp_exit_order, int, 0644);
-MODULE_PARM_DESC(lp_exit_order, "Glance exit: 0 device tree, 1 Windows order, 2 with display off");
+MODULE_PARM_DESC(lp_exit_order, "Glance exit: 0 device tree, 1 Windows order, 2 with display off, 3 wait for frame");
 
 static bool lp_mode_enable;
 module_param(lp_mode_enable, bool, 0644);
@@ -307,6 +307,7 @@ int mdss_dsi_panel_reset(struct mdss_panel_data *pdata, int enable)
 	}
 
 	if (!gpio_is_valid(ctrl_pdata->rst_gpio)) {
+		mdss_dsi_lp_finish(false);
 		pr_debug("%s:%d, reset line not configured\n",
 			   __func__, __LINE__);
 		return rc;
@@ -318,9 +319,13 @@ int mdss_dsi_panel_reset(struct mdss_panel_data *pdata, int enable)
 	if (enable) {
 		rc = mdss_dsi_request_gpios(ctrl_pdata);
 		if (rc) {
+			mdss_dsi_lp_finish(false);
 			pr_err("gpio request failed\n");
 			return rc;
 		}
+		/* NOT 1:1 with Windows. Only retire retries when a reset
+		 * actually follows. GPIO acquisition can itself fail. */
+		mdss_dsi_lp_finish(!pinfo->cont_splash_enabled && pinfo->rst_seq_len);
 		if (!pinfo->cont_splash_enabled) {
 			if (gpio_is_valid(ctrl_pdata->disp_en_gpio))
 				gpio_set_value((ctrl_pdata->disp_en_gpio), 1);
@@ -349,6 +354,7 @@ int mdss_dsi_panel_reset(struct mdss_panel_data *pdata, int enable)
 			pr_debug("%s: Reset panel done\n", __func__);
 		}
 	} else {
+		mdss_dsi_lp_finish(true);
 		if (gpio_is_valid(ctrl_pdata->bklt_en_gpio)) {
 			gpio_set_value((ctrl_pdata->bklt_en_gpio), 0);
 			gpio_free(ctrl_pdata->bklt_en_gpio);
@@ -725,6 +731,7 @@ static int mdss_dsi_panel_off(struct mdss_panel_data *pdata)
 			goto end;
 	}
 
+	mdss_dsi_lp_finish(true);
 	if (ctrl->off_cmds.cmd_cnt)
 		mdss_dsi_panel_cmds_send(ctrl, &ctrl->off_cmds, CMD_REQ_COMMIT);
 
@@ -752,13 +759,199 @@ static struct dsi_panel_cmds lp_exit_win = {
 static struct dsi_panel_cmds lp_exit_dark = {
 	.cmds = lp_exit_descs, .cmd_cnt = 5, .link_state = DSI_HS_MODE };
 
-static struct dsi_panel_cmds *mdss_dsi_panel_lp_exit_cmds(
-		struct mdss_dsi_ctrl_pdata *ctrl)
+/* NOT 1:1 with Windows. Talkman has one panel, with broadcast on the
+ * trigger link. Only real CMD_MDP_DONE interrupts count, never DMA command
+ * completion, a synthetic fence, or the end of a pre-exit transfer. */
+static struct dsi_panel_cmds lp_hide = {
+	.cmds = lp_exit_descs, .cmd_cnt = 4, .link_state = DSI_HS_MODE };
+static struct dsi_panel_cmds lp_show = {
+	.cmds = lp_exit_descs + 4, .cmd_cnt = 1, .link_state = DSI_HS_MODE };
+static DEFINE_MUTEX(lp_lock);
+static DEFINE_SPINLOCK(lp_irq_lock);
+static struct mdss_dsi_ctrl_pdata *lp_owner;
+static unsigned int lp_need, lp_started, lp_failures;
+static unsigned long lp_deadline;
+static void lp_wake_work(struct work_struct *work);
+static DECLARE_DELAYED_WORK(lp_wake, lp_wake_work);
+
+void mdss_dsi_lp_frame(struct mdss_dsi_ctrl_pdata *ctrl, bool start)
+{
+	unsigned long flags;
+	unsigned int bit = BIT(ctrl->ndx);
+
+	if (!(ACCESS_ONCE(lp_need) & bit))
+		return;
+	spin_lock_irqsave(&lp_irq_lock, flags);
+	if (lp_need & bit) {
+		if (start)
+			lp_started |= bit;
+		else if (lp_started & bit) {
+			lp_need &= ~bit;
+			if (!lp_need)
+				mod_delayed_work(system_wq, &lp_wake, 0);
+		}
+	}
+	spin_unlock_irqrestore(&lp_irq_lock, flags);
+}
+
+/* ERROR and DONE can arrive in separate interrupts. A damaged transfer
+ * cannot satisfy the wait even if DONE beats the error recovery thread. */
+void mdss_dsi_lp_frame_error(struct mdss_dsi_ctrl_pdata *ctrl)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&lp_irq_lock, flags);
+	lp_started &= ~BIT(ctrl->ndx);
+	spin_unlock_irqrestore(&lp_irq_lock, flags);
+}
+
+/* A delayed show may run after MDP has dropped the link clocks. Hold
+ * them across command setup as well as DMA. A queued peer unicast would
+ * replace the broadcast payload on that half of the panel. */
+static int lp_send(struct mdss_dsi_ctrl_pdata *ctrl, struct dsi_panel_cmds *cmds)
+{
+	struct mdss_dsi_ctrl_pdata *peer = NULL;
+	int rc;
+
+	if (mdss_dsi_sync_wait_enable(ctrl)) {
+		peer = mdss_dsi_get_other_ctrl(ctrl);
+		if (!peer)
+			return -ENODEV;
+		if (!mutex_trylock(&peer->cmd_mutex))
+			return -EBUSY;
+		if (peer->dma_addr) {
+			mutex_unlock(&peer->cmd_mutex);
+			return -EBUSY;
+		}
+	}
+	rc = mdss_dsi_clk_ctrl(ctrl, DSI_ALL_CLKS, 1);
+	if (!rc) {
+		rc = mdss_dsi_panel_cmds_send_ret(ctrl, cmds,
+				CMD_REQ_COMMIT | CMD_REQ_LP_WAKE);
+		mdss_dsi_clk_ctrl(ctrl, DSI_ALL_CLKS, 0);
+	}
+	if (peer)
+		mutex_unlock(&peer->cmd_mutex);
+	return rc;
+}
+
+/* lp_lock serializes DCS with teardown. Queued work holds no device
+ * reference and checks the current deadline again after a rapid re-wake. */
+static int lp_restore(bool teardown)
+{
+	unsigned long flags;
+	int rc;
+
+	spin_lock_irqsave(&lp_irq_lock, flags);
+	lp_need = lp_started = 0;
+	spin_unlock_irqrestore(&lp_irq_lock, flags);
+	cancel_delayed_work(&lp_wake);
+	rc = lp_send(lp_owner, &lp_show);
+	if (rc && teardown)
+		rc = lp_send(lp_owner, &lp_show);
+	if (rc)
+		pr_err_ratelimited("Glance display on failed: %d\n", rc);
+	/* NOT 1:1 with Windows. Share one budget across work, suspend
+	 * and blank. Never recurse into framebuffer blank under lp_lock. */
+	if (!rc || teardown) {
+		lp_owner = NULL;
+	} else if (++lp_failures >= 5) {
+		struct mdss_panel_data *panel = &lp_owner->panel_data;
+
+		lp_owner = NULL;
+		mdss_fb_lp_recover(panel);
+	} else {
+		mod_delayed_work(system_wq, &lp_wake, msecs_to_jiffies(50));
+	}
+	return rc;
+}
+
+int mdss_dsi_lp_finish(bool teardown)
+{
+	int rc = 0;
+
+	mutex_lock(&lp_lock);
+	if (lp_owner)
+		rc = lp_restore(teardown);
+	mutex_unlock(&lp_lock);
+	return rc;
+}
+
+static void lp_wake_work(struct work_struct *work)
+{
+	mutex_lock(&lp_lock);
+	if (lp_owner && (!ACCESS_ONCE(lp_need) ||
+			!time_before(jiffies, lp_deadline))) {
+		if (ACCESS_ONCE(lp_need))
+			pr_warn_ratelimited("Glance frame timeout, pending links=%x\n",
+					ACCESS_ONCE(lp_need));
+		else
+			pr_debug("Glance frame complete, displaying\n");
+		lp_restore(false);
+	}
+	mutex_unlock(&lp_lock);
+}
+
+static int lp_hide_until_frame(struct mdss_dsi_ctrl_pdata *ctrl)
+{
+	unsigned long flags;
+	unsigned int mask = BIT(ctrl->ndx);
+	int rc, attempt;
+
+	if (mdss_dsi_sync_wait_enable(ctrl)) {
+		struct mdss_dsi_ctrl_pdata *peer = mdss_dsi_get_other_ctrl(ctrl);
+
+		if (!mdss_dsi_sync_wait_trigger(ctrl))
+			return 0;
+		if (!peer)
+			return -ENODEV;
+		mask |= BIT(peer->ndx);
+	}
+	mutex_lock(&lp_lock);
+	if (lp_owner && lp_restore(false)) {
+		rc = -EIO;
+		goto out;
+	}
+	/* NOT 1:1 with Windows. Retry contention without holding either
+	 * command mutex. No 0x28 was submitted on a busy queue/peer. */
+	for (attempt = 0; attempt < 4; attempt++) {
+		rc = lp_send(ctrl, &lp_hide);
+		if (rc != -EBUSY)
+			break;
+		if (attempt < 3)
+			usleep_range(2000, 2500);
+	}
+	if (rc == -EBUSY) {
+		rc = mdss_dsi_panel_cmds_send_ret(ctrl, &ctrl->lp_off_cmds,
+			CMD_REQ_COMMIT | CMD_REQ_LP_WAKE | CMD_REQ_LP_FALLBACK);
+		goto out;
+	}
+	lp_owner = ctrl;
+	lp_failures = 0;
+	if (rc) {
+		/* Even a failed list may already have sent 0x28. */
+		lp_restore(false);
+		goto out;
+	}
+	spin_lock_irqsave(&lp_irq_lock, flags);
+	lp_deadline = jiffies + msecs_to_jiffies(180);
+	lp_started = 0;
+	lp_need = mask;
+	mod_delayed_work(system_wq, &lp_wake, msecs_to_jiffies(180));
+	spin_unlock_irqrestore(&lp_irq_lock, flags);
+out:
+	mutex_unlock(&lp_lock);
+	return rc;
+}
+
+static int mdss_dsi_panel_lp_exit(struct mdss_dsi_ctrl_pdata *ctrl)
 {
 	int order = ACCESS_ONCE(lp_exit_order);
 
-	return order == 1 ? &lp_exit_win : order == 2 ? &lp_exit_dark :
-		&ctrl->lp_off_cmds;
+	if (order == 3)
+		return lp_hide_until_frame(ctrl);
+	return mdss_dsi_panel_cmds_send_ret(ctrl, order == 1 ? &lp_exit_win :
+		order == 2 ? &lp_exit_dark : &ctrl->lp_off_cmds, CMD_REQ_COMMIT);
 }
 
 static bool mdss_dsi_panel_lp_cmds_valid(struct mdss_dsi_ctrl_pdata *ctrl)
@@ -842,8 +1035,7 @@ static int mdss_dsi_panel_low_power_config(struct mdss_panel_data *pdata,
 		if (ctrl->lp_cmds_sent) {
 			ctrl->lp_cmds_sent = false;
 			if (ctrl->lp_off_cmds.cmd_cnt) {
-				rc = mdss_dsi_panel_cmds_send_ret(ctrl,
-					mdss_dsi_panel_lp_exit_cmds(ctrl), CMD_REQ_COMMIT);
+				rc = mdss_dsi_panel_lp_exit(ctrl);
 				if (rc) {
 					struct mdss_dsi_ctrl_pdata *sctrl;
 

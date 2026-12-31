@@ -406,6 +406,8 @@ static int talkman_eaca_move_code(struct msm_actuator_ctrl_t *a, u16 code)
 		MSM_CAMERA_I2C_BYTE_DATA);
 	if (rc < 0)
 		goto fail;
+	/* C23 already stops at first clear. NOT 1:1 with Windows:
+	 * retain the Android busy timeout and bus error handling. */
 	rc = talkman_eaca_poll(c, 0x05f3, 1, false, 30, 5000);
 	if (rc < 0)
 		goto fail;

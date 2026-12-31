@@ -654,6 +654,11 @@ struct dcs_cmd_req *mdss_dsi_cmdlist_get(struct mdss_dsi_ctrl_pdata *ctrl)
 	struct dcs_cmd_req *req = NULL;
 
 	clist = &ctrl->cmdlist;
+	if (clist->immediate) {
+		req = clist->immediate;
+		clist->immediate = NULL;
+		return req;
+	}
 	if (clist->get != clist->put) {
 		req = &clist->list[clist->get];
 		clist->get++;
@@ -674,6 +679,25 @@ int mdss_dsi_cmdlist_put(struct mdss_dsi_ctrl_pdata *ctrl,
 
 	mutex_lock(&ctrl->cmd_mutex);
 	clist = &ctrl->cmdlist;
+	/* NOT 1:1 with Windows. A commit takes the oldest entry. A queued
+	 * MDP command may itself be waiting for unblank, so bypass the
+	 * ring for fallback and refuse other wake lists until it drains.
+	 * cmd_mutex excludes both the MDP consumer and other producers. */
+	if (cmdreq->flags & CMD_REQ_LP_FALLBACK) {
+		clist->immediate = cmdreq;
+		if (ctrl->cmdlist_commit)
+			ret = ctrl->cmdlist_commit(ctrl, 0);
+		if (clist->immediate) {
+			clist->immediate = NULL;
+			ret = -EIO;
+		}
+		mutex_unlock(&ctrl->cmd_mutex);
+		return ret;
+	}
+	if ((cmdreq->flags & CMD_REQ_LP_WAKE) && clist->tot) {
+		mutex_unlock(&ctrl->cmd_mutex);
+		return -EBUSY;
+	}
 	req = &clist->list[clist->put];
 	*req = *cmdreq;
 	clist->put++;
@@ -696,6 +720,15 @@ int mdss_dsi_cmdlist_put(struct mdss_dsi_ctrl_pdata *ctrl,
 			pr_err("cmdlist_commit not implemented!\n");
 		else
 			ret = ctrl->cmdlist_commit(ctrl, 0);
+		/* Only pre-submit contention may retry a hide list. */
+		if ((cmdreq->flags & CMD_REQ_LP_WAKE) && ret == -EBUSY)
+			ret = -EIO;
+		/* Secure display can refuse before dequeuing. Do not leave a
+		 * latent display-off command for the next MDP kickoff. */
+		if ((cmdreq->flags & CMD_REQ_LP_WAKE) && clist->tot) {
+			mdss_dsi_cmdlist_get(ctrl);
+			ret = -EIO;
+		}
 	}
 	mutex_unlock(&ctrl->cmd_mutex);
 

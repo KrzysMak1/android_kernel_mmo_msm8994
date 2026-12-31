@@ -77,6 +77,13 @@
 static struct fb_info *fbi_list[MAX_FBI_LIST];
 static int fbi_list_index;
 
+/* NOT 1:1 with Windows. One Talkman split display. The PM freezer
+ * drains this worker before suspend. Removal detaches before draining. */
+static DEFINE_MUTEX(lp_fb_lock);
+static struct msm_fb_data_type *lp_fb, *lp_target;
+static void mdss_fb_lp_work(struct work_struct *work);
+static DECLARE_WORK(lp_work, mdss_fb_lp_work);
+
 static u32 mdss_fb_pseudo_palette[16] = {
 	0x00000000, 0xffffffff, 0xffffffff, 0xffffffff,
 	0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
@@ -1060,6 +1067,11 @@ static int mdss_fb_probe(struct platform_device *pdev)
 
 	INIT_DELAYED_WORK(&mfd->idle_notify_work, __mdss_fb_idle_notify_work);
 	INIT_DELAYED_WORK(&mfd->hbm_work, mdss_fb_hbm_watchdog_work);
+	if (!rc && !mfd->index && mfd->panel_info->type == MIPI_CMD_PANEL) {
+		mutex_lock(&lp_fb_lock);
+		lp_fb = mfd;
+		mutex_unlock(&lp_fb_lock);
+	}
 
 	return rc;
 }
@@ -1095,6 +1107,13 @@ static int mdss_fb_remove(struct platform_device *pdev)
 	if (!mfd)
 		return -ENODEV;
 
+	if (!mfd->index) {
+		mutex_lock(&lp_fb_lock);
+		lp_fb = NULL;
+		ACCESS_ONCE(lp_target) = NULL;
+		mutex_unlock(&lp_fb_lock);
+		cancel_work_sync(&lp_work);
+	}
 	mdss_fb_remove_sysfs(mfd);
 
 	pm_runtime_disable(mfd->fbi->dev);
@@ -1520,6 +1539,10 @@ static int mdss_fb_blank_blank(struct msm_fb_data_type *mfd,
 	if (!mdss_fb_is_power_on(mfd) || !mfd->mdp.off_fnc)
 		return 0;
 
+	/* Sleep won the race. Complete the cycle on the next real wake. */
+	if (ACCESS_ONCE(lp_target) == mfd)
+		req_power_state = MDSS_PANEL_POWER_OFF;
+
 	cur_power_state = mfd->panel_power_state;
 
 	pr_debug("Transitioning from %d --> %d\n", cur_power_state,
@@ -1564,8 +1587,11 @@ static int mdss_fb_blank_blank(struct msm_fb_data_type *mfd,
 	ret = mfd->mdp.off_fnc(mfd);
 	if (ret)
 		mfd->panel_power_state = cur_power_state;
-	else if (mdss_panel_is_power_off(req_power_state))
+	else if (mdss_panel_is_power_off(req_power_state)) {
+		if (ACCESS_ONCE(lp_target) == mfd)
+			ACCESS_ONCE(lp_target) = NULL;
 		mdss_fb_release_fences(mfd);
+	}
 	mfd->op_enable = true;
 	complete(&mfd->power_off_comp);
 
@@ -1640,6 +1666,47 @@ static int mdss_fb_blank_unblank(struct msm_fb_data_type *mfd)
 
 error:
 	return ret;
+}
+
+void mdss_fb_lp_recover(struct mdss_panel_data *panel)
+{
+	struct mdss_panel_data *primary;
+
+	mutex_lock(&lp_fb_lock);
+	if (lp_fb) {
+		primary = dev_get_platdata(&lp_fb->pdev->dev);
+		if (primary && (primary == panel || primary->next == panel)) {
+			ACCESS_ONCE(lp_target) = lp_fb;
+			queue_work(system_freezable_wq, &lp_work);
+		}
+	}
+	mutex_unlock(&lp_fb_lock);
+}
+
+/* Use the LP-unblank recovery path outside the DSI and framebuffer
+ * event stack. Never light up a panel the user has since blanked. */
+static void mdss_fb_lp_work(struct work_struct *work)
+{
+	struct msm_fb_data_type *mfd = ACCESS_ONCE(lp_target);
+	int rc;
+
+	if (!mfd || !lock_fb_info(mfd->fbi))
+		return;
+	if (ACCESS_ONCE(lp_target) != mfd || mfd->shutdown_pending ||
+			!mfd->op_enable || mfd->dcm_state == DCM_ENTER ||
+			!mdss_fb_is_power_on_interactive(mfd))
+		goto out;
+	rc = mdss_fb_pan_idle(mfd);
+	if (!rc)
+		rc = mdss_fb_blank_blank(mfd, MDSS_PANEL_POWER_OFF);
+	if (!rc && mdss_fb_is_power_off(mfd))
+		rc = mdss_fb_blank_unblank(mfd);
+	if (rc && !mfd->shutdown_pending) {
+		pr_err("Glance off/on recovery failed: %d\n", rc);
+		mdss_fb_report_panel_dead(mfd);
+	}
+out:
+	unlock_fb_info(mfd->fbi);
 }
 
 static int mdss_fb_blank_sub(int blank_mode, struct fb_info *info,
