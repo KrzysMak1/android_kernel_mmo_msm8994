@@ -420,6 +420,10 @@ static struct inode *f2fs_alloc_inode(struct super_block *sb)
 	atomic_set(&fi->dirty_pages, 0);
 	fi->i_current_depth = 1;
 	fi->i_advise = 0;
+	/* Legacy inodes have no extra attributes or creation time. */
+	fi->i_extra_isize = 0;
+	fi->i_crtime.tv_sec = 0;
+	fi->i_crtime.tv_nsec = 0;
 	init_rwsem(&fi->i_sem);
 	INIT_LIST_HEAD(&fi->dirty_list);
 	INIT_LIST_HEAD(&fi->gdirty_list);
