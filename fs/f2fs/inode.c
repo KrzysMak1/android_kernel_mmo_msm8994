@@ -49,20 +49,22 @@ void f2fs_set_inode_flags(struct inode *inode)
 
 static void __get_inode_rdev(struct inode *inode, struct f2fs_inode *ri)
 {
+	int extra = get_extra_isize(inode);
+
 	if (S_ISCHR(inode->i_mode) || S_ISBLK(inode->i_mode) ||
 			S_ISFIFO(inode->i_mode) || S_ISSOCK(inode->i_mode)) {
-		if (ri->i_addr[0])
+		if (ri->i_addr[extra])
 			inode->i_rdev =
-				old_decode_dev(le32_to_cpu(ri->i_addr[0]));
+				old_decode_dev(le32_to_cpu(ri->i_addr[extra]));
 		else
 			inode->i_rdev =
-				new_decode_dev(le32_to_cpu(ri->i_addr[1]));
+				new_decode_dev(le32_to_cpu(ri->i_addr[extra + 1]));
 	}
 }
 
 static bool __written_first_block(struct f2fs_inode *ri)
 {
-	block_t addr = le32_to_cpu(ri->i_addr[0]);
+	block_t addr = le32_to_cpu(ri->i_addr[offset_in_addr(ri)]);
 
 	if (addr != NEW_ADDR && addr != NULL_ADDR)
 		return true;
@@ -71,25 +73,27 @@ static bool __written_first_block(struct f2fs_inode *ri)
 
 static void __set_inode_rdev(struct inode *inode, struct f2fs_inode *ri)
 {
+	int extra = get_extra_isize(inode);
+
 	if (S_ISCHR(inode->i_mode) || S_ISBLK(inode->i_mode)) {
 		if (old_valid_dev(inode->i_rdev)) {
-			ri->i_addr[0] =
+			ri->i_addr[extra] =
 				cpu_to_le32(old_encode_dev(inode->i_rdev));
-			ri->i_addr[1] = 0;
+			ri->i_addr[extra + 1] = 0;
 		} else {
-			ri->i_addr[0] = 0;
-			ri->i_addr[1] =
+			ri->i_addr[extra] = 0;
+			ri->i_addr[extra + 1] =
 				cpu_to_le32(new_encode_dev(inode->i_rdev));
-			ri->i_addr[2] = 0;
+			ri->i_addr[extra + 2] = 0;
 		}
 	}
 }
 
 static void __recover_inline_status(struct inode *inode, struct page *ipage)
 {
-	void *inline_data = inline_data_addr(ipage);
+	void *inline_data = inline_data_addr(inode, ipage);
 	__le32 *start = inline_data;
-	__le32 *end = start + MAX_INLINE_DATA / sizeof(__le32);
+	__le32 *end = start + MAX_INLINE_DATA(inode) / sizeof(__le32);
 
 	while (start < end) {
 		if (*start++) {
@@ -102,6 +106,69 @@ static void __recover_inline_status(struct inode *inode, struct page *ipage)
 		}
 	}
 	return;
+}
+
+/* Has this node page an inode checksum which we should look at? */
+static bool f2fs_enable_inode_chksum(struct f2fs_sb_info *sbi,
+							struct page *page)
+{
+	struct f2fs_inode *ri;
+
+	if (!f2fs_sb_has_inode_chksum(sbi->sb) || !IS_INODE(page))
+		return false;
+
+	ri = F2FS_INODE(page);
+	/* offset_in_addr() is 0 without CONFIG_F2FS_FS_EXTRA_ATTR */
+	return offset_in_addr(ri) &&
+		F2FS_FITS_IN_INODE(ri, le16_to_cpu(ri->i_extra_isize),
+							i_inode_checksum);
+}
+
+/* The whole inode block, seeded with the volume, ino and generation */
+static __u32 f2fs_inode_chksum(struct f2fs_sb_info *sbi, struct page *page)
+{
+	struct f2fs_node *node = F2FS_NODE(page);
+	struct f2fs_inode *ri = &node->i;
+	__le32 ino = node->footer.ino;
+	__le32 gen = ri->i_generation;
+	__le32 dummy = 0;
+	unsigned int offset = offsetof(struct f2fs_inode, i_inode_checksum);
+	__u32 chksum;
+
+	chksum = f2fs_chksum(sbi, sbi->s_chksum_seed, &ino, sizeof(ino));
+	chksum = f2fs_chksum(sbi, chksum, &gen, sizeof(gen));
+	chksum = f2fs_chksum(sbi, chksum, ri, offset);
+	chksum = f2fs_chksum(sbi, chksum, &dummy, sizeof(dummy));
+	offset += sizeof(dummy);
+	return f2fs_chksum(sbi, chksum, (__u8 *)ri + offset,
+						F2FS_BLKSIZE - offset);
+}
+
+bool f2fs_inode_chksum_verify(struct f2fs_sb_info *sbi, struct page *page)
+{
+	__u32 provided, calculated;
+
+	/* a page changed in memory has no valid checksum until written */
+	if (!f2fs_enable_inode_chksum(sbi, page) ||
+			PageDirty(page) || PageWriteback(page))
+		return true;
+
+	provided = le32_to_cpu(F2FS_INODE(page)->i_inode_checksum);
+	calculated = f2fs_inode_chksum(sbi, page);
+	if (provided == calculated)
+		return true;
+
+	f2fs_msg(sbi->sb, KERN_WARNING,
+		"checksum of inode %u is 0x%x, not 0x%x, run fsck",
+		ino_of_node(page), calculated, provided);
+	return false;
+}
+
+void f2fs_inode_chksum_set(struct f2fs_sb_info *sbi, struct page *page)
+{
+	if (f2fs_enable_inode_chksum(sbi, page))
+		F2FS_INODE(page)->i_inode_checksum =
+			cpu_to_le32(f2fs_inode_chksum(sbi, page));
 }
 
 static int do_read_inode(struct inode *inode)
@@ -152,6 +219,53 @@ static int do_read_inode(struct inode *inode)
 		set_page_dirty(node_page);
 
 	get_inline_info(inode, ri);
+
+	/*
+	 * Inline data would be returned without decryption or verification.
+	 * It is never written for such files. Orphans are loaded before the
+	 * root exists and only to be deleted: refusing one would make the
+	 * whole volume unmountable.
+	 */
+	if (inode->i_sb->s_root &&
+			f2fs_has_inline_data(inode) && S_ISREG(inode->i_mode) &&
+			(file_is_encrypt(inode) || f2fs_verity_file(inode))) {
+		f2fs_msg(inode->i_sb, KERN_WARNING,
+			"inode %lu: inline data on an encrypted or verity file, run fsck",
+			inode->i_ino);
+		set_sbi_flag(sbi, SBI_NEED_FSCK);
+		fi->flags = 0;	/* not counted in the statistics */
+		f2fs_put_page(node_page, 1);
+		return -EINVAL;
+	}
+
+	fi->i_extra_isize = 0;
+	if (ri->i_inline & F2FS_EXTRA_ATTR) {
+		unsigned int size = le16_to_cpu(ri->i_extra_isize);
+
+		/* never true with CONFIG_F2FS_FS_EXTRA_ATTR off: not mounted */
+		if (!f2fs_sb_has_extra_attr(inode->i_sb) ||
+				size < F2FS_MIN_EXTRA_ATTR_SIZE ||
+				size > F2FS_MAX_EXTRA_ATTR_SIZE ||
+				size % sizeof(__le32)) {
+			f2fs_msg(inode->i_sb, KERN_WARNING,
+				"inode %lu: bad extra attribute size %u, run fsck",
+				inode->i_ino, size);
+			set_sbi_flag(sbi, SBI_NEED_FSCK);
+			fi->flags = 0;
+			f2fs_put_page(node_page, 1);
+			return -EINVAL;
+		}
+		fi->i_extra_isize = size;
+	}
+
+	fi->i_crtime.tv_sec = 0;
+	fi->i_crtime.tv_nsec = 0;
+	if (f2fs_sb_has_inode_crtime(inode->i_sb) && fi->i_extra_isize &&
+			F2FS_FITS_IN_INODE(ri, fi->i_extra_isize,
+							i_crtime_nsec)) {
+		fi->i_crtime.tv_sec = le64_to_cpu(ri->i_crtime);
+		fi->i_crtime.tv_nsec = le32_to_cpu(ri->i_crtime_nsec);
+	}
 
 	/* check data exist */
 	if (f2fs_has_inline_data(inode) && !f2fs_exist_data(inode))
@@ -292,6 +406,15 @@ int update_inode(struct inode *inode, struct page *node_page)
 	ri->i_generation = cpu_to_le32(inode->i_generation);
 	ri->i_dir_level = F2FS_I(inode)->i_dir_level;
 
+	if (F2FS_I(inode)->i_extra_isize &&
+			f2fs_sb_has_inode_crtime(inode->i_sb) &&
+			F2FS_FITS_IN_INODE(ri, F2FS_I(inode)->i_extra_isize,
+							i_crtime_nsec)) {
+		ri->i_crtime = cpu_to_le64(F2FS_I(inode)->i_crtime.tv_sec);
+		ri->i_crtime_nsec =
+			cpu_to_le32(F2FS_I(inode)->i_crtime.tv_nsec);
+	}
+
 	__set_inode_rdev(inode, ri);
 	set_cold_node(inode, node_page);
 
@@ -394,9 +517,14 @@ retry:
 	if (!err) {
 		f2fs_lock_op(sbi);
 		err = remove_inode_page(inode);
-		f2fs_unlock_op(sbi);
 		if (err == -ENOENT)
 			err = 0;
+		/* uncharge in the same transaction which removes the inode */
+		if (!err && !is_inode_flag_set(inode, FI_QUOTA_FREED)) {
+			dquot_free_inode(inode);
+			set_inode_flag(inode, FI_QUOTA_FREED);
+		}
+		f2fs_unlock_op(sbi);
 	}
 
 	/* give more chances, if ENOMEM case */
@@ -407,7 +535,12 @@ retry:
 
 	if (err)
 		update_inode_page(inode);
-	dquot_free_inode(inode);
+	if (!is_inode_flag_set(inode, FI_QUOTA_FREED)) {
+		/* the inode stays on disk as an orphan */
+		if (err && f2fs_sb_has_quota_ino(inode->i_sb))
+			set_sbi_flag(sbi, SBI_QUOTA_NEED_REPAIR);
+		dquot_free_inode(inode);
+	}
 	sb_end_intwrite(inode->i_sb);
 no_delete:
 	dquot_drop(inode);
@@ -437,6 +570,9 @@ no_delete:
 	}
 out_clear:
 	fscrypt_put_encryption_info(inode, NULL);
+#ifdef CONFIG_F2FS_FS_VERITY
+	fsverity_cleanup_inode(inode);
+#endif
 	clear_inode(inode);
 }
 
@@ -480,6 +616,9 @@ void handle_failed_inode(struct inode *inode)
 		}
 		alloc_nid_done(sbi, inode->i_ino);
 	} else {
+		/* nothing to remove later: uncharge with this transaction */
+		dquot_free_inode(inode);
+		set_inode_flag(inode, FI_QUOTA_FREED);
 		set_inode_flag(inode, FI_FREE_NID);
 	}
 

@@ -4,6 +4,58 @@
 
 menu "File systems"
 
+# Set by the opt-in ROM builds (make TALKMAN_ROM_FS=1). Unset: no effect.
+config TALKMAN_ROM_FS_ENV
+	string
+	option env="TALKMAN_ROM_FS"
+
+config TALKMAN_ROM_FS
+	bool
+	default y if TALKMAN_ROM_FS_ENV = "1" || TALKMAN_ROM_FS_ENV = "2"
+	select EROFS_FS
+	select EROFS_FS_XATTR
+	select EROFS_FS_SECURITY
+	select EROFS_FS_ZIP
+	select EROFS_FS_LEGACY_DELAYED_CACHE
+	select F2FS_FS
+	select F2FS_FS_XATTR
+	select F2FS_FS_SECURITY
+	help
+	  Built-in file systems for a ROM with a read-only LZ4 EROFS system
+	  and F2FS user data, without quota and encryption.
+
+# TALKMAN_ROM_FS=2 adds every optional format feature on top of it.
+config TALKMAN_ROM_FS_EXTRA
+	bool
+	default y if TALKMAN_ROM_FS_ENV = "2"
+	select EROFS_FS_DIO
+	select EROFS_FS_XATTR_FILTER_HELPER
+	select EROFS_FS_LZ4_8K_PCLUSTER
+	select EROFS_FS_LZ4_64K_PCLUSTER
+	select EROFS_FS_LZ4_128K_PCLUSTER
+	select EROFS_FS_LZ4_256K_PCLUSTER
+	select EROFS_FS_ZTAILPACKING
+	select EROFS_FS_CHUNKED_FILE
+	select EROFS_FS_FRAGMENTS
+	select EROFS_FS_ZIP_DEFLATE_WORKSPACE
+	select EROFS_FS_ZIP_DEFLATE_SINGLE
+	select EROFS_FS_ZIP_MICROLZMA_WORKSPACE
+	select EROFS_FS_ZIP_MICROLZMA_SINGLE
+	select EROFS_FS_ZIP_ZSTD_WORKSPACE
+	select EROFS_FS_ZIP_ZSTD_SINGLE
+	select QUOTA
+	select QUOTACTL
+	select QFMT_V2
+	select KEYS
+	select F2FS_FS_ENCRYPTION
+	select F2FS_FS_VERITY
+	select F2FS_FS_EXTRA_ATTR
+	select F2FS_FS_SB_CHECKSUM
+	help
+	  Larger EROFS clusters, inline tails, chunked files, fragments and
+	  extent deduplication. F2FS quota files, v1 file encryption, fs-verity
+	  and the extended inode layout with checksums.
+
 # Use unaligned word dcache accesses
 config DCACHE_WORD_ACCESS
        bool
@@ -62,6 +114,8 @@ config FILE_LOCKING
           call. Disabling this option saves about 11k.
 
 source "fs/crypto/Kconfig"
+
+source "fs/verity/Kconfig"
 
 config TALKMAN_STATX_COMPAT
 	bool "Optional ARM64 statx compatibility"

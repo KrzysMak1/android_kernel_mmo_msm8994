@@ -73,6 +73,9 @@ struct z_erofs_pcluster {
 	bool metadata_input;
 	unsigned short metadata_offset, metadata_size;
 
+	/* I: physical input owned by one request, not in the radix tree. */
+	bool unshared;
+
 	/* A: compressed pages (can be cached or inplaced pages).
 	 * The legacy profile allocates a second vector after the actual
 	 * physical input slots in the same slab object.

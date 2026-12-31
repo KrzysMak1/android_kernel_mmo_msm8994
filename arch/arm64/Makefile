@@ -10,6 +10,10 @@
 #
 # Copyright (C) 1995-2001 by Russell King
 
+# Read by fs/Kconfig; must be defined even when empty.
+TALKMAN_ROM_FS ?=
+export TALKMAN_ROM_FS
+
 LDFLAGS_vmlinux	:=-p --no-undefined -X
 CPPFLAGS_vmlinux.lds = -DTEXT_OFFSET=$(TEXT_OFFSET)
 OBJCOPYFLAGS	:=-O binary -R .note -R .note.gnu.build-id -R .comment -S

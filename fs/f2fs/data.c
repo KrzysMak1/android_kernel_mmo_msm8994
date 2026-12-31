@@ -45,6 +45,7 @@ static bool __is_cp_guaranteed(struct page *page)
 	if (inode->i_ino == F2FS_META_INO(sbi) ||
 			inode->i_ino ==  F2FS_NODE_INO(sbi) ||
 			S_ISDIR(inode->i_mode) ||
+			f2fs_is_quota_ino(sbi, inode->i_ino) ||
 			is_cold_data(page))
 		return true;
 	return false;
@@ -85,6 +86,80 @@ static void f2fs_read_end_io(struct bio *bio, int err)
 	}
 	bio_put(bio);
 }
+
+#ifdef CONFIG_F2FS_FS_VERITY
+static struct workqueue_struct *f2fs_verity_wq;
+
+struct f2fs_verity_read {
+	struct work_struct work;
+	struct bio *bio;
+	struct fscrypt_ctx *ctx;	/* set if the file is encrypted too */
+	int error;
+};
+
+/* Is page @index of @inode covered by the Merkle tree? */
+static bool f2fs_need_verity(struct inode *inode, pgoff_t index)
+{
+	return inode->i_verity_info &&
+		index < DIV_ROUND_UP(i_size_read(inode), PAGE_SIZE);
+}
+
+static void f2fs_verity_work(struct work_struct *work)
+{
+	struct f2fs_verity_read *vr =
+			container_of(work, struct f2fs_verity_read, work);
+	struct bio_vec *bvec;
+	int i;
+
+	bio_for_each_segment_all(bvec, vr->bio, i) {
+		struct page *page = bvec->bv_page;
+		struct inode *inode = page->mapping->host;
+		bool ok = !vr->error;
+
+		if (ok && vr->ctx)
+			ok = !fscrypt_decrypt_page(inode, page, PAGE_SIZE, 0,
+							page->index);
+		if (ok && f2fs_need_verity(inode, page->index))
+			ok = fsverity_verify_page(page);
+
+		if (ok) {
+			SetPageUptodate(page);
+		} else {
+			ClearPageUptodate(page);
+			SetPageError(page);
+		}
+		unlock_page(page);
+	}
+	if (vr->ctx)
+		fscrypt_release_ctx(vr->ctx);
+	bio_put(vr->bio);
+	kfree(vr);
+}
+
+/*
+ * Verification sleeps and reads the tree, so it cannot run here.  Bios of
+ * tree pages never come this way: they may be needed by a waiting worker.
+ */
+static void f2fs_verity_read_end_io(struct bio *bio, int err)
+{
+	struct f2fs_verity_read *vr = bio->bi_private;
+
+	vr->error = err;
+	queue_work(f2fs_verity_wq, &vr->work);
+}
+
+int __init f2fs_init_verity(void)
+{
+	f2fs_verity_wq = alloc_workqueue("f2fs_verity",
+				WQ_UNBOUND | WQ_HIGHPRI, num_online_cpus());
+	return f2fs_verity_wq ? 0 : -ENOMEM;
+}
+
+void f2fs_exit_verity(void)
+{
+	destroy_workqueue(f2fs_verity_wq);
+}
+#endif
 
 static void f2fs_write_end_io(struct bio *bio, int err)
 {
@@ -576,7 +651,7 @@ struct page *get_read_data_page(struct inode *inode, pgoff_t index,
 		.encrypted_page = NULL,
 	};
 
-	if (f2fs_encrypted_inode(inode) && S_ISREG(inode->i_mode))
+	if (f2fs_post_read_required(inode))
 		return read_mapping_page(mapping, index, NULL);
 
 	page = f2fs_grab_cache_page(mapping, index, for_write);
@@ -780,7 +855,7 @@ alloc:
 
 static inline bool __force_buffered_io(struct inode *inode, int rw)
 {
-	return ((f2fs_encrypted_inode(inode) && S_ISREG(inode->i_mode)) ||
+	return (f2fs_post_read_required(inode) ||
 			(rw == WRITE && test_opt(F2FS_I_SB(inode), LFS)) ||
 			F2FS_I_SB(inode)->s_ndevs);
 }
@@ -809,7 +884,7 @@ int f2fs_preallocate_blocks(struct inode *inode, loff_t pos,
 				F2FS_GET_BLOCK_PRE_AIO :
 				F2FS_GET_BLOCK_PRE_DIO);
 	}
-	if (pos + count > MAX_INLINE_DATA) {
+	if (pos + count > MAX_INLINE_DATA(inode)) {
 		err = f2fs_convert_inline_inode(inode);
 		if (err)
 			return err;
@@ -1151,7 +1226,7 @@ out:
 }
 
 static struct bio *f2fs_grab_bio(struct inode *inode, block_t blkaddr,
-				 unsigned nr_pages)
+				 unsigned nr_pages, pgoff_t index)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
 	struct fscrypt_ctx *ctx = NULL;
@@ -1161,10 +1236,11 @@ static struct bio *f2fs_grab_bio(struct inode *inode, block_t blkaddr,
 		ctx = fscrypt_get_ctx(inode, GFP_NOFS);
 		if (IS_ERR(ctx))
 			return ERR_CAST(ctx);
-
-		/* wait the page to be moved by cleaning */
-		f2fs_wait_on_encrypted_page_writeback(sbi, blkaddr);
 	}
+
+	/* wait the page to be moved by cleaning */
+	if (f2fs_post_read_required(inode))
+		f2fs_wait_on_encrypted_page_writeback(sbi, blkaddr);
 
 	bio = bio_alloc(GFP_KERNEL, min_t(int, nr_pages, BIO_MAX_PAGES));
 	if (!bio) {
@@ -1176,6 +1252,23 @@ static struct bio *f2fs_grab_bio(struct inode *inode, block_t blkaddr,
 	bio->bi_end_io = f2fs_read_end_io;
 	bio->bi_private = ctx;
 
+#ifdef CONFIG_F2FS_FS_VERITY
+	if (f2fs_need_verity(inode, index)) {
+		struct f2fs_verity_read *vr = kmalloc(sizeof(*vr), GFP_NOFS);
+
+		if (!vr) {
+			if (ctx)
+				fscrypt_release_ctx(ctx);
+			bio_put(bio);
+			return ERR_PTR(-ENOMEM);
+		}
+		INIT_WORK(&vr->work, f2fs_verity_work);
+		vr->bio = bio;
+		vr->ctx = ctx;
+		bio->bi_end_io = f2fs_verity_read_end_io;
+		bio->bi_private = vr;
+	}
+#endif
 	return bio;
 }
 
@@ -1223,6 +1316,9 @@ static int f2fs_mpage_readpages(struct address_space *mapping,
 		last_block = block_in_file + nr_pages;
 		last_block_in_file = (i_size_read(inode) + blocksize - 1) >>
 								blkbits;
+		/* the Merkle tree is stored past EOF */
+		if (f2fs_verity_file(inode) || f2fs_verity_in_progress(inode))
+			last_block_in_file = inode->i_sb->s_maxbytes >> blkbits;
 		if (last_block > last_block_in_file)
 			last_block = last_block_in_file;
 
@@ -1264,17 +1360,34 @@ got_it:
 			block_nr = map.m_pblk + block_in_file - map.m_lblk;
 			SetPageMappedToDisk(page);
 
-			if (!PageUptodate(page) && !cleancache_get_page(page)) {
+			/* cleancache would bypass verification */
+			if (!PageUptodate(page) && !f2fs_verity_file(inode) &&
+					!cleancache_get_page(page)) {
 				SetPageUptodate(page);
 				goto confused;
 			}
 		} else {
 			zero_user_segment(page, 0, PAGE_SIZE);
+#ifdef CONFIG_F2FS_FS_VERITY
+			/* a hole has a hash like any other block */
+			if (f2fs_need_verity(inode, page->index) &&
+					!fsverity_verify_page(page))
+				goto set_error_page;
+#endif
 			if (!PageUptodate(page))
 				SetPageUptodate(page);
 			unlock_page(page);
 			goto next_page;
 		}
+
+		/*
+		 * GC moves encrypted and verity blocks through META_MAPPING and
+		 * may still be writing any of them, not only the first one of
+		 * the bio which f2fs_grab_bio() waits for.
+		 */
+		if (f2fs_post_read_required(inode))
+			f2fs_wait_on_encrypted_page_writeback(F2FS_I_SB(inode),
+								block_nr);
 
 		/*
 		 * This page will go to BIO.  Do we need to send this
@@ -1287,7 +1400,8 @@ submit_and_realloc:
 			bio = NULL;
 		}
 		if (bio == NULL) {
-			bio = f2fs_grab_bio(inode, block_nr, nr_pages);
+			bio = f2fs_grab_bio(inode, block_nr, nr_pages,
+								page->index);
 			if (IS_ERR(bio)) {
 				bio = NULL;
 				goto set_error_page;
@@ -1357,11 +1471,14 @@ static int encrypt_one_page(struct f2fs_io_info *fio)
 	struct inode *inode = fio->page->mapping->host;
 	gfp_t gfp_flags = GFP_NOFS;
 
-	if (!f2fs_encrypted_inode(inode) || !S_ISREG(inode->i_mode))
+	if (!f2fs_post_read_required(inode))
 		return 0;
 
 	/* wait for GCed encrypted page writeback */
 	f2fs_wait_on_encrypted_page_writeback(fio->sbi, fio->old_blkaddr);
+
+	if (!f2fs_encrypted_inode(inode))
+		return 0;
 
 retry_encrypt:
 	fio->encrypted_page = fscrypt_encrypt_page(inode, fio->page,
@@ -1384,6 +1501,9 @@ static inline bool need_inplace_update(struct f2fs_io_info *fio)
 	struct inode *inode = fio->page->mapping->host;
 
 	if (S_ISDIR(inode->i_mode) || f2fs_is_atomic_file(inode))
+		return false;
+	/* the previous checkpoint still needs the old quota blocks */
+	if (f2fs_is_quota_ino(fio->sbi, inode->i_ino))
 		return false;
 	if (is_cold_data(fio->page))
 		return false;
@@ -1497,6 +1617,7 @@ static int __write_data_page(struct page *page, bool *submitted,
 	loff_t psize = (page->index + 1) << PAGE_SHIFT;
 	unsigned offset = 0;
 	bool need_balance_fs = false;
+	bool quota = f2fs_is_quota_ino(sbi, inode->i_ino);
 	int err = 0;
 	struct f2fs_io_info fio = {
 		.sbi = sbi,
@@ -1522,6 +1643,11 @@ static int __write_data_page(struct page *page, bool *submitted,
 	 * If the offset is out-of-range of file size,
 	 * this page does not have to be written to disk.
 	 */
+	/* the Merkle tree and descriptor, all flushed before enable ends */
+	if (f2fs_verity_in_progress(inode) &&
+			page->index >= DIV_ROUND_UP(i_size, PAGE_SIZE))
+		goto write;
+
 	offset = i_size & (PAGE_SIZE - 1);
 	if ((page->index >= end_index + 1) || !offset)
 		goto out;
@@ -1546,6 +1672,24 @@ write:
 	if (S_ISDIR(inode->i_mode)) {
 		fio.need_lock = LOCK_DONE;
 		err = do_write_data_page(&fio);
+		goto done;
+	}
+
+	/*
+	 * So are quota blocks.  The checkpoint itself writes them while it
+	 * holds f2fs_lock_all(); anybody else must not allocate a block
+	 * behind the back of a checkpoint which is saving the metadata.
+	 */
+	if (quota) {
+		if (wbc->for_reclaim) {
+			if (!down_read_trylock(&sbi->node_write))
+				goto redirty_out;
+		} else {
+			down_read(&sbi->node_write);
+		}
+		fio.need_lock = LOCK_DONE;
+		err = do_write_data_page(&fio);
+		up_read(&sbi->node_write);
 		goto done;
 	}
 
@@ -1590,7 +1734,8 @@ out:
 	}
 
 	unlock_page(page);
-	if (!S_ISDIR(inode->i_mode))
+	/* a quota page may be written by the checkpoint: no cleaning here */
+	if (!S_ISDIR(inode->i_mode) && !quota)
 		f2fs_balance_fs(sbi, need_balance_fs);
 
 	if (unlikely(f2fs_cp_error(sbi))) {
@@ -1861,7 +2006,8 @@ static int prepare_write_begin(struct f2fs_sb_info *sbi,
 	 * we already allocated all the blocks, so we don't need to get
 	 * the block addresses when there is no need to fill the page.
 	 */
-	if (!f2fs_has_inline_data(inode) && len == PAGE_SIZE)
+	if (!f2fs_has_inline_data(inode) && len == PAGE_SIZE &&
+					!f2fs_verity_in_progress(inode))
 		return 0;
 
 	if (f2fs_has_inline_data(inode) ||
@@ -1880,7 +2026,7 @@ restart:
 	set_new_dnode(&dn, inode, ipage, ipage, 0);
 
 	if (f2fs_has_inline_data(inode)) {
-		if (pos + len <= MAX_INLINE_DATA) {
+		if (pos + len <= MAX_INLINE_DATA(inode)) {
 			read_inline_data(page, ipage);
 			set_inode_flag(inode, FI_DATA_EXIST);
 			if (inode->i_nlink)
@@ -1977,7 +2123,7 @@ repeat:
 	f2fs_wait_on_page_writeback(page, DATA, false);
 
 	/* wait for GCed encrypted page writeback */
-	if (f2fs_encrypted_inode(inode) && S_ISREG(inode->i_mode))
+	if (f2fs_post_read_required(inode))
 		f2fs_wait_on_encrypted_page_writeback(sbi, blkaddr);
 
 	if (len == PAGE_SIZE || PageUptodate(page))
@@ -1994,7 +2140,7 @@ repeat:
 	} else {
 		struct bio *bio;
 
-		bio = f2fs_grab_bio(inode, blkaddr, 1);
+		bio = f2fs_grab_bio(inode, blkaddr, 1, index);
 		if (IS_ERR(bio)) {
 			err = PTR_ERR(bio);
 			goto fail;
@@ -2051,7 +2197,8 @@ static int f2fs_write_end(struct file *file,
 
 	set_page_dirty(page);
 
-	if (pos + copied > i_size_read(inode))
+	if (pos + copied > i_size_read(inode) &&
+					!f2fs_verity_in_progress(inode))
 		f2fs_i_size_write(inode, pos + copied);
 unlock_out:
 	f2fs_put_page(page, 1);

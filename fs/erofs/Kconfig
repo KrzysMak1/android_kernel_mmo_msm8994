@@ -176,6 +176,20 @@ config EROFS_FS_ZTAILPACKING
 	  Combinations with big pclusters, chunked files, or other additional
 	  incompatible features are not selected by this option.
 
+config EROFS_FS_FRAGMENTS
+	bool "EROFS fragments and compressed extent deduplication"
+	depends on EROFS_FS_ZIP && EROFS_FS_LEGACY_DONTALLOC
+	default n
+	help
+	  Read images made with "mkfs.erofs -Efragments", "-Eall-fragments"
+	  or "-Ededupe": file tails or whole files kept in one packed inode,
+	  and compressed extents referenced, possibly only partially, by
+	  several files. Such images read their physical clusters without
+	  sharing them between requests or caching them.
+
+	  The codec and pcluster size limits of the other EROFS options
+	  still apply. If unsure, say N.
+
 config EROFS_FS_CHUNKED_FILE
 	bool "EROFS single-device chunk-based files"
 	depends on EROFS_FS

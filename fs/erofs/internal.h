@@ -116,6 +116,9 @@ struct erofs_sb_info {
 
 	/* pseudo inode to manage cached pages */
 	struct inode *managed_cache;
+	/* holds file fragments; NULL if the image has none */
+	struct inode *packed_inode;
+	erofs_nid_t packed_nid;
 
 	struct erofs_sb_lz4_info lz4;
 #endif	/* CONFIG_EROFS_FS_ZIP */
@@ -299,6 +302,7 @@ EROFS_FEATURE_FUNCS(compr_cfgs, incompat, INCOMPAT_COMPR_CFGS)
 EROFS_FEATURE_FUNCS(big_pcluster, incompat, INCOMPAT_BIG_PCLUSTER)
 EROFS_FEATURE_FUNCS(chunked_file, incompat, INCOMPAT_CHUNKED_FILE)
 EROFS_FEATURE_FUNCS(ztailpacking, incompat, INCOMPAT_ZTAILPACKING)
+EROFS_FEATURE_FUNCS(fragments, incompat, INCOMPAT_FRAGMENTS)
 EROFS_FEATURE_FUNCS(sb_chksum, compat, COMPAT_SB_CHKSUM)
 
 #ifdef CONFIG_EROFS_FS_ZIP
@@ -371,7 +375,10 @@ struct erofs_inode {
 			unsigned char  z_algorithmtype[2];
 			unsigned char  z_logical_clusterbits;
 			unsigned short z_idata_size;
-			erofs_off_t z_idataoff;
+			union {		/* the two tail kinds exclude each other */
+				erofs_off_t z_idataoff;
+				erofs_off_t z_fragmentoff;
+			};
 			unsigned long z_tailextent_headlcn;
 		};
 #endif	/* CONFIG_EROFS_FS_ZIP */
@@ -490,6 +497,7 @@ extern const struct address_space_operations z_erofs_aops;
 enum {
 	BH_Zipped = BH_PrivateStart,
 	BH_FullMapped,
+	BH_Fragment,
 };
 
 /* Has a disk mapping */
@@ -500,6 +508,8 @@ enum {
 #define EROFS_MAP_ZIPPED	(1 << BH_Zipped)
 /* The length of extent is full */
 #define EROFS_MAP_FULL_MAPPED	(1 << BH_FullMapped)
+/* Lives in the packed inode, without a disk mapping of its own */
+#define EROFS_MAP_FRAGMENT	(1 << BH_Fragment)
 
 struct erofs_map_blocks {
 	erofs_off_t m_pa, m_la;

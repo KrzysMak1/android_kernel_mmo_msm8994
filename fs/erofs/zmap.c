@@ -22,6 +22,7 @@ int z_erofs_fill_inode(struct inode *inode)
 
 	if (!erofs_sb_has_big_pcluster(sbi) &&
 	    !erofs_sb_has_ztailpacking(sbi) &&
+	    !erofs_sb_has_fragments(sbi) &&
 	    vi->datalayout == EROFS_INODE_FLAT_COMPRESSION_LEGACY) {
 		vi->z_advise = 0;
 		vi->z_idata_size = 0;
@@ -34,6 +35,15 @@ int z_erofs_fill_inode(struct inode *inode)
 	return 0;
 }
 
+/* The packed inode itself must not be a fragment, so reads never recurse. */
+static bool z_erofs_fragment_allowed(struct inode *inode)
+{
+	struct erofs_sb_info *const sbi = EROFS_I_SB(inode);
+
+	return erofs_sb_has_fragments(sbi) && sbi->packed_inode &&
+	       EROFS_I(inode)->nid != sbi->packed_nid;
+}
+
 static int z_erofs_fill_inode_lazy(struct inode *inode)
 {
 	struct erofs_inode *const vi = EROFS_I(inode);
@@ -43,6 +53,7 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 	struct page *page;
 	void *kaddr;
 	struct z_erofs_map_header *h;
+	bool fragment_tail = false;
 
 	if (test_bit(EROFS_I_Z_INITED_BIT, &vi->flags)) {
 		/*
@@ -63,6 +74,7 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 
 	DBG_BUGON(!erofs_sb_has_big_pcluster(EROFS_SB(sb)) &&
 		  !erofs_sb_has_ztailpacking(EROFS_SB(sb)) &&
+		  !erofs_sb_has_fragments(EROFS_SB(sb)) &&
 		  vi->datalayout == EROFS_INODE_FLAT_COMPRESSION_LEGACY);
 
 	pos = ALIGN(iloc(EROFS_SB(sb), vi->nid) + vi->inode_isize +
@@ -76,9 +88,42 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 	kaddr = kmap_atomic(page);
 
 	h = kaddr + erofs_blkoff(pos);
+	if (erofs_sb_has_fragments(EROFS_SB(sb)) &&
+	    h->h_clusterbits >> Z_EROFS_FRAGMENT_INODE_BIT) {
+		/* the whole file is a fragment and no indexes follow */
+		if (!z_erofs_fragment_allowed(inode)) {
+			err = -EFSCORRUPTED;
+			goto unmap_done;
+		}
+		vi->z_advise = Z_EROFS_ADVISE_FRAGMENT_PCLUSTER;
+		vi->z_fragmentoff = le64_to_cpu(*(__le64 *)h) ^ (1ULL << 63);
+		vi->z_logical_clusterbits = LOG_BLOCK_SIZE;
+		vi->z_idata_size = 0;
+		vi->z_tailextent_headlcn = 0;
+		goto unmap_done;
+	}
 	vi->z_advise = le16_to_cpu(h->h_advise);
 	vi->z_algorithmtype[0] = h->h_algorithmtype & 15;
 	vi->z_algorithmtype[1] = h->h_algorithmtype >> 4;
+
+	/* never ignore these two: either would return wrong data */
+	if (!IS_ENABLED(CONFIG_EROFS_FS_FRAGMENTS) &&
+	    vi->z_advise & (Z_EROFS_ADVISE_INTERLACED_PCLUSTER |
+			    Z_EROFS_ADVISE_FRAGMENT_PCLUSTER)) {
+		err = -EOPNOTSUPP;
+		goto unmap_done;
+	}
+	if (vi->z_advise & Z_EROFS_ADVISE_FRAGMENT_PCLUSTER) {
+		/* h_fragmentoff overlaps h_idata_size */
+		if (!z_erofs_fragment_allowed(inode) ||
+		    vi->z_advise & Z_EROFS_ADVISE_INLINE_PCLUSTER) {
+			err = -EFSCORRUPTED;
+			goto unmap_done;
+		}
+		fragment_tail = true;
+		/* a full index keeps the upper half in the tail extent */
+		vi->z_fragmentoff = le32_to_cpu(*(__le32 *)h);
+	}
 
 	#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
 	if (erofs_mixed_config(sb)) {
@@ -92,16 +137,28 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 	} else
 #endif
 	if (erofs_sb_uses_single_codec(EROFS_SB(sb))) {
+		const bool full =
+			vi->datalayout == EROFS_INODE_FLAT_COMPRESSION_LEGACY;
+		unsigned int advise = vi->z_advise;
+
+		if (erofs_sb_has_fragments(EROFS_SB(sb))) {
+			advise &= ~(Z_EROFS_ADVISE_INTERLACED_PCLUSTER |
+				    Z_EROFS_ADVISE_FRAGMENT_PCLUSTER);
+			/* dedupe turns compact indexes into full ones */
+			if (full && advise == (Z_EROFS_ADVISE_BIG_PCLUSTER_1 |
+					       Z_EROFS_ADVISE_BIG_PCLUSTER_2))
+				advise = Z_EROFS_ADVISE_BIG_PCLUSTER_1;
+		}
 		if (h->h_algorithmtype !=
 		    (erofs_sb_is_deflate(EROFS_SB(sb)) ?
 		     Z_EROFS_COMPRESSION_DEFLATE_DISK :
 		     erofs_sb_is_microlzma(EROFS_SB(sb)) ?
 		     Z_EROFS_COMPRESSION_MICROLZMA_DISK :
 		     Z_EROFS_COMPRESSION_ZSTD_DISK) ||
-		    h->h_reserved1 || h->h_idata_size || h->h_clusterbits ||
-		    (vi->datalayout == EROFS_INODE_FLAT_COMPRESSION_LEGACY ?
-		     vi->z_advise != Z_EROFS_ADVISE_BIG_PCLUSTER_1 :
-		     vi->z_advise != (Z_EROFS_ADVISE_COMPACTED_2B |
+		    (!fragment_tail && (h->h_reserved1 || h->h_idata_size)) ||
+		    h->h_clusterbits ||
+		    (full ? advise != Z_EROFS_ADVISE_BIG_PCLUSTER_1 :
+		     advise != (Z_EROFS_ADVISE_COMPACTED_2B |
 				      Z_EROFS_ADVISE_BIG_PCLUSTER_1 |
 				      Z_EROFS_ADVISE_BIG_PCLUSTER_2))) {
 			err = -EOPNOTSUPP;
@@ -119,9 +176,12 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 		vi->z_logical_clusterbits = LOG_BLOCK_SIZE + (h->h_clusterbits & 7);
 		if ((erofs_sb_has_big_pcluster(EROFS_SB(sb)) ||
 		     erofs_sb_has_ztailpacking(EROFS_SB(sb))) &&
-		    (h->h_reserved1 || h->h_algorithmtype || h->h_clusterbits ||
+		    ((!fragment_tail && h->h_reserved1) ||
+		     h->h_algorithmtype || h->h_clusterbits ||
 		     (vi->z_advise & ~(Z_EROFS_ADVISE_COMPACTED_2B |
 			Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2 |
+			Z_EROFS_ADVISE_INTERLACED_PCLUSTER |
+			Z_EROFS_ADVISE_FRAGMENT_PCLUSTER |
 			(erofs_sb_has_ztailpacking(EROFS_SB(sb)) ?
 			 Z_EROFS_ADVISE_INLINE_PCLUSTER : 0))))) {
 			err = -EOPNOTSUPP;
@@ -154,14 +214,15 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 		/* Copy the declared span before releasing the metadata mapping. */
 		vi->z_idata_size = le16_to_cpu(h->h_idata_size);
 	} else if ((erofs_sb_has_big_pcluster(EROFS_SB(sb)) ||
-		    erofs_sb_has_ztailpacking(EROFS_SB(sb))) && h->h_idata_size) {
+		    erofs_sb_has_ztailpacking(EROFS_SB(sb))) &&
+		   !fragment_tail && h->h_idata_size) {
 		err = -EOPNOTSUPP;
 	}
 unmap_done:
 	kunmap_atomic(kaddr);
 	unlock_page(page);
 	put_page(page);
-	if (!err && vi->z_idata_size) {
+	if (!err && (vi->z_idata_size || fragment_tail)) {
 		struct erofs_map_blocks tail = { .m_la = inode->i_size - 1 };
 
 		err = z_erofs_do_map_blocks(inode, &tail, 0, true);
@@ -186,6 +247,7 @@ struct z_erofs_maprecorder {
 	unsigned long lcn;
 	/* compression extent information gathered */
 	u8  type;
+	bool partialref;
 	u16 clusterofs;
 	u16 delta[2];
 	erofs_blk_t pblk, compressedlcs;
@@ -270,6 +332,8 @@ static int legacy_load_cluster_from_disk(struct z_erofs_maprecorder *m,
 		if (m->clusterofs >= (1U << vi->z_logical_clusterbits))
 			return -EFSCORRUPTED;
 		m->pblk = le32_to_cpu(di->di_u.blkaddr);
+		m->partialref = erofs_sb_has_fragments(EROFS_I_SB(inode)) &&
+				(advise & Z_EROFS_VLE_DI_PARTIAL_REF);
 		break;
 	default:
 		DBG_BUGON(1);
@@ -534,6 +598,12 @@ static int z_erofs_get_extent_compressedlen(struct z_erofs_maprecorder *m,
 	if (m->compressedlcs)
 		goto out;
 
+	/* an extent head in the last lcluster spans a single block */
+	if ((erofs_off_t)lcn << lclusterbits >= m->inode->i_size) {
+		m->compressedlcs = 1;
+		goto out;
+	}
+
 	err = z_erofs_load_cluster_from_disk(m, lcn);
 	if (err)
 		return err;
@@ -628,6 +698,17 @@ static int z_erofs_do_map_blocks(struct inode *inode,
 		err = z_erofs_fill_inode_lazy(inode);
 		if (err)
 			goto out;
+
+		/* a tail extent starting at lcluster 0 is the whole file */
+		if (vi->z_advise & Z_EROFS_ADVISE_FRAGMENT_PCLUSTER &&
+		    !vi->z_tailextent_headlcn) {
+			map->m_la = 0;
+			map->m_llen = inode->i_size;
+			map->m_pa = 0;
+			map->m_plen = 0;
+			map->m_flags = EROFS_MAP_FRAGMENT;
+			goto out;
+		}
 	}
 
 	lclusterbits = vi->z_logical_clusterbits;
@@ -681,6 +762,10 @@ static int z_erofs_do_map_blocks(struct inode *inode,
 		goto unmap_out;
 	}
 
+	/* the decoded data goes on past this reference */
+	if (m.partialref)
+		map->m_flags &= ~EROFS_MAP_FULL_MAPPED;
+
 	/* The resolved extent head, including lookback, owns the codec. */
 #ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
 	if (erofs_mixed_config(inode->i_sb)) {
@@ -698,6 +783,12 @@ static int z_erofs_do_map_blocks(struct inode *inode,
 				!!(map->m_flags & EROFS_MAP_ZIPPED),
 				vi->z_algorithmtype[0]);
 
+	if (findtail && vi->z_advise & Z_EROFS_ADVISE_FRAGMENT_PCLUSTER) {
+		vi->z_tailextent_headlcn = m.lcn;
+		if (vi->datalayout == EROFS_INODE_FLAT_COMPRESSION_LEGACY)
+			vi->z_fragmentoff |= (u64)m.pblk << 32;
+		goto unmap_out;
+	}
 	if (findtail) {
 		u64 devicebytes = blknr_to_addr(EROFS_I_SB(inode)->blocks);
 
@@ -721,6 +812,17 @@ static int z_erofs_do_map_blocks(struct inode *inode,
 			EROFS_MAP_FULL_MAPPED;
 		goto unmap_out;
 	}
+	if (vi->z_advise & Z_EROFS_ADVISE_FRAGMENT_PCLUSTER &&
+	    m.lcn == vi->z_tailextent_headlcn) {
+		map->m_llen = inode->i_size - map->m_la;
+		map->m_pa = 0;
+		map->m_plen = 0;
+		map->m_flags = EROFS_MAP_FRAGMENT;
+		goto unmap_out;
+	}
+	if (vi->z_advise & Z_EROFS_ADVISE_INTERLACED_PCLUSTER &&
+	    !(map->m_flags & EROFS_MAP_ZIPPED))
+		map->m_algorithmformat = Z_EROFS_COMPRESSION_INTERLACED;
 	/* A physical extent must not decode over the logical end of file. */
 	if (end > inode->i_size)
 		end = inode->i_size;
@@ -729,6 +831,9 @@ static int z_erofs_do_map_blocks(struct inode *inode,
 	map->m_flags |= EROFS_MAP_MAPPED;
 
 	err = z_erofs_get_extent_compressedlen(&m, initial_lcn);
+	if (!err && !(map->m_flags & EROFS_MAP_ZIPPED) &&
+	    map->m_llen > map->m_plen)
+		err = -EFSCORRUPTED;
 unmap_out:
 	if (m.kaddr)
 		kunmap_atomic(m.kaddr);

@@ -56,8 +56,10 @@ int z_erofs_load_lz4_config(struct super_block *sb,
 		}
 		/* The larger profile is qualified only without other format bits. */
 		if (sbi->lz4.max_pclusterblks > EROFS_LZ4_64K_PCLUSTER_BLOCKS &&
-		    sbi->feature_incompat != (EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
-					     EROFS_FEATURE_INCOMPAT_LZ4_0PADDING))
+		    (sbi->feature_incompat &
+		     ~EROFS_FEATURE_INCOMPAT_FRAGMENTS) !=
+				(EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+				 EROFS_FEATURE_INCOMPAT_LZ4_0PADDING))
 			return -EOPNOTSUPP;
 	} else {
 		distance = le16_to_cpu(dsb->u1.lz4_max_distance);
@@ -395,6 +397,11 @@ static int z_erofs_shifted_transform(const struct z_erofs_decompress_req *rq,
 	const unsigned int righthalf = min_t(unsigned int, rq->outputsize,
 					     PAGE_SIZE - rq->pageofs_out);
 	const unsigned int lefthalf = rq->outputsize - righthalf;
+	/* interlaced blocks store each byte at its logical block offset */
+	const unsigned int pageofs_in =
+		rq->alg == Z_EROFS_COMPRESSION_INTERLACED ?
+		rq->pageofs_out : rq->pageofs_in;
+	const unsigned int leftofs = (pageofs_in + righthalf) & ~PAGE_MASK;
 	unsigned char *src, *dst;
 
 	if (rq->outputsize > PAGE_SIZE || nrpages_out > 2) {
@@ -410,16 +417,16 @@ static int z_erofs_shifted_transform(const struct z_erofs_decompress_req *rq,
 	src = kmap_atomic(*rq->in);
 	if (rq->out[0]) {
 		dst = kmap_atomic(rq->out[0]);
-		memcpy(dst + rq->pageofs_out, src + rq->pageofs_in, righthalf);
+		memcpy(dst + rq->pageofs_out, src + pageofs_in, righthalf);
 		kunmap_atomic(dst);
 	}
 
 	if (nrpages_out == 2 && rq->out[1]) {
 		if (rq->out[1] == *rq->in) {
-			memmove(src, src + righthalf, lefthalf);
+			memmove(src, src + leftofs, lefthalf);
 		} else {
 			dst = kmap_atomic(rq->out[1]);
-			memcpy(dst, src + rq->pageofs_in + righthalf, lefthalf);
+			memcpy(dst, src + leftofs, lefthalf);
 			kunmap_atomic(dst);
 		}
 	}
@@ -495,7 +502,8 @@ int z_erofs_decompress(struct z_erofs_decompress_req *rq,
 	    (rq->alg != Z_EROFS_COMPRESSION_LZ4 || rq->inplace_io ||
 	     !erofs_lz4_multiblock_supported(EROFS_SB(rq->sb), rq->inputsize)))
 		return -EOPNOTSUPP;
-	if (rq->alg == Z_EROFS_COMPRESSION_SHIFTED)
+	if (rq->alg == Z_EROFS_COMPRESSION_SHIFTED ||
+	    rq->alg == Z_EROFS_COMPRESSION_INTERLACED)
 		return z_erofs_shifted_transform(rq, pagepool);
 #ifdef CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE
 	if (rq->alg == Z_EROFS_COMPRESSION_DEFLATE_RUNTIME)

@@ -98,6 +98,9 @@ int dquot_set_dqblk(struct super_block *sb, struct kqid id,
 int __dquot_transfer(struct inode *inode, struct dquot **transfer_to);
 int dquot_transfer(struct inode *inode, struct iattr *iattr);
 int dquot_transfer_checked(struct inode *inode, struct iattr *iattr);
+int dquot_transfer_get_checked(struct inode *inode, struct iattr *iattr,
+			       struct dquot **transfer_to);
+int dquot_writeback_exclusive(struct super_block *sb);
 
 static inline struct mem_dqinfo *sb_dqinfo(struct super_block *sb, int type)
 {

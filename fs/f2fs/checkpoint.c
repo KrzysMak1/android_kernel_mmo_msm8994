@@ -1015,11 +1015,25 @@ retry_flush_dents:
 	}
 
 	/*
-	 * POR: we should ensure that there are no dirty node pages
-	 * until finishing nat/sit flush. inode->i_blocks can be updated.
+	 * Blocks are charged under f2fs_lock_op() or, when preallocating for a
+	 * buffered write, under node_change alone.  Exclude both from before
+	 * the quota files are written until the node blocks are.
 	 */
 	down_write(&sbi->node_change);
 
+	/* bring hidden quota files up to the counts of this checkpoint */
+	if (f2fs_quota_flush_for_cp(sbi)) {
+		up_write(&sbi->node_change);
+		f2fs_unlock_all(sbi);
+		f2fs_quota_wait_for_cp(sbi);
+		cond_resched();
+		goto retry_flush_dents;
+	}
+
+	/*
+	 * POR: we should ensure that there are no dirty node pages
+	 * until finishing nat/sit flush. inode->i_blocks can be updated.
+	 */
 	if (get_pages(sbi, F2FS_DIRTY_IMETA)) {
 		up_write(&sbi->node_change);
 		f2fs_unlock_all(sbi);
@@ -1110,6 +1124,24 @@ static void update_ckpt_flags(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 
 	if (is_sbi_flag_set(sbi, SBI_NEED_FSCK))
 		__set_ckpt_flags(ckpt, CP_FSCK_FLAG);
+
+#ifdef CONFIG_QUOTA
+	/* fsck.f2fs rebuilds the quota files when it sees this */
+	if (f2fs_sb_has_quota_ino(sbi->sb)) {
+		if (is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR))
+			__set_ckpt_flags(ckpt, CP_QUOTA_NEED_FSCK_FLAG);
+		else
+			__clear_ckpt_flags(ckpt, CP_QUOTA_NEED_FSCK_FLAG);
+	}
+#else
+	/*
+	 * This kernel does not keep the quota files up to date.  It may still
+	 * write such a volume (e.g. a recovery system), so say that fsck has
+	 * to rebuild them.
+	 */
+	if (f2fs_sb_has_quota_ino(sbi->sb))
+		__set_ckpt_flags(ckpt, CP_QUOTA_NEED_FSCK_FLAG);
+#endif
 
 	/* set this flag to activate crc|cp_ver for recovery */
 	__set_ckpt_flags(ckpt, CP_CRC_RECOVERY_FLAG);

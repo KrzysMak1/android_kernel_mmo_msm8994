@@ -143,15 +143,22 @@ static int f2fs_xattr_advise_set(struct dentry *dentry, const char *name,
 		const void *value, size_t size, int flags, int type)
 {
 	struct inode *inode = d_inode(dentry);
+	unsigned char old_advise = F2FS_I(inode)->i_advise;
+	unsigned char new_advise;
 
 	if (strcmp(name, "") != 0)
 		return -EINVAL;
 	if (!inode_owner_or_capable(inode))
 		return -EPERM;
-	if (value == NULL)
+	if (value == NULL || size == 0)
 		return -EINVAL;
 
-	F2FS_I(inode)->i_advise |= *(char *)value;
+	new_advise = *(unsigned char *)value;
+	if (new_advise & ~FADVISE_MODIFIABLE_BITS)
+		return -EINVAL;
+
+	new_advise |= old_advise & ~FADVISE_MODIFIABLE_BITS;
+	F2FS_I(inode)->i_advise = new_advise;
 	f2fs_mark_inode_dirty_sync(inode, true);
 	return 0;
 }
@@ -466,6 +473,8 @@ static inline int write_all_xattrs(struct inode *inode, __u32 hsize,
 			}
 			inline_addr = inline_xattr_addr(page);
 			f2fs_wait_on_page_writeback(page, NODE, true);
+			/* or the change is lost if the clean page is dropped */
+			set_page_dirty(page);
 		}
 		memcpy(inline_addr, txattr_addr, inline_size);
 		f2fs_put_page(page, 1);
@@ -722,6 +731,11 @@ int f2fs_setxattr(struct inode *inode, int index, const char *name,
 	if (ipage)
 		return __f2fs_setxattr(inode, index, name, value,
 						size, ipage, flags);
+
+	/* a new xattr block is charged to the owner */
+	err = f2fs_initialize_dquot(inode);
+	if (err)
+		return err;
 	f2fs_balance_fs(sbi, true);
 
 	f2fs_lock_op(sbi);

@@ -363,7 +363,9 @@ static void preload_compressed_pages(struct z_erofs_collector *clt,
 	struct page **pages;
 	pgoff_t index;
 
-	if (pcl->metadata_input || clt->mode < COLLECT_PRIMARY_FOLLOWED)
+	/* managed pages keep a pointer to a registered pcluster */
+	if (pcl->metadata_input || pcl->unshared ||
+	    clt->mode < COLLECT_PRIMARY_FOLLOWED)
 		return;
 
 	pages = pcl->compressed_pages;
@@ -722,13 +724,20 @@ static int z_erofs_register_collection(struct z_erofs_collector *clt,
 	cl->pageofs = map->m_la & ~PAGE_MASK;
 
 	/*
+	 * Deduplicated references to one physical cluster differ in logical
+	 * offset and length, so they cannot share a collection.
+	 */
+	pcl->unshared = erofs_sb_has_fragments(EROFS_I_SB(inode));
+
+	/*
 	 * lock all primary followed works before visible to others
 	 * and mutex_trylock *never* fails for a new pcluster.
 	 */
 	mutex_init(&cl->lock);
 	DBG_BUGON(!mutex_trylock(&cl->lock));
 
-	err = erofs_register_workgroup(inode->i_sb, &pcl->obj);
+	err = pcl->unshared ? 0 :
+		erofs_register_workgroup(inode->i_sb, &pcl->obj);
 	if (err) {
 		mutex_unlock(&cl->lock);
 #ifdef CONFIG_EROFS_FS_LEGACY_DONTALLOC
@@ -817,7 +826,8 @@ static int z_erofs_collector_begin(struct z_erofs_collector *clt,
 	}
 
 repeat:
-	ret = z_erofs_lookup_collection(clt, inode, map);
+	ret = erofs_sb_has_fragments(EROFS_I_SB(inode)) ? -ENOENT :
+		z_erofs_lookup_collection(clt, inode, map);
 	if (ret == -ENOENT) {
 		ret = z_erofs_register_collection(clt, inode, map);
 
@@ -1006,6 +1016,9 @@ static int z_erofs_legacy_map_index(struct inode *inode,
 			map->m_plen == PAGE_SIZE, map->m_plen == 2 * PAGE_SIZE);
 	}
 	return z_erofs_map_index_contract(inode, map, page, pos, index,
+		map->m_algorithmformat == Z_EROFS_COMPRESSION_INTERLACED &&
+		!(map->m_flags & EROFS_MAP_ZIPPED) ?
+		Z_EROFS_COMPRESSION_INTERLACED :
 		z_erofs_pure_runtime_format(sbi,
 			!!(map->m_flags & EROFS_MAP_ZIPPED),
 			Z_EROFS_COMPRESSION_LZ4),
@@ -1065,6 +1078,72 @@ static int z_erofs_mapped_index(struct inode *inode,
 	return z_erofs_legacy_map_index(inode, map, page, pos, index);
 }
 
+/*
+ * Packed pages share physical clusters, and every cache miss reads and decodes
+ * a whole cluster.  Fill a window at once instead of a page at a time.
+ */
+#define Z_EROFS_FRAGMENT_RA_PAGES	32
+
+static void z_erofs_fragment_readahead(struct address_space *mapping,
+				       pgoff_t index)
+{
+	struct file_ra_state ra = {};
+	struct page *page = find_get_page(mapping, index);
+
+	if (page) {
+		put_page(page);
+		return;
+	}
+	file_ra_state_init(&ra, mapping);
+	page_cache_sync_readahead(mapping, &ra, NULL,
+			round_down(index, Z_EROFS_FRAGMENT_RA_PAGES),
+			Z_EROFS_FRAGMENT_RA_PAGES);
+}
+
+/*
+ * Copy part of a tail or whole-file fragment out of the packed inode's page
+ * cache.  The packed inode has no fragments, so this recurses only once.
+ */
+static int z_erofs_read_fragment(struct inode *inode, struct page *page,
+				 unsigned int cur, unsigned int end, u64 pos)
+{
+	struct inode *const packed = EROFS_I_SB(inode)->packed_inode;
+	struct address_space *mapping;
+	u64 size;
+
+	if (!packed)
+		return -EFSCORRUPTED;
+	size = i_size_read(packed);
+	if (pos > size || end - cur > size - pos)
+		return -EFSCORRUPTED;
+	mapping = packed->i_mapping;
+
+	while (cur < end) {
+		const unsigned int ofs = pos & ~PAGE_MASK;
+		const unsigned int len = min_t(unsigned int, end - cur,
+					       PAGE_SIZE - ofs);
+		struct page *src;
+		char *from, *to;
+
+		z_erofs_fragment_readahead(mapping, pos >> PAGE_SHIFT);
+		src = read_cache_page_gfp(mapping, pos >> PAGE_SHIFT,
+				mapping_gfp_mask(mapping) & ~__GFP_FS);
+		if (IS_ERR(src))
+			return PTR_ERR(src);
+
+		from = kmap_atomic(src);
+		to = kmap_atomic(page);
+		memcpy(to + cur, from + ofs, len);
+		kunmap_atomic(to);
+		kunmap_atomic(from);
+		put_page(src);
+		cur += len;
+		pos += len;
+	}
+	flush_dcache_page(page);
+	return 0;
+}
+
 static int z_erofs_do_read_page(struct z_erofs_decompress_frontend *fe,
 				struct page *page, struct list_head *pagepool)
 {
@@ -1082,6 +1161,12 @@ static int z_erofs_do_read_page(struct z_erofs_decompress_frontend *fe,
 
 	/* register locked file pages as online pages in pack */
 	z_erofs_onlinepage_init(page);
+	/*
+	 * A retry must not inherit an earlier failure: read_cache_page(), used
+	 * for the packed inode, leaves PG_error set and the page would then
+	 * never become uptodate again.
+	 */
+	ClearPageError(page);
 
 	spiltted = 0;
 	end = PAGE_SIZE;
@@ -1112,8 +1197,11 @@ repeat:
 	map->m_la = offset + cur;
 	map->m_llen = 0;
 	err = z_erofs_map_blocks_iter(inode, map, 0);
-	if (err)
+	if (err) {
+		/* the next page must not reuse a half resolved extent */
+		map->m_llen = 0;
 		goto err_out;
+	}
 
 restart_now:
 	if (!(map->m_flags & EROFS_MAP_MAPPED))
@@ -1156,6 +1244,17 @@ hitted:
 	tight &= (clt->mode >= COLLECT_PRIMARY_FOLLOWED);
 
 	cur = end - min_t(unsigned int, offset + end - map->m_la, end);
+	if (map->m_flags & EROFS_MAP_FRAGMENT) {
+		err = z_erofs_read_fragment(inode, page, cur, end,
+				EROFS_I(inode)->z_fragmentoff +
+				(offset + cur - map->m_la));
+		if (err)
+			goto err_out;
+		/* like the EOF zeroes below, these bytes are final already */
+		eof_zeroed = true;
+		tight = false;
+		goto next_part;
+	}
 	if (!(map->m_flags & EROFS_MAP_MAPPED)) {
 		zero_user_segment(page, cur, end);
 		/* A physical input/pagevec must not overwrite those EOF bytes. */
@@ -1546,6 +1645,8 @@ out:
 		/* Only this closed-chain owner held the metadata page and pcluster. */
 		put_page(compressed_pages[0]);
 		compressed_pages[0] = NULL;
+		z_erofs_free_pcluster(pcl);
+	} else if (pcl->unshared) {
 		z_erofs_free_pcluster(pcl);
 	} else {
 		z_erofs_collection_put(cl);
@@ -2011,7 +2112,8 @@ static int z_erofs_readpages(struct file *filp, struct address_space *mapping,
 		head = (void *)page_private(page);
 
 		err = z_erofs_do_read_page(&f, page, &pagepool);
-		if (err)
+		/* no memory for speculative reads: the reader retries by itself */
+		if (err && err != -ENOMEM)
 			erofs_err(inode->i_sb,
 				  "readahead error at page %lu @ nid %llu",
 				  page->index, EROFS_I(inode)->nid);

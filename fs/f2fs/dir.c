@@ -791,8 +791,11 @@ int f2fs_fill_dentries(struct file *file, void *dirent, filldir_t filldir,
 	unsigned char d_type;
 	struct f2fs_dir_entry *de = NULL;
 	struct fscrypt_str de_name = FSTR_INIT(NULL, 0);
-	int over;
+	struct f2fs_sb_info *sbi = F2FS_I_SB(d->inode);
+	struct blk_plug plug;
+	int err = 0;
 
+	blk_start_plug(&plug);
 	while (bit_pos < d->max) {
 		d_type = DT_UNKNOWN;
 		bit_pos = find_next_bit_le(d->bitmap, d->max, bit_pos);
@@ -813,29 +816,33 @@ int f2fs_fill_dentries(struct file *file, void *dirent, filldir_t filldir,
 
 		if (f2fs_encrypted_inode(d->inode)) {
 			int save_len = fstr->len;
-			int err;
 
 			err = fscrypt_fname_disk_to_usr(d->inode,
 						(u32)de->hash_code, 0,
 						&de_name, fstr);
 			if (err)
-				return err;
+				goto out;
 
 			de_name = *fstr;
 			fstr->len = save_len;
 		}
 
-		over = filldir(dirent, de_name.name, de_name.len,
+		if (filldir(dirent, de_name.name, de_name.len,
 					(n * d->max) + bit_pos,
-					le32_to_cpu(de->ino), d_type);
-		if (over) {
+					le32_to_cpu(de->ino), d_type)) {
 			file->f_pos += bit_pos - start_bit_pos;
-			return 1;
+			err = 1;
+			goto out;
 		}
+
+		/* the caller usually stats every entry next */
+		ra_node_page(sbi, le32_to_cpu(de->ino));
 
 		bit_pos += GET_DENTRY_SLOTS(le16_to_cpu(de->name_len));
 	}
-	return 0;
+out:
+	blk_finish_plug(&plug);
+	return err;
 }
 
 static int f2fs_readdir(struct file *file, void *dirent, filldir_t filldir)

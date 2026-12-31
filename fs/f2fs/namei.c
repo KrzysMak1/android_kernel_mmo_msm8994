@@ -63,15 +63,15 @@ static struct inode *f2fs_new_inode(struct inode *dir, umode_t mode)
 	if (err)
 		goto fail_drop;
 
-	err = dquot_alloc_inode(inode);
-	if (err)
-		goto fail_drop;
-
 	/* If the directory encrypted, then we should encrypt the inode. */
 	if (f2fs_encrypted_inode(dir) && f2fs_may_encrypt(inode))
 		f2fs_set_encrypted_inode(inode);
 
 	set_inode_flag(inode, FI_NEW_INODE);
+
+	F2FS_I(inode)->i_extra_isize = f2fs_sb_has_extra_attr(sbi->sb) ?
+					F2FS_TOTAL_EXTRA_ATTR_SIZE : 0;
+	F2FS_I(inode)->i_crtime = inode->i_mtime;
 
 	if (test_opt(sbi, INLINE_XATTR))
 		set_inode_flag(inode, FI_INLINE_XATTR);
@@ -106,6 +106,20 @@ fail_drop:
 	unlock_new_inode(inode);
 	iput(inode);
 	return ERR_PTR(err);
+}
+
+/*
+ * Give up a new inode which could not be charged to its owner.  Nothing was
+ * written for it yet.  Call without f2fs_lock_op().
+ */
+static void f2fs_drop_uncharged_inode(struct inode *inode)
+{
+	dquot_drop(inode);
+	inode->i_flags |= S_NOQUOTA;
+	set_inode_flag(inode, FI_FREE_NID);
+	clear_nlink(inode);
+	unlock_new_inode(inode);
+	iput(inode);
 }
 
 static int is_multimedia_file(const unsigned char *s, const char *sub)
@@ -174,6 +188,9 @@ static int f2fs_create(struct inode *dir, struct dentry *dentry, umode_t mode,
 	ino = inode->i_ino;
 
 	f2fs_lock_op(sbi);
+	err = dquot_alloc_inode(inode);
+	if (err)
+		goto out_uncharged;
 	err = f2fs_add_link(dentry, inode);
 	if (err)
 		goto out;
@@ -192,6 +209,10 @@ static int f2fs_create(struct inode *dir, struct dentry *dentry, umode_t mode,
 out:
 	handle_failed_inode(inode);
 	return err;
+out_uncharged:
+	f2fs_unlock_op(sbi);
+	f2fs_drop_uncharged_inode(inode);
+	return err;
 }
 
 static int f2fs_link(struct dentry *old_dentry, struct inode *dir,
@@ -203,7 +224,7 @@ static int f2fs_link(struct dentry *old_dentry, struct inode *dir,
 
 	if (f2fs_encrypted_inode(dir) &&
 			!fscrypt_has_permitted_context(dir, inode))
-		return -EPERM;
+		return -EXDEV;
 
 	err = f2fs_initialize_dquot(dir);
 	if (err)
@@ -474,6 +495,9 @@ static int f2fs_symlink(struct inode *dir, struct dentry *dentry,
 	inode->i_mapping->a_ops = &f2fs_dblock_aops;
 
 	f2fs_lock_op(sbi);
+	err = dquot_alloc_inode(inode);
+	if (err)
+		goto out_uncharged;
 	err = f2fs_add_link(dentry, inode);
 	if (err)
 		goto out;
@@ -541,6 +565,10 @@ err_out:
 out:
 	handle_failed_inode(inode);
 	return err;
+out_uncharged:
+	f2fs_unlock_op(sbi);
+	f2fs_drop_uncharged_inode(inode);
+	return err;
 }
 
 static int f2fs_mkdir(struct inode *dir, struct dentry *dentry, umode_t mode)
@@ -564,6 +592,13 @@ static int f2fs_mkdir(struct inode *dir, struct dentry *dentry, umode_t mode)
 
 	set_inode_flag(inode, FI_INC_LINK);
 	f2fs_lock_op(sbi);
+	err = dquot_alloc_inode(inode);
+	if (err) {
+		f2fs_unlock_op(sbi);
+		clear_inode_flag(inode, FI_INC_LINK);
+		f2fs_drop_uncharged_inode(inode);
+		return err;
+	}
 	err = f2fs_add_link(dentry, inode);
 	if (err)
 		goto out_fail;
@@ -616,6 +651,12 @@ static int f2fs_mknod(struct inode *dir, struct dentry *dentry,
 	inode->i_op = &f2fs_special_inode_operations;
 
 	f2fs_lock_op(sbi);
+	err = dquot_alloc_inode(inode);
+	if (err) {
+		f2fs_unlock_op(sbi);
+		f2fs_drop_uncharged_inode(inode);
+		return err;
+	}
 	err = f2fs_add_link(dentry, inode);
 	if (err)
 		goto out;
@@ -660,6 +701,9 @@ static int __f2fs_tmpfile(struct inode *dir, struct dentry *dentry,
 	}
 
 	f2fs_lock_op(sbi);
+	err = dquot_alloc_inode(inode);
+	if (err)
+		goto out_uncharged;
 	err = acquire_orphan_inode(sbi);
 	if (err)
 		goto out;
@@ -692,6 +736,10 @@ release_out:
 	release_orphan_inode(sbi);
 out:
 	handle_failed_inode(inode);
+	return err;
+out_uncharged:
+	f2fs_unlock_op(sbi);
+	f2fs_drop_uncharged_inode(inode);
 	return err;
 }
 
@@ -734,7 +782,7 @@ static int f2fs_rename(struct inode *old_dir, struct dentry *old_dentry,
 
 	if ((old_dir != new_dir) && f2fs_encrypted_inode(new_dir) &&
 			!fscrypt_has_permitted_context(new_dir, old_inode)) {
-		err = -EPERM;
+		err = -EXDEV;
 		goto out;
 	}
 
@@ -909,7 +957,7 @@ static int f2fs_cross_rename(struct inode *old_dir, struct dentry *old_dentry,
 			(old_dir != new_dir) &&
 			(!fscrypt_has_permitted_context(new_dir, old_inode) ||
 			 !fscrypt_has_permitted_context(old_dir, new_inode)))
-		return -EPERM;
+		return -EXDEV;
 
 	dquot_initialize(old_dir);
 
