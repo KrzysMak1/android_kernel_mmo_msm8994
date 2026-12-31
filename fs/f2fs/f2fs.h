@@ -1844,9 +1844,17 @@ static inline bool IS_INODE(struct page *page)
 	return RAW_IS_INODE(p);
 }
 
+static inline unsigned int offset_in_addr(const struct f2fs_inode *ri)
+{
+	/* Legacy layout only; no extra inode attributes are decoded. */
+	(void)ri;
+	return 0;
+}
+
 static inline __le32 *blkaddr_in_node(struct f2fs_node *node)
 {
-	return RAW_IS_INODE(node) ? node->i.i_addr : node->dn.addr;
+	return RAW_IS_INODE(node) ?
+		node->i.i_addr + offset_in_addr(&node->i) : node->dn.addr;
 }
 
 static inline block_t datablock_addr(struct page *node_page,
@@ -2089,11 +2097,20 @@ static inline int f2fs_has_inline_xattr(struct inode *inode)
 	return is_inode_flag_set(inode, FI_INLINE_XATTR);
 }
 
+static inline unsigned int get_extra_isize(const struct inode *inode)
+{
+	/* Legacy layout only; no extra inode geometry is enabled. */
+	(void)inode;
+	return 0;
+}
+
 static inline unsigned int addrs_per_inode(struct inode *inode)
 {
+	unsigned int addrs = DEF_ADDRS_PER_INODE - get_extra_isize(inode);
+
 	if (f2fs_has_inline_xattr(inode))
-		return DEF_ADDRS_PER_INODE - F2FS_INLINE_XATTR_ADDRS;
-	return DEF_ADDRS_PER_INODE;
+		return addrs - F2FS_INLINE_XATTR_ADDRS;
+	return addrs;
 }
 
 static inline void *inline_xattr_addr(struct page *page)
@@ -2154,9 +2171,7 @@ static inline bool f2fs_is_drop_cache(struct inode *inode)
 
 static inline size_t f2fs_max_inline_data(const struct inode *inode)
 {
-	/* Legacy layout only; no extra inode geometry is enabled. */
-	(void)inode;
-	return MAX_INLINE_DATA;
+	return MAX_INLINE_DATA - get_extra_isize(inode) * sizeof(__le32);
 }
 
 static inline size_t f2fs_inline_dentry_count(const struct inode *owner)
@@ -2199,9 +2214,7 @@ static inline void *inline_data_addr(struct inode *inode, struct page *page)
 {
 	struct f2fs_inode *ri = F2FS_INODE(page);
 
-	/* Legacy layout only; extra attributes are not supported here yet. */
-	(void)inode;
-	return (void *)&(ri->i_addr[1]);
+	return (void *)&(ri->i_addr[1 + get_extra_isize(inode)]);
 }
 
 static inline int f2fs_has_inline_dentry(struct inode *inode)
