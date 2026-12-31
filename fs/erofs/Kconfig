@@ -222,7 +222,6 @@ config EROFS_FS_LEGACY_DELAYED_CACHE
 
 config EROFS_FS_ZIP_DEFLATE_WORKSPACE
 	bool "EROFS optional private DEFLATE worker workspace"
-	depends on n
 	depends on EROFS_FS_ZIP
 	select ZLIB_INFLATE
 	default n
@@ -246,9 +245,9 @@ config EROFS_FS_ZIP_DEFLATE_SINGLE
 
 config EROFS_FS_ZIP_MICROLZMA_WORKSPACE
 	bool "EROFS optional private MicroLZMA worker workspace"
-	depends on n
 	depends on EROFS_FS_ZIP
 	select XZ_DEC
+	select XZ_DEC_MICROLZMA
 	default n
 	help
 	  Prepare up to two MicroLZMA decoder contexts, each with the fixed
@@ -293,6 +292,7 @@ config EROFS_FS_ZIP_ZSTD_SINGLE
 
 config EROFS_FS_PURE_STREAM_8K_ADMISSION
 	bool "EROFS optional pure 8 KiB stream input mount profile"
+	depends on n
 	depends on EROFS_FS = y && EROFS_FS_ZIP && EROFS_FS_XATTR && EROFS_FS_SECURITY
 	depends on EROFS_FS_LZ4_8K_PCLUSTER && EROFS_FS_LEGACY_DONTALLOC && !EROFS_FS_DIO
 	depends on EROFS_FS_ZIP_DEFLATE_SINGLE || EROFS_FS_ZIP_MICROLZMA_SINGLE || EROFS_FS_ZIP_ZSTD_SINGLE
@@ -308,6 +308,7 @@ config EROFS_FS_PURE_STREAM_8K_ADMISSION
 
 config EROFS_FS_SINGLE_CODEC_XATTR_FILTER
 	bool "EROFS pure single-codec images with xattr name filter metadata"
+	depends on n
 	depends on EROFS_FS_XATTR && EROFS_FS_SECURITY
 	depends on EROFS_FS_ZIP_DEFLATE_SINGLE || EROFS_FS_ZIP_MICROLZMA_SINGLE || EROFS_FS_ZIP_ZSTD_SINGLE
 	default n
