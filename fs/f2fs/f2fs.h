@@ -471,16 +471,6 @@ static inline void make_dentry_ptr_block(struct inode *inode,
 	d->filename = t->filename;
 }
 
-static inline void make_dentry_ptr_inline(struct inode *inode,
-		struct f2fs_dentry_ptr *d, struct f2fs_inline_dentry *t)
-{
-	d->inode = inode;
-	d->max = NR_INLINE_DENTRY;
-	d->bitmap = &t->dentry_bitmap;
-	d->dentry = t->dentry;
-	d->filename = t->filename;
-}
-
 /*
  * XATTR_NODE_OFFSET stores xattrs to one node block per file keeping -1
  * as its node offset to distinguish from index node blocks.
@@ -2167,6 +2157,42 @@ static inline size_t f2fs_max_inline_data(const struct inode *inode)
 	/* Legacy layout only; no extra inode geometry is enabled. */
 	(void)inode;
 	return MAX_INLINE_DATA;
+}
+
+static inline size_t f2fs_inline_dentry_count(const struct inode *owner)
+{
+	return f2fs_max_inline_data(owner) * BITS_PER_BYTE /
+		((SIZE_OF_DIR_ENTRY + F2FS_SLOT_LEN) * BITS_PER_BYTE + 1);
+}
+
+static inline size_t f2fs_inline_bitmap_size(const struct inode *owner)
+{
+	return (f2fs_inline_dentry_count(owner) + BITS_PER_BYTE - 1) /
+		BITS_PER_BYTE;
+}
+
+static inline size_t f2fs_inline_reserved_size(const struct inode *owner)
+{
+	return f2fs_max_inline_data(owner) -
+		((SIZE_OF_DIR_ENTRY + F2FS_SLOT_LEN) *
+		f2fs_inline_dentry_count(owner) + f2fs_inline_bitmap_size(owner));
+}
+
+static inline void make_dentry_ptr_inline(struct inode *inode,
+		const struct inode *owner, struct f2fs_dentry_ptr *d, void *t)
+{
+	__u8 *base = t;
+	size_t count = f2fs_inline_dentry_count(owner);
+	size_t offset = f2fs_inline_bitmap_size(owner) +
+			f2fs_inline_reserved_size(owner);
+
+	/* Keep the existing inode value for directory-name handling. */
+	d->inode = inode;
+	d->max = count;
+	d->bitmap = base;
+	d->dentry = (struct f2fs_dir_entry *)(base + offset);
+	d->filename = (__u8 (*)[F2FS_SLOT_LEN])
+		(base + offset + SIZE_OF_DIR_ENTRY * count);
 }
 
 static inline void *inline_data_addr(struct inode *inode, struct page *page)
