@@ -2252,6 +2252,19 @@ MODULE_ALIAS_FS("f2fs");
 
 static int __init init_inodecache(void)
 {
+	/* Keep the accepted extra-attribute wire overlay layout-only. */
+	BUILD_BUG_ON(sizeof(struct f2fs_inode) != 4072);
+	BUILD_BUG_ON(sizeof(struct f2fs_node) != F2FS_BLKSIZE);
+	BUILD_BUG_ON(offsetof(struct f2fs_inode, i_addr) != 360);
+	BUILD_BUG_ON(offsetof(struct f2fs_inode, i_nid) != 4052);
+	BUILD_BUG_ON(offsetof(struct f2fs_inode, i_extra_isize) != 360);
+	BUILD_BUG_ON(offsetof(struct f2fs_inode, i_inline_xattr_size) != 362);
+	BUILD_BUG_ON(offsetof(struct f2fs_inode, i_projid) != 364);
+	BUILD_BUG_ON(offsetof(struct f2fs_inode, i_inode_checksum) != 368);
+	BUILD_BUG_ON(offsetof(struct f2fs_inode, i_crtime) != 372);
+	BUILD_BUG_ON(offsetof(struct f2fs_inode, i_crtime_nsec) != 380);
+	BUILD_BUG_ON(offsetof(struct f2fs_inode, i_extra_end) != 384);
+
 	f2fs_inode_cachep = f2fs_kmem_cache_create("f2fs_inode_cache",
 			sizeof(struct f2fs_inode_info));
 	if (!f2fs_inode_cachep)
