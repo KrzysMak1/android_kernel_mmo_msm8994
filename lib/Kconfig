@@ -198,6 +198,10 @@ config LZ4HC_COMPRESS
 config LZ4_DECOMPRESS
 	tristate
 
+# Built-in bounded filesystem provider, independent of the legacy LZ4 API.
+config LZ4_FS_BOUNDED
+	bool
+
 config XXHASH
 	tristate
 

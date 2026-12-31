@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (C) 2019 HUAWEI, Inc.
+ *             https://www.huawei.com/
+ */
+#include "deflate.h"
+#include "microlzma.h"
+#include "zstd_workspace.h"
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+#include "mixed_identity.h"
+#include "zdata.h"
+#endif
+#include <linux/module.h>
+#include <linux/lz4-bounded.h>
+
+#ifndef LZ4_DISTANCE_MAX	/* history window size */
+#define LZ4_DISTANCE_MAX 65535	/* set to maximum value by default */
+#endif
+
+#define LZ4_MAX_DISTANCE_PAGES	(DIV_ROUND_UP(LZ4_DISTANCE_MAX, PAGE_SIZE) + 1)
+#ifndef LZ4_DECOMPRESS_INPLACE_MARGIN
+#define LZ4_DECOMPRESS_INPLACE_MARGIN(srcsize)  (((srcsize) >> 8) + 32)
+#endif
+
+struct z_erofs_decompressor {
+	/*
+	 * if destpages have sparsed pages, fill them with bounce pages.
+	 * it also check whether destpages indicate continuous physical memory.
+	 */
+	int (*prepare_destpages)(struct z_erofs_decompress_req *rq,
+				 struct list_head *pagepool);
+	int (*decompress)(struct z_erofs_decompress_req *rq, u8 *out);
+	char *name;
+};
+
+int z_erofs_load_lz4_config(struct super_block *sb,
+			    struct erofs_super_block *dsb,
+			    struct z_erofs_lz4_cfgs *lz4, int size)
+{
+	struct erofs_sb_info *sbi = EROFS_SB(sb);
+	u16 distance;
+
+	if (lz4) {
+		if (size != sizeof(struct z_erofs_lz4_cfgs)) {
+			erofs_err(sb, "invalid lz4 cfgs, size=%u", size);
+			return -EINVAL;
+		}
+		distance = le16_to_cpu(lz4->max_distance);
+
+		sbi->lz4.max_pclusterblks = le16_to_cpu(lz4->max_pclusterblks);
+		if (!sbi->lz4.max_pclusterblks ||
+		    sbi->lz4.max_pclusterblks > EROFS_LZ4_MAX_PCLUSTER_BLOCKS) {
+			erofs_err(sb, "too large lz4 pclusterblks %u",
+				  sbi->lz4.max_pclusterblks);
+			return -EINVAL;
+		}
+		/* The larger profile is qualified only without other format bits. */
+		if (sbi->lz4.max_pclusterblks > EROFS_LZ4_64K_PCLUSTER_BLOCKS &&
+		    (sbi->feature_incompat &
+		     ~EROFS_FEATURE_INCOMPAT_FRAGMENTS) !=
+				(EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER |
+				 EROFS_FEATURE_INCOMPAT_LZ4_0PADDING))
+			return -EOPNOTSUPP;
+	} else {
+		distance = le16_to_cpu(dsb->u1.lz4_max_distance);
+		sbi->lz4.max_pclusterblks = 1;
+	}
+
+	sbi->lz4.max_distance_pages = distance ?
+					DIV_ROUND_UP(distance, PAGE_SIZE) + 1 :
+					LZ4_MAX_DISTANCE_PAGES;
+	/* Multi-block input has separate pages and never needs the copy buffer. */
+	return erofs_pcpubuf_growsize(1);
+}
+
+static int z_erofs_lz4_prepare_destpages(struct z_erofs_decompress_req *rq,
+					 struct list_head *pagepool)
+{
+	const unsigned int nr =
+		PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+	struct page *availables[LZ4_MAX_DISTANCE_PAGES] = { NULL };
+	unsigned long bounced[DIV_ROUND_UP(LZ4_MAX_DISTANCE_PAGES,
+					   BITS_PER_LONG)] = { 0 };
+	unsigned int lz4_max_distance_pages =
+				EROFS_SB(rq->sb)->lz4.max_distance_pages;
+	void *kaddr = NULL;
+	unsigned int i, j, top;
+
+	top = 0;
+	for (i = j = 0; i < nr; ++i, ++j) {
+		struct page *const page = rq->out[i];
+		struct page *victim;
+
+		if (j >= lz4_max_distance_pages)
+			j = 0;
+
+		/* 'valid' bounced can only be tested after a complete round */
+		if (test_bit(j, bounced)) {
+			DBG_BUGON(i < lz4_max_distance_pages);
+			DBG_BUGON(top >= lz4_max_distance_pages);
+			availables[top++] = rq->out[i - lz4_max_distance_pages];
+		}
+
+		if (page) {
+			__clear_bit(j, bounced);
+			if (kaddr) {
+				if (kaddr + PAGE_SIZE == page_address(page))
+					kaddr += PAGE_SIZE;
+				else
+					kaddr = NULL;
+			} else if (!i) {
+				kaddr = page_address(page);
+			}
+			continue;
+		}
+		kaddr = NULL;
+		__set_bit(j, bounced);
+
+		if (top) {
+			victim = availables[--top];
+			get_page(victim);
+		} else {
+			victim = erofs_allocpage(pagepool,
+						 GFP_KERNEL | __GFP_NOFAIL);
+			if (!victim)
+				return -ENOMEM;
+			set_page_private(victim, Z_EROFS_SHORTLIVED_PAGE);
+		}
+		rq->out[i] = victim;
+	}
+	return kaddr ? 1 : 0;
+}
+
+static void *z_erofs_handle_inplace_io(struct z_erofs_decompress_req *rq,
+			void *inpage, unsigned int *inputmargin, int *maptype,
+			bool support_0padding)
+{
+	unsigned int nrpages_in, nrpages_out;
+	unsigned int ofull, oend, inputsize, total, i, j;
+	struct page **in;
+	void *src, *tmp;
+
+	inputsize = rq->inputsize;
+	nrpages_in = PAGE_ALIGN(inputsize) >> PAGE_SHIFT;
+	oend = rq->pageofs_out + rq->outputsize;
+	ofull = PAGE_ALIGN(oend);
+	nrpages_out = ofull >> PAGE_SHIFT;
+
+	if (rq->inplace_io) {
+		if (rq->partial_decoding || !support_0padding ||
+		    ofull - oend < LZ4_DECOMPRESS_INPLACE_MARGIN(inputsize))
+			goto docopy;
+
+		for (i = 0; i < nrpages_in; ++i) {
+			DBG_BUGON(rq->in[i] == NULL);
+			for (j = 0; j < nrpages_out - nrpages_in + i; ++j)
+				if (rq->out[j] == rq->in[i])
+					goto docopy;
+		}
+	}
+
+	if (nrpages_in <= 1) {
+		*maptype = 0;
+		return inpage;
+	}
+	kunmap_atomic(inpage);
+	might_sleep();
+	src = erofs_vm_map_ram(rq->in, nrpages_in);
+	if (!src)
+		return ERR_PTR(-ENOMEM);
+	*maptype = 1;
+	return src;
+
+docopy:
+	/* Or copy compressed data which can be overlapped to per-CPU buffer */
+	in = rq->in;
+	src = erofs_get_pcpubuf(nrpages_in);
+	if (!src) {
+		DBG_BUGON(1);
+		kunmap_atomic(inpage);
+		return ERR_PTR(-EFAULT);
+	}
+
+	tmp = src;
+	total = rq->inputsize;
+	while (total) {
+		unsigned int page_copycnt =
+			min_t(unsigned int, total, PAGE_SIZE - *inputmargin);
+
+		if (!inpage)
+			inpage = kmap_atomic(*in);
+		memcpy(tmp, inpage + *inputmargin, page_copycnt);
+		kunmap_atomic(inpage);
+		inpage = NULL;
+		tmp += page_copycnt;
+		total -= page_copycnt;
+		++in;
+		*inputmargin = 0;
+	}
+	*maptype = 2;
+	return src;
+}
+
+static int z_erofs_lz4_decompress(struct z_erofs_decompress_req *rq, u8 *out)
+{
+	unsigned int inputmargin;
+	u8 *headpage, *src;
+	bool support_0padding;
+	int ret, maptype;
+
+	DBG_BUGON(*rq->in == NULL);
+	headpage = kmap_atomic(*rq->in);
+	inputmargin = 0;
+	support_0padding = false;
+
+	if (rq->metadata_input) {
+		unsigned int end = rq->pageofs_in + rq->inputsize;
+
+		inputmargin = rq->pageofs_in;
+		support_0padding = erofs_sb_has_lz4_0padding(EROFS_SB(rq->sb));
+		if (support_0padding)
+			while (inputmargin < end && !headpage[inputmargin])
+				++inputmargin;
+		if (inputmargin == end) {
+			kunmap_atomic(headpage);
+			return -EIO;
+		}
+		rq->inputsize = end - inputmargin;
+		/* Metadata never aliases output or needs the physical I/O mapper. */
+		src = headpage;
+		maptype = 0;
+		goto decode;
+	}
+
+	/* decompression inplace is only safe when 0padding is enabled */
+	if (erofs_sb_has_lz4_0padding(EROFS_SB(rq->sb))) {
+		support_0padding = true;
+
+		while (!headpage[inputmargin & ~PAGE_MASK])
+			if (!(++inputmargin & ~PAGE_MASK))
+				break;
+
+		/* The first physical block contains the start of the LZ4 stream. */
+		if (inputmargin >= PAGE_SIZE || inputmargin >= rq->inputsize) {
+			kunmap_atomic(headpage);
+			return -EIO;
+		}
+	}
+
+	rq->inputsize -= inputmargin;
+	src = z_erofs_handle_inplace_io(rq, headpage, &inputmargin, &maptype,
+					support_0padding);
+	if (IS_ERR(src))
+		return PTR_ERR(src);
+
+decode:
+	/* legacy format could compress extra data in a pcluster. */
+	if (rq->partial_decoding || !support_0padding)
+		ret = erofs_LZ4_decompress_safe_partial(src + inputmargin, out,
+				rq->inputsize, rq->outputsize, rq->outputsize);
+	else
+		ret = erofs_LZ4_decompress_safe(src + inputmargin, out,
+					  rq->inputsize, rq->outputsize);
+
+	if (ret != rq->outputsize) {
+		erofs_err(rq->sb, "failed to decompress %d in[%u, %u] out[%u]",
+			  ret, rq->inputsize, inputmargin, rq->outputsize);
+
+		print_hex_dump(KERN_DEBUG, "[ in]: ", DUMP_PREFIX_OFFSET,
+			       16, 1, src + inputmargin, rq->inputsize, true);
+		print_hex_dump(KERN_DEBUG, "[out]: ", DUMP_PREFIX_OFFSET,
+			       16, 1, out, rq->outputsize, true);
+
+		if (ret >= 0)
+			memset(out + ret, 0, rq->outputsize - ret);
+		ret = -EIO;
+	} else {
+		ret = 0;
+	}
+
+	if (maptype == 0) {
+		kunmap_atomic(src);
+	} else if (maptype == 1) {
+		vm_unmap_ram(src, PAGE_ALIGN(rq->inputsize) >> PAGE_SHIFT);
+	} else if (maptype == 2) {
+		erofs_put_pcpubuf(src);
+	} else {
+		DBG_BUGON(1);
+		return -EFAULT;
+	}
+	return ret;
+}
+
+static struct z_erofs_decompressor decompressors[] = {
+	[Z_EROFS_COMPRESSION_SHIFTED] = {
+		.name = "shifted"
+	},
+	[Z_EROFS_COMPRESSION_LZ4] = {
+		.prepare_destpages = z_erofs_lz4_prepare_destpages,
+		.decompress = z_erofs_lz4_decompress,
+		.name = "lz4"
+	},
+};
+
+static void copy_from_pcpubuf(struct page **out, const char *dst,
+			      unsigned short pageofs_out,
+			      unsigned int outputsize)
+{
+	/* Each requested page receives only its part of the decoded extent. */
+	while (outputsize) {
+		struct page *const page = *out++;
+		const unsigned int len = min_t(unsigned int, outputsize,
+						 PAGE_SIZE - pageofs_out);
+
+		if (page) {
+			char *buf = kmap_atomic(page);
+
+			memcpy(buf + pageofs_out, dst, len);
+			kunmap_atomic(buf);
+		}
+		dst += len;
+		outputsize -= len;
+		pageofs_out = 0;
+	}
+}
+
+static int z_erofs_decompress_generic(struct z_erofs_decompress_req *rq,
+				      struct list_head *pagepool)
+{
+	const unsigned int nrpages_out =
+		PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+	const struct z_erofs_decompressor *alg = decompressors + rq->alg;
+	unsigned int dst_maptype;
+	void *dst;
+	int ret;
+
+	/* two optimized fast paths only for non bigpcluster cases yet */
+	if (rq->inputsize <= PAGE_SIZE) {
+		if (nrpages_out == 1 && !rq->inplace_io) {
+			DBG_BUGON(!*rq->out);
+			dst = kmap_atomic(*rq->out);
+			dst_maptype = 0;
+			goto dstmap_out;
+		}
+
+		/*
+		 * For the case of small output size (especially much less
+		 * than PAGE_SIZE), memcpy the decompressed data rather than
+		 * compressed data is preferred.
+		 */
+		if (rq->outputsize <= PAGE_SIZE * 7 / 8) {
+			dst = erofs_get_pcpubuf(1);
+			if (!dst)
+				return -ENOMEM;
+
+			rq->inplace_io = false;
+			ret = alg->decompress(rq, dst);
+			if (!ret)
+				copy_from_pcpubuf(rq->out, dst, rq->pageofs_out,
+						  rq->outputsize);
+
+			erofs_put_pcpubuf(dst);
+			return ret;
+		}
+	}
+
+	/* general decoding path which can be used for all cases */
+	ret = alg->prepare_destpages(rq, pagepool);
+	if (ret < 0)
+		return ret;
+	if (ret) {
+		dst = page_address(*rq->out);
+		dst_maptype = 1;
+		goto dstmap_out;
+	}
+
+	dst = erofs_vm_map_ram(rq->out, nrpages_out);
+	if (!dst)
+		return -ENOMEM;
+	dst_maptype = 2;
+
+dstmap_out:
+	ret = alg->decompress(rq, dst + rq->pageofs_out);
+
+	if (!dst_maptype)
+		kunmap_atomic(dst);
+	else if (dst_maptype == 2)
+		vm_unmap_ram(dst, nrpages_out);
+	return ret;
+}
+
+static int z_erofs_shifted_transform(const struct z_erofs_decompress_req *rq,
+				     struct list_head *pagepool)
+{
+	const unsigned int nrpages_out =
+		PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+	const unsigned int righthalf = min_t(unsigned int, rq->outputsize,
+					     PAGE_SIZE - rq->pageofs_out);
+	const unsigned int lefthalf = rq->outputsize - righthalf;
+	/* interlaced blocks store each byte at its logical block offset */
+	const unsigned int pageofs_in =
+		rq->alg == Z_EROFS_COMPRESSION_INTERLACED ?
+		rq->pageofs_out : rq->pageofs_in;
+	const unsigned int leftofs = (pageofs_in + righthalf) & ~PAGE_MASK;
+	unsigned char *src, *dst;
+
+	if (rq->outputsize > PAGE_SIZE || nrpages_out > 2) {
+		DBG_BUGON(1);
+		return -EIO;
+	}
+
+	if (rq->out[0] == *rq->in) {
+		DBG_BUGON(nrpages_out != 1);
+		return nrpages_out == 1 ? 0 : -EIO;
+	}
+
+	src = kmap_atomic(*rq->in);
+	if (rq->out[0]) {
+		dst = kmap_atomic(rq->out[0]);
+		memcpy(dst + rq->pageofs_out, src + pageofs_in, righthalf);
+		kunmap_atomic(dst);
+	}
+
+	if (nrpages_out == 2 && rq->out[1]) {
+		if (rq->out[1] == *rq->in) {
+			memmove(src, src + leftofs, lefthalf);
+		} else {
+			dst = kmap_atomic(rq->out[1]);
+			memcpy(dst, src + leftofs, lefthalf);
+			kunmap_atomic(dst);
+		}
+	}
+	kunmap_atomic(src);
+	return 0;
+}
+
+int z_erofs_decompress(struct z_erofs_decompress_req *rq,
+		       struct list_head *pagepool,
+		       struct z_erofs_deflate_ctx *ctx,
+		       struct xz_dec_microlzma *microlzma,
+		       struct z_erofs_zstd_ctx *zstd)
+{
+	if (rq->metadata_input) {
+		unsigned int i, nr;
+
+		/* The caller owns a single metadata page, not a physical pcluster. */
+		if (rq->inplace_io || rq->pageofs_in >= PAGE_SIZE ||
+		    !rq->inputsize || rq->inputsize > PAGE_SIZE - rq->pageofs_in ||
+		    rq->pageofs_out >= PAGE_SIZE ||
+		    rq->outputsize > UINT_MAX - rq->pageofs_out - (PAGE_SIZE - 1) ||
+		    !rq->outputsize || !*rq->in ||
+		    (rq->alg != Z_EROFS_COMPRESSION_LZ4 &&
+		     rq->alg != Z_EROFS_COMPRESSION_SHIFTED) ||
+		    (rq->alg == Z_EROFS_COMPRESSION_SHIFTED &&
+		     rq->outputsize > rq->inputsize))
+			return -EOPNOTSUPP;
+		nr = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+		for (i = 0; i < nr; ++i)
+			if (rq->out[i] == *rq->in)
+				return -EOPNOTSUPP;
+	} else if (rq->pageofs_in) {
+		return -EOPNOTSUPP;
+	}
+	/* Private pure stream owner; current mounts never supply this policy. */
+	if (z_erofs_pure_stream_8k(EROFS_SB(rq->sb))) {
+		unsigned int i, j, nr;
+
+		if (rq->metadata_input || rq->inplace_io || !PAGE_ALIGNED(rq->inputsize) ||
+		    !z_erofs_pure_stream_8k_blocks(EROFS_SB(rq->sb), rq->alg,
+						rq->inputsize >> PAGE_SHIFT) ||
+		    !rq->in || !rq->out || !rq->outputsize || rq->pageofs_out >= PAGE_SIZE ||
+		    rq->outputsize > (8U << 20) - rq->pageofs_out ||
+		    (rq->alg == Z_EROFS_COMPRESSION_SHIFTED && rq->outputsize > PAGE_SIZE))
+			return -EOPNOTSUPP;
+		nr = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+		for (i = 0; i < rq->inputsize >> PAGE_SHIFT; ++i) {
+			if (!rq->in[i])
+				return -EOPNOTSUPP;
+			for (j = 0; j < nr; ++j)
+				if (rq->out[j] == rq->in[i])
+					return -EOPNOTSUPP;
+		}
+		if (rq->inputsize == 2 * PAGE_SIZE) {
+#ifdef CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE
+			if (rq->alg == Z_EROFS_COMPRESSION_DEFLATE_RUNTIME)
+				return ctx ? z_erofs_deflate_decompress_8k(rq, ctx->workspace,
+								ctx->scratch) : -EOPNOTSUPP;
+#endif
+#ifdef CONFIG_EROFS_FS_ZIP_MICROLZMA_WORKSPACE
+			if (rq->alg == Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME)
+				return microlzma ? z_erofs_microlzma_decompress_8k(rq, microlzma) : -EOPNOTSUPP;
+#endif
+#ifdef CONFIG_EROFS_FS_ZIP_ZSTD_WORKSPACE
+			if (rq->alg == Z_EROFS_COMPRESSION_ZSTD_RUNTIME)
+				return zstd ? z_erofs_zstd_decompress_8k(rq, zstd) : -EOPNOTSUPP;
+#endif
+			return -EOPNOTSUPP;
+		}
+	}
+	/* Multi-block compressed input has separate reserved pages. */
+	if (rq->inputsize > PAGE_SIZE &&
+	    (rq->alg != Z_EROFS_COMPRESSION_LZ4 || rq->inplace_io ||
+	     !erofs_lz4_multiblock_supported(EROFS_SB(rq->sb), rq->inputsize)))
+		return -EOPNOTSUPP;
+	if (rq->alg == Z_EROFS_COMPRESSION_SHIFTED ||
+	    rq->alg == Z_EROFS_COMPRESSION_INTERLACED)
+		return z_erofs_shifted_transform(rq, pagepool);
+#ifdef CONFIG_EROFS_FS_ZIP_DEFLATE_WORKSPACE
+	if (rq->alg == Z_EROFS_COMPRESSION_DEFLATE_RUNTIME)
+		return ctx ? z_erofs_deflate_decompress(rq, ctx->workspace,
+						       ctx->scratch) : -EOPNOTSUPP;
+#endif
+#ifdef CONFIG_EROFS_FS_ZIP_MICROLZMA_WORKSPACE
+	if (rq->alg == Z_EROFS_COMPRESSION_MICROLZMA_RUNTIME)
+		return microlzma ? z_erofs_microlzma_decompress(rq, microlzma) :
+				   -EOPNOTSUPP;
+#endif
+#ifdef CONFIG_EROFS_FS_ZIP_ZSTD_WORKSPACE
+	if (rq->alg == Z_EROFS_COMPRESSION_ZSTD_RUNTIME)
+		return zstd ? z_erofs_zstd_decompress(rq, zstd) :
+				   -EOPNOTSUPP;
+#endif
+	if (rq->alg != Z_EROFS_COMPRESSION_LZ4)
+		return -EOPNOTSUPP;
+	return z_erofs_decompress_generic(rq, pagepool);
+}
+
+#ifdef CONFIG_EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+/*
+ * Dormant mixed worker contract. The caller must own the complete valid
+ * request and output array. No workspace/dispatch caller uses this gate.
+ */
+int z_erofs_mixed_request_check(const struct z_erofs_mixed_cfgs *cfg,
+				const struct z_erofs_decompress_req *rq)
+{
+	unsigned int i, j, nr, input_pages;
+
+	if (rq->metadata_input || rq->inplace_io || rq->pageofs_in ||
+	    !PAGE_ALIGNED(rq->inputsize) || rq->pageofs_out >= PAGE_SIZE ||
+	    !z_erofs_mixed_physical_blocks_allowed(cfg, rq->alg,
+						rq->inputsize >> PAGE_SHIFT) ||
+	    !rq->outputsize || !rq->in || !*rq->in || !rq->out ||
+	    rq->outputsize > (u64)Z_EROFS_VMAP_GLOBAL_PAGES * PAGE_SIZE -
+			     rq->pageofs_out ||
+	    (rq->alg == Z_EROFS_COMPRESSION_SHIFTED &&
+	     rq->outputsize > PAGE_SIZE))
+		return -EOPNOTSUPP;
+	input_pages = rq->inputsize >> PAGE_SHIFT;
+	nr = PAGE_ALIGN(rq->pageofs_out + rq->outputsize) >> PAGE_SHIFT;
+	for (i = 0; i < input_pages; ++i) {
+		if (!rq->in[i])
+			return -EOPNOTSUPP;
+		for (j = 0; j < nr; ++j)
+			if (rq->out[j] == rq->in[i])
+				return -EOPNOTSUPP;
+	}
+	return 0;
+}
+#endif

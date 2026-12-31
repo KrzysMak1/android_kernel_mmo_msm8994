@@ -1,0 +1,443 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config EROFS_FS
+	tristate "EROFS filesystem support"
+	depends on BLOCK
+	select LIBCRC32C
+	help
+	  EROFS (Enhanced Read-Only File System) is a lightweight
+	  read-only file system with modern designs (eg. page-sized
+	  blocks, inline xattrs/data, etc.) for scenarios which need
+	  high-performance read-only requirements, e.g. Android OS
+	  for mobile phones and LIVECDs.
+
+	  It also provides fixed-sized output compression support,
+	  which improves storage density, keeps relatively higher
+	  compression ratios, which is more useful to achieve high
+	  performance for embedded devices with limited memory.
+
+	  If unsure, say N.
+
+config EROFS_FS_DIO
+	bool "EROFS direct reads of aligned raw files"
+	depends on EROFS_FS
+	default n
+	help
+	  Allow O_DIRECT read-only access for regular flat-plain files and,
+	  when chunk-based files are selected, regular chunk-based files with
+	  filesystem-block-aligned size. Use the existing raw extent mapper
+	  for chunks, with ordinary read holes handled by block DIO.
+	  Use the mounted block device and the existing Linux 3.10 block DIO
+	  path. Compressed, inline, partial-block and other inode types retain
+	  their existing buffered-only behavior. No image format changes.
+
+	  If unsure, say N.
+
+config EROFS_FS_DEBUG
+	bool "EROFS debugging feature"
+	depends on EROFS_FS
+	help
+	  Print debugging messages and enable more BUG_ONs which check
+	  filesystem consistency and find potential issues aggressively,
+	  which can be used for Android eng build, for example.
+
+	  For daily use, say N.
+
+config EROFS_FS_XATTR
+	bool "EROFS extended attributes"
+	depends on EROFS_FS
+	default y
+	help
+	  Extended attributes are name:value pairs associated with inodes by
+	  the kernel or by users (see the attr(5) manual page, or visit
+	  <http://acl.bestbits.at/> for details).
+
+	  If unsure, say N.
+
+config EROFS_FS_XATTR_FILTER_HELPER
+	bool "EROFS xattr name filter decoding groundwork"
+	depends on n
+	depends on EROFS_FS_XATTR
+	select XXHASH
+	default n
+	help
+	  Make available only the optional on-disk filter decoding helper. No xattr
+	  lookup, listing, permission, or image admission policy uses it yet.
+	  Existing xattr handling and the mounted format policy are unchanged.
+
+config EROFS_FS_POSIX_ACL
+	bool "EROFS Access Control Lists"
+	depends on EROFS_FS_XATTR
+	select FS_POSIX_ACL
+	default y
+	help
+	  Posix Access Control Lists (ACLs) support permissions for users and
+	  groups beyond the owner/group/world scheme.
+
+	  To learn more about Access Control Lists, visit the POSIX ACLs for
+	  Linux website <http://acl.bestbits.at/>.
+
+	  If you don't know what Access Control Lists are, say N.
+
+config EROFS_FS_SECURITY
+	bool "EROFS Security Labels"
+	depends on EROFS_FS_XATTR
+	default y
+	help
+	  Security labels provide an access control facility to support Linux
+	  Security Models (LSMs) accepted by AppArmor, SELinux, Smack and TOMOYO
+	  Linux. This option enables an extended attribute handler for file
+	  security labels in the erofs filesystem, so that it requires enabling
+	  the extended attribute support in advance.
+
+	  If you are not using a security module, say N.
+
+config EROFS_FS_ZIP
+	bool "EROFS Data Compression Support"
+	depends on EROFS_FS
+	select LZ4_FS_BOUNDED
+	select EROFS_FS_LEGACY_DONTALLOC
+	default y
+	help
+	  Enable fixed-sized output compression for EROFS.
+
+	  If you don't want to enable compression feature, say N.
+
+
+config EROFS_FS_LZ4_8K_PCLUSTER
+	bool "EROFS bounded 8 KiB LZ4 physical clusters"
+	depends on EROFS_FS_ZIP && EROFS_FS_LEGACY_DONTALLOC
+	default n
+	help
+	  Enable the fixed LZ4 compression configuration and at most two
+	  4 KiB input blocks per physical cluster. The older one-block
+	  profile remains the default. Multi-block reads use separate input
+	  pages and the existing buffered decompression path.
+
+config EROFS_FS_LZ4_64K_PCLUSTER
+	bool "EROFS bounded LZ4 physical clusters up to 64 KiB"
+	depends on EROFS_FS_LZ4_8K_PCLUSTER
+	default n
+	help
+	  Extend the selected bounded LZ4 profile to at most sixteen 4 KiB
+	  physical input blocks. Reserve every slot before collection ownership;
+	  multi-block inputs retain separate buffered I/O and decompression.
+	  Leave this disabled for the four- or eight-KiB profiles.
+
+config EROFS_FS_LZ4_128K_PCLUSTER
+	bool "EROFS bounded LZ4 physical clusters up to 128 KiB"
+	depends on EROFS_FS_LZ4_64K_PCLUSTER
+	default n
+	help
+	  Extend the selected bounded LZ4 profile to at most thirty-two
+	  4 KiB input blocks, only in the single-device LZ4 compression
+	  configuration profile. The logical output limit is unchanged.
+	  Multi-block input has separate reserved pages and cannot use
+	  in-place I/O. Existing smaller profiles remain unchanged.
+
+config EROFS_FS_LZ4_256K_PCLUSTER
+	bool "EROFS bounded LZ4 physical clusters up to 256 KiB"
+	depends on EROFS_FS_LZ4_128K_PCLUSTER
+	default n
+	help
+	  Extend the selected bounded LZ4 profile to at most sixty-four
+	  4 KiB input blocks, only in the single-device LZ4 compression
+	  configuration profile. The logical output limit is unchanged.
+	  Multi-block input has separate reserved pages and cannot use
+	  in-place I/O. Existing smaller profiles remain unchanged.
+
+config EROFS_FS_LZ4_512K_PCLUSTER
+	bool "EROFS bounded LZ4 physical clusters up to 512 KiB"
+	depends on EROFS_FS_LZ4_256K_PCLUSTER
+	default n
+	help
+	  Extend the selected single-device pure LZ4 compression profile
+	  to at most 128 physical input pages. Reserve each input page
+	  before collection ownership; multi-page inputs retain the
+	  separate buffered I/O path. The logical output limit is unchanged.
+
+config EROFS_FS_LZ4_1M_PCLUSTER
+	bool "EROFS bounded LZ4 physical clusters up to 1 MiB"
+	depends on EROFS_FS_LZ4_512K_PCLUSTER
+	default n
+	help
+	  Extend the selected single-device pure LZ4 compression profile
+	  to the existing on-disk maximum of 256 physical input pages.
+	  Use the existing per-bucket reserve and separate buffered I/O
+	  path. The logical output limit and other profiles are unchanged.
+
+config EROFS_FS_ZTAILPACKING
+	bool "EROFS single-device compressed-file inline tails"
+	depends on EROFS_FS_ZIP && EROFS_FS_LEGACY_DONTALLOC
+	default n
+	help
+	  Enable the bounded single-device 4 KiB LZ4 profile with compressed
+	  or literal final extents stored in metadata. Use private retained
+	  metadata pages and the existing buffered decompression path.
+	  Combinations with big pclusters, chunked files, or other additional
+	  incompatible features are not selected by this option.
+
+config EROFS_FS_FRAGMENTS
+	bool "EROFS fragments and compressed extent deduplication"
+	depends on EROFS_FS_ZIP && EROFS_FS_LEGACY_DONTALLOC
+	default n
+	help
+	  Read images made with "mkfs.erofs -Efragments", "-Eall-fragments"
+	  or "-Ededupe": file tails or whole files kept in one packed inode,
+	  and compressed extents referenced, possibly only partially, by
+	  several files. Such images read their physical clusters without
+	  sharing them between requests or caching them.
+
+	  The codec and pcluster size limits of the other EROFS options
+	  still apply. If unsure, say N.
+
+config EROFS_FS_CHUNKED_FILE
+	bool "EROFS single-device chunk-based files"
+	depends on EROFS_FS
+	default n
+	help
+	  Read regular chunk-based files stored on the mounted block device
+	  using the standard block map or device-zero chunk indexes. The
+	  existing buffered read path handles chunk extents and holes.
+	  Multi-device images and further on-disk features are not supported.
+
+config EROFS_FS_LEGACY_DONTALLOC
+	bool
+	help
+	  Mandatory Linux 3.10 bounded-cluster compressed I/O policy.
+	  Reserve fallible input pages before collection ownership.
+	  Existing cached compressed pages and in-place I/O remain;
+	  speculative managed-cache allocation is unavailable.
+
+config EROFS_FS_LEGACY_DELAYED_CACHE
+	bool "EROFS optional reserved compressed-page cache"
+	depends on EROFS_FS_ZIP && EROFS_FS_LEGACY_DONTALLOC
+	default n
+	help
+	  Allow explicit mount-time cache_strategy=readahead or readaround.
+	  Keep the legacy disabled default and use the already reserved
+	  input page for cache insertion without direct reclaim or emergency
+	  reserves. If cache insertion cannot proceed, keep ordinary
+	  buffered I/O using its existing temporary input page.
+
+config EROFS_FS_ZIP_DEFLATE_WORKSPACE
+	bool "EROFS optional private DEFLATE worker workspace"
+	depends on n
+	depends on EROFS_FS_ZIP
+	select ZLIB_INFLATE
+	default n
+	help
+	  Prepare up to two raw DEFLATE decoder contexts at filesystem
+	  subsystem initialization. If only one is allocated, decoding is
+	  serialized; if none is allocated, DEFLATE decoding is unavailable.
+	  No DEFLATE image is admitted by this option. The existing LZ4
+	  and literal decoders remain unchanged.
+
+config EROFS_FS_ZIP_DEFLATE_SINGLE
+	bool "EROFS bounded single-page raw DEFLATE profile"
+	depends on EROFS_FS_ZIP_DEFLATE_WORKSPACE
+	default n
+	help
+	  Allow the qualified single-device 4 KiB raw DEFLATE compression
+	  profile with its exact compression configuration. Compressed input
+	  uses separate reserved pages and cannot use in-place I/O.
+	  Combined formats and other compression algorithms are not selected.
+
+
+config EROFS_FS_ZIP_MICROLZMA_WORKSPACE
+	bool "EROFS optional private MicroLZMA worker workspace"
+	depends on n
+	depends on EROFS_FS_ZIP
+	select XZ_DEC
+	default n
+	help
+	  Prepare up to two MicroLZMA decoder contexts, each with the fixed
+	  32 KiB dictionary used by the qualified one-page producer profile.
+	  If only one is allocated, decoding is serialized; if none is
+	  allocated, MicroLZMA decoding is unavailable. No MicroLZMA image
+	  is admitted by this option. Existing LZ4, literal and DEFLATE
+	  decoders remain unchanged.
+
+config EROFS_FS_ZIP_MICROLZMA_SINGLE
+	bool "EROFS bounded single-page MicroLZMA profile"
+	depends on EROFS_FS_ZIP_MICROLZMA_WORKSPACE
+	default n
+	help
+	  Allow the qualified pure single-device 4 KiB MicroLZMA image
+	  profile with its exact fixed 32 KiB dictionary. Compressed input
+	  uses separate reserved pages and cannot use in-place I/O.
+	  Combined formats and other compression algorithms are not selected.
+
+config EROFS_FS_ZIP_ZSTD_WORKSPACE
+	bool "EROFS optional private Zstandard worker workspace"
+	depends on n
+	depends on EROFS_FS_ZIP
+	select ZSTD_DECOMPRESS
+	default n
+	help
+	  Prepare up to two Zstandard streams, each with a fixed 32 KiB
+	  window and private page-sized discard buffer. If only one is
+	  allocated, decoding is serialized; if none is allocated,
+	  Zstandard decoding is unavailable. No Zstandard filesystem
+	  image is admitted by this option.
+
+config EROFS_FS_ZIP_ZSTD_SINGLE
+	bool "EROFS bounded single-page Zstandard profile"
+	depends on EROFS_FS_ZIP_ZSTD_WORKSPACE
+	default n
+	help
+	  Allow the qualified pure single-device 4 KiB Zstandard image
+	  profile with its exact fixed 32 KiB window. Compressed input
+	  uses separate reserved pages and cannot use in-place I/O.
+	  Combined formats and other compression algorithms are not selected.
+
+config EROFS_FS_PURE_STREAM_8K_ADMISSION
+	bool "EROFS optional pure 8 KiB stream input mount profile"
+	depends on EROFS_FS = y && EROFS_FS_ZIP && EROFS_FS_XATTR && EROFS_FS_SECURITY
+	depends on EROFS_FS_LZ4_8K_PCLUSTER && EROFS_FS_LEGACY_DONTALLOC && !EROFS_FS_DIO
+	depends on EROFS_FS_ZIP_DEFLATE_SINGLE || EROFS_FS_ZIP_MICROLZMA_SINGLE || EROFS_FS_ZIP_ZSTD_SINGLE
+	default n
+	help
+	  Allow an explicit pure_stream_8k mount option on qualified pure
+	  MicroLZMA, raw DEFLATE or Zstandard images. Require requested
+	  read-only mount and disabled cache. One- or two-page compressed
+	  input and one-page literal input only. The option is immutable for
+	  the superblock; reusing it requires a matching mount request.
+	  Existing pure single-page and mixed profiles, and default mounts,
+	  remain unchanged when this option is not requested.
+
+config EROFS_FS_SINGLE_CODEC_XATTR_FILTER
+	bool "EROFS pure single-codec images with xattr name filter metadata"
+	depends on EROFS_FS_XATTR && EROFS_FS_SECURITY
+	depends on EROFS_FS_ZIP_DEFLATE_SINGLE || EROFS_FS_ZIP_MICROLZMA_SINGLE || EROFS_FS_ZIP_ZSTD_SINGLE
+	default n
+	help
+	  Allow the standard compatible xattr name-filter bit in the
+	  separately selected pure single-page DEFLATE, MicroLZMA or
+	  Zstandard profile. The filter remains ignored by the existing
+	  full xattr lookup and enumeration, including security labels.
+	  All existing codec configuration and reserved-byte checks remain.
+	  No other image profile or default is changed.
+
+config EROFS_FS_MIXED_CODEC_CONFIG_HELPER
+	bool "EROFS mixed codec configuration parsing groundwork"
+	depends on n
+	depends on EROFS_FS_ZIP
+	default n
+	help
+	  Build an isolated parser for the ordered, length-prefixed on-disk
+	  configuration records of bounded single-page mixed codec images.
+	  No mount, mapping, decompressor or filesystem caller uses it yet.
+	  Existing pure codec loaders, image admission and defaults remain
+	  unchanged.
+
+config EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	bool "EROFS mixed codec inode identity groundwork"
+	depends on EROFS_FS_MIXED_CODEC_CONFIG_HELPER
+	default n
+	help
+	  Build an isolated per-inode HEAD1 and literal PLAIN identity
+	  helper for bounded mixed codec configurations. No mount, map,
+	  caller, decoder or read path uses it yet. HEAD2 and dual compressed
+	  codecs within one file are not selected.
+
+config EROFS_FS_MIXED_CODEC_OWNER_PREP
+	bool "EROFS checked mixed codec owner groundwork"
+	depends on EROFS_FS = y && EROFS_FS_MIXED_CODEC_IDENTITY_HELPER
+	depends on EROFS_FS_XATTR && EROFS_FS_SECURITY
+	depends on EROFS_FS_LZ4_8K_PCLUSTER && EROFS_FS_ZIP_DEFLATE_SINGLE
+	depends on EROFS_FS_ZIP_MICROLZMA_SINGLE && EROFS_FS_ZIP_ZSTD_SINGLE
+	default n
+	help
+	  Build a checked owner installer and inode/root geometry contract for
+	  bounded mixed codec images. The filesystem must be built in; no
+	  mount caller selects this installer. Existing admission is unchanged.
+
+config EROFS_FS_MIXED_CODEC_ADMISSION
+	bool "EROFS bounded mixed codec read-only images"
+	depends on EROFS_FS_MIXED_CODEC_OWNER_PREP && !EROFS_FS_DIO
+	depends on EROFS_FS_LEGACY_DONTALLOC
+	default n
+	help
+	  Select the qualified one-physical-page, four-codec bitmap (0x0f)
+	  feature-3 image profile with one compressed codec per inode and
+	  literal PLAIN extents. Require a read-only mount and disabled
+	  managed cache; decoding stays in the foreground. HEAD2, compressed
+	  inline data, multi-page pclusters and other mixed masks are not
+	  admitted by this option alone. Existing pure loaders and default
+	  builds are unchanged.
+
+config EROFS_FS_MIXED_CODEC_SUBSETS
+	bool "EROFS bounded mixed codec subset profiles"
+	depends on EROFS_FS_MIXED_CODEC_ADMISSION
+	default n
+	help
+	  In addition to the selected four-codec bitmap, allow the ten
+	  qualified two- and three-codec bitmaps. Retain the same feature-3,
+	  single physical page, one compressed codec per inode, read-only
+	  and disabled cache constraints. No HEAD2 or compressed inline
+	  support is added. Existing pure loaders are unchanged.
+
+config EROFS_FS_MIXED_LZ4_8K_ADMISSION
+	bool "EROFS bounded mixed 8 KiB LZ4 physical clusters"
+	depends on EROFS_FS_MIXED_CODEC_ADMISSION && EROFS_FS_LZ4_8K_PCLUSTER
+	default n
+	help
+	  In an already selected mixed codec bitmap that includes LZ4,
+	  accept its qualified two-physical-page LZ4 profile. Other
+	  codecs and literal PLAIN remain one physical page. Read-only,
+	  disabled managed cache, one compressed codec per inode and
+	  foreground decoding constraints are unchanged. No HEAD2,
+	  compressed inline data or wider mixed clusters are admitted.
+
+config EROFS_FS_MIXED_LZ4_16K_ADMISSION
+	bool "EROFS bounded mixed 16 KiB LZ4 physical clusters"
+	depends on EROFS_FS_MIXED_CODEC_ADMISSION && EROFS_FS_LZ4_64K_PCLUSTER
+	default n
+	help
+	  Select the qualified four-codec bitmap (0x0f) with its exact
+	  four-physical-page LZ4 record. LZ4 compressed inputs may use
+	  one to four pages, other compressed codecs and literal PLAIN
+	  exactly one page, even if the mixed stream 8 KiB option is selected.
+	  Read-only, disabled cache, one compressed codec per inode and
+	  foreground decoding constraints are unchanged. No HEAD2,
+	  compressed inline data, other mixed bitmaps or wider input is added.
+
+config EROFS_FS_MIXED_LZ4_32K_ADMISSION
+	bool "EROFS bounded mixed 32 KiB LZ4 physical clusters"
+	depends on EROFS_FS_MIXED_CODEC_ADMISSION && EROFS_FS_LZ4_64K_PCLUSTER
+	default n
+	help
+	  Select the qualified four-codec bitmap (0x0f) with its exact
+	  eight-physical-page LZ4 record. LZ4 compressed inputs may use
+	  one to eight pages, other compressed codecs and literal PLAIN
+	  exactly one page, even if the mixed stream 8 KiB option is selected.
+	  Read-only, disabled cache, one compressed codec per inode and
+	  foreground decoding constraints are unchanged. No HEAD2,
+	  compressed inline data, other mixed bitmaps or wider input is added.
+
+config EROFS_FS_MIXED_LZ4_64K_ADMISSION
+	bool "EROFS bounded mixed 64 KiB LZ4 physical clusters"
+	depends on EROFS_FS_MIXED_CODEC_ADMISSION && EROFS_FS_LZ4_64K_PCLUSTER
+	default n
+	help
+	  Select the qualified four-codec bitmap (0x0f) with its exact
+	  sixteen-physical-page LZ4 record. LZ4 compressed inputs may use
+	  one to sixteen pages, other compressed codecs and literal PLAIN
+	  exactly one page, even if the mixed stream 8 KiB option is selected.
+	  Read-only, disabled cache, one compressed codec per inode and
+	  foreground decoding constraints are unchanged. No HEAD2,
+	  compressed inline data, other mixed bitmaps or wider input is added.
+
+config EROFS_FS_MIXED_STREAM_8K_ADMISSION
+	bool "EROFS bounded mixed 8 KiB stream codec physical clusters"
+	depends on EROFS_FS_MIXED_CODEC_ADMISSION && EROFS_FS_LZ4_8K_PCLUSTER
+	default n
+	help
+	  In an already selected mixed codec bitmap, explicitly permit
+	  one or two physical pages for present MicroLZMA, DEFLATE and
+	  Zstandard codecs. This is owner policy, not an on-disk width
+	  field. LZ4 width remains a separate qualified profile; literal
+	  PLAIN remains one page. Existing read-only, disabled managed
+	  cache, foreground decoding and one compressed codec per inode
+	  constraints remain. Pure codec loaders are unchanged.
