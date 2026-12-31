@@ -2,7 +2,8 @@
 /* Bounded dormant page-wise Zstandard stream; inspired by the upstream
  * EROFS streaming decoder (Linux v6.18). No format admission or dispatcher.
  */
-#include <linux/zstd.h>
+#include "z157/namespace.h"
+#include "z157/zstd.h"
 #include <linux/vmalloc.h>
 #include "zstd_workspace.h"
 #include "stream_input.h"
