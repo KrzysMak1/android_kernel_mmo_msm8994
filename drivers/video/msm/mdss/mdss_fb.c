@@ -1683,29 +1683,19 @@ void mdss_fb_lp_recover(struct mdss_panel_data *panel)
 	mutex_unlock(&lp_fb_lock);
 }
 
-/* Use the LP-unblank recovery path outside the DSI and framebuffer
- * event stack. Never light up a panel the user has since blanked. */
+/* NOT 1:1 with Windows. Talkman's msm8994 HWC invalidates on PANEL_ALIVE=0
+ * and resets the active primary in prepare. Marking it dead before blank
+ * preserves bl_level for the new frame. Sleep can still win the race. */
 static void mdss_fb_lp_work(struct work_struct *work)
 {
 	struct msm_fb_data_type *mfd = ACCESS_ONCE(lp_target);
-	int rc;
 
 	if (!mfd || !lock_fb_info(mfd->fbi))
 		return;
-	if (ACCESS_ONCE(lp_target) != mfd || mfd->shutdown_pending ||
-			!mfd->op_enable || mfd->dcm_state == DCM_ENTER ||
-			!mdss_fb_is_power_on_interactive(mfd))
-		goto out;
-	rc = mdss_fb_pan_idle(mfd);
-	if (!rc)
-		rc = mdss_fb_blank_blank(mfd, MDSS_PANEL_POWER_OFF);
-	if (!rc && mdss_fb_is_power_off(mfd))
-		rc = mdss_fb_blank_unblank(mfd);
-	if (rc && !mfd->shutdown_pending) {
-		pr_err("Glance off/on recovery failed: %d\n", rc);
+	if (ACCESS_ONCE(lp_target) == mfd && !mfd->shutdown_pending &&
+			mfd->op_enable && mfd->dcm_state != DCM_ENTER &&
+			mdss_fb_is_power_on_interactive(mfd))
 		mdss_fb_report_panel_dead(mfd);
-	}
-out:
 	unlock_fb_info(mfd->fbi);
 }
 
