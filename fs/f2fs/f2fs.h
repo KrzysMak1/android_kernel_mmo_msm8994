@@ -2162,6 +2162,13 @@ static inline bool f2fs_is_drop_cache(struct inode *inode)
 	return is_inode_flag_set(inode, FI_DROP_CACHE);
 }
 
+static inline size_t f2fs_max_inline_data(const struct inode *inode)
+{
+	/* Legacy layout only; no extra inode geometry is enabled. */
+	(void)inode;
+	return MAX_INLINE_DATA;
+}
+
 static inline void *inline_data_addr(struct inode *inode, struct page *page)
 {
 	struct f2fs_inode *ri = F2FS_INODE(page);

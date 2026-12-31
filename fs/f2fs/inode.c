@@ -89,7 +89,7 @@ static void __recover_inline_status(struct inode *inode, struct page *ipage)
 {
 	void *inline_data = inline_data_addr(inode, ipage);
 	__le32 *start = inline_data;
-	__le32 *end = start + MAX_INLINE_DATA / sizeof(__le32);
+	__le32 *end = start + f2fs_max_inline_data(inode) / sizeof(__le32);
 
 	while (start < end) {
 		if (*start++) {
