@@ -564,7 +564,7 @@ static int get_node_path(struct inode *inode, long block,
 		level = 3;
 		goto got;
 	} else {
-		BUG();
+		return -E2BIG;
 	}
 got:
 	return level;
@@ -596,6 +596,12 @@ int get_dnode_of_data(struct dnode_of_data *dn, pgoff_t index, int mode)
 		npage[0] = get_node_page(sbi, nids[0]);
 		if (IS_ERR(npage[0]))
 			return PTR_ERR(npage[0]);
+	}
+
+	if (level < 0) {
+		err = level;
+		f2fs_put_page(npage[0], 1);
+		goto release_out;
 	}
 
 	/* if inline_data is set, should not report any block indices */
@@ -886,6 +892,13 @@ int truncate_inode_blocks(struct inode *inode, pgoff_t from)
 	trace_f2fs_truncate_inode_blocks_enter(inode, from);
 
 	level = get_node_path(inode, from, offset, noffset);
+	if (level < 0) {
+		/* past the last node block: there is nothing to free */
+		if (level == -E2BIG)
+			level = 0;
+		trace_f2fs_truncate_inode_blocks_exit(inode, level);
+		return level;
+	}
 
 	page = get_node_page(sbi, inode->i_ino);
 	if (IS_ERR(page)) {
