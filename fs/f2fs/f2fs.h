@@ -691,6 +691,10 @@ enum nid_list {
 	MAX_NID_LIST,
 };
 
+/* Native-word aligned and padded, in-memory free-NID bitmap rows only. */
+#define FREE_NID_BITMAP_SIZE \
+	(BITS_TO_LONGS(NAT_ENTRY_PER_BLOCK) * sizeof(unsigned long))
+
 struct f2fs_nm_info {
 	block_t nat_blkaddr;		/* base disk address of NAT */
 	nid_t max_nid;			/* maximum possible node ids */
@@ -715,7 +719,7 @@ struct f2fs_nm_info {
 	unsigned int nid_cnt[MAX_NID_LIST];	/* the number of free node id */
 	spinlock_t nid_list_lock;	/* protect nid lists ops */
 	struct mutex build_lock;	/* lock for build free nids */
-	unsigned char (*free_nid_bitmap)[NAT_ENTRY_BITMAP_SIZE];
+	unsigned char (*free_nid_bitmap)[FREE_NID_BITMAP_SIZE];
 	unsigned char *nat_block_bitmap;
 	unsigned short *free_nid_count;	/* free nid count of NAT block */
 
